@@ -73,9 +73,13 @@
 - **Cross-process access.** Opt in to the *Sensitive APIs* group and every `OpenProcess` / `OpenThread` is logged with its decoded access mask — `VM_OPERATION|VM_READ|VM_WRITE` against *another* process is the signature of injection or credential theft. (The reads and writes themselves aren't in ETW: those live in a provider only a signed anti-malware process may consume.)
 - **Tracing without a VM.** The same collector attaches to a local debuggee, or runs standalone with no debugger at all, as a lightweight Procmon.
 
-### Standalone PE reader
+### Standalone image viewer
 
-Open a PE without running it. Symbolic header field editing by name (`opt.AddressOfEntryPoint`, `section.2.Characteristics`), byte patching, disassembly at a VA with symbols, string scanning, and save. Handles ARM64 PE32+ identically to x64, and opens 32-bit PE32 (x86) images with their narrower headers, 4-byte IAT thunks and 32-bit disassembly.
+Inspect PE and ELF files without running them. Keep multiple images open with one shared dock layout; the **Open files** menu distinguishes them by full path and restores each file's view when you switch. Open files and unsaved changes survive route changes, not app restarts.
+
+Hex edits stay staged until **Apply** or **Save**. Apply changes the in-memory image; Save writes it to the original. **Save As…** writes a copy without marking the original as saved. Closing a modified file offers Save, Discard, and Cancel.
+
+PE header fields can also be edited by name. Use **Symbols → Load PDB from file…** to load matching symbols into an open PE, or **Find symbols automatically** to discover symbols. A rejected PDB leaves any installed symbols intact. PE32 (x86) and PE32+ (x64 and ARM64) are supported.
 
 ---
 

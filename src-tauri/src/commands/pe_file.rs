@@ -28,7 +28,7 @@ use joybug_core::interfaces::decode_function_listing;
 use joybug_core::pe_types::ModuleExtraInfo;
 use joybug_core::protocol::{EmulationMode, StringEncodingFilter, StringHit};
 use joybug_core::static_image::{EmulateSpec, StaticFile, SymbolLoad as PeSymbolLoad};
-use joybug_core::static_pe::{discover_symbols, nt_headers_offset};
+use joybug_core::static_pe::{discover_symbols, load_pdb_for_image, nt_headers_offset};
 
 // Arc so async commands can move a handle into `spawn_blocking` — the heavy
 // commands (file read/parse, PDB load, scans, xref sweeps, emulation) must run
@@ -121,8 +121,8 @@ fn pe_open_impl(
     Ok(summary)
 }
 
-/// Load (or reload) symbols for an already-open PE, allowing a symbol-server
-/// download. Pass an explicit `pdb_path` to load a specific PDB.
+/// Reload symbols for an open image. For PE, discover symbols (possibly
+/// downloading them), or validate a local PDB against the opened PE buffer.
 #[tauri::command]
 pub async fn pe_load_symbols(
     path: String,
@@ -131,13 +131,20 @@ pub async fn pe_load_symbols(
 ) -> Result<PeSymbolLoad> {
     let pe_files = pe_files.inner().clone();
     run_blocking(move || {
-        let (is_pe, base, size) = with_file(&pe_files, &path, |file| Ok((file.as_pe().is_some(), file.base(), file.file_size())))?;
-        if !is_pe {
-            // An ELF's symbols are its own or a separate debug file: no network, no wait.
-            return with_file_mut(&pe_files, &path, |file| Ok(file.load_symbols(pdb_path.as_deref().map(Path::new), false)));
-        }
-        // Symbol load may block on a network download — do it without holding the lock.
-        let parsed = discover_symbols(&path, base, size, pdb_path.as_deref().map(Path::new), false);
+        let pdb = pdb_path.as_deref().map(Path::new);
+        let pe_context = with_file(&pe_files, &path, |file| {
+            Ok(file.as_pe().map(|pe| {
+                (pe.base(), pe.file_size(), pdb.map(|pdb| (pdb, pe.pdb_identifier())))
+            }))
+        })?;
+        let Some((base, size, explicit_pdb)) = pe_context else {
+            return with_file_mut(&pe_files, &path, |file| Ok(file.load_symbols(pdb, false)));
+        };
+        // Keep disk I/O and PDB parsing off the shared image lock.
+        let parsed = match explicit_pdb {
+            Some((pdb, id)) => id.and_then(|id| load_pdb_for_image(&id, pdb)),
+            None => discover_symbols(&path, base, size, false),
+        };
         with_file_mut(&pe_files, &path, |file| Ok(file.set_symbols(parsed)))
     })
     .await
@@ -440,14 +447,14 @@ pub async fn pe_emulate(
 
 /// Write a scalar header field by symbolic name (`dos.*`, `file.*`, `opt.*`,
 /// `section.<i>.*`) — the low `width` bytes of `value` are written little-endian.
-/// The frontend mirrors the edit into its own parsed copy, so nothing is returned.
+/// Returns the raw span so the viewer can reconcile overlapping hex drafts.
 #[tauri::command]
 pub fn pe_set_field(
     path: String,
     field: String,
     value: u64,
     pe_files: State<'_, PeFilesState>,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
     with_file_mut(&pe_files, &path, |file| {
         if file.as_pe().is_none() {
             return Err(Error::InvalidParameter("Header fields can only be edited in a PE file".into()));
@@ -468,7 +475,8 @@ pub fn pe_set_field(
         }
         // Little-endian write of the low `byte_len` bytes.
         let le = value.to_le_bytes();
-        file.write_bytes(offset, &le[..byte_len]).map_err(Error::InvalidParameter)
+        file.write_bytes(offset, &le[..byte_len]).map_err(Error::InvalidParameter)?;
+        Ok((offset, byte_len))
     })
 }
 

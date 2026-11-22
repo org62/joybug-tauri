@@ -1,5 +1,6 @@
 import type { Page } from "../helpers/test-fixtures";
-import { test, expect, navigateTo, gotoFreshPe } from "../helpers/test-fixtures";
+import { test, expect, navigateTo } from "../helpers/test-fixtures";
+import { activeFile, closeActiveFile, dropFiles } from "../helpers/pe-helpers";
 import { cleanupSession, invoke } from "../helpers/session-helpers";
 import {
   configureMinimalStopSettings,
@@ -12,19 +13,6 @@ const NTDLL = "C:\\Windows\\System32\\ntdll.dll";
 const CMD = "C:\\Windows\\System32\\cmd.exe";
 // Always present, never a PE — used to exercise the reject path.
 const NOT_PE = "C:\\Windows\\System32\\drivers\\etc\\hosts";
-
-// These tests exercise the drop-handling logic through the
-// `joybug:test-file-drop` seam in useFileDrop: native OS drag-drop cannot be
-// synthesized over CDP (the paths originate in the WebView2/Tauri native drop
-// handler). The Tauri onDragDropEvent subscription itself and the overlay
-// visuals are covered by manual testing only.
-async function dropFiles(page: Page, paths: string[]): Promise<void> {
-  await page.evaluate((p: string[]) => {
-    window.dispatchEvent(
-      new CustomEvent("joybug:test-file-drop", { detail: { paths: p } }),
-    );
-  }, paths);
-}
 
 /**
  * Park the app on a page that does NOT handle drops itself, so the provider's
@@ -41,9 +29,7 @@ test.describe("Drag-drop file open", () => {
   test("dropping a PE file on the PE viewer opens it", async ({
     tauriPage: page,
   }) => {
-    // Full load resets the PE reader's module-level open-file cache so an earlier
-    // test's leaked PE can't hide the placeholder this test opens from.
-    await gotoFreshPe(page);
+    await navigateTo(page, "/pe");
     await expect(page.getByText("No file open").first()).toBeVisible({
       timeout: 10_000,
     });
@@ -51,15 +37,8 @@ test.describe("Drag-drop file open", () => {
     await dropFiles(page, [NTDLL]);
 
     await expect(page.getByText("DOS Header", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("ntdll.dll", { exact: false }).first()).toBeVisible();
-
-    // Close the file: the PE viewer's open file intentionally survives
-    // navigation (module-level snapshot), so leaving it open would break
-    // later specs that expect the empty-page placeholder.
-    // Scoped to <main>: the app header's window caption bar also has a Close
-    // button, and it comes first in DOM order — an unscoped .first() would
-    // quit the app and take every later test down with it.
-    await page.getByRole("main").getByRole("button", { name: "Close" }).first().click();
+    await expect(activeFile(page)).toHaveAttribute("title", NTDLL);
+    await closeActiveFile(page);
     await expect(page.getByText("No file open").first()).toBeVisible({ timeout: 5_000 });
   });
 
@@ -140,10 +119,8 @@ test.describe("Drag-drop file open", () => {
 
     await expect(choice).toBeHidden({ timeout: 5_000 });
     await expect(page.getByText("DOS Header", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("cmd.exe", { exact: false }).first()).toBeVisible();
-
-    // The PE viewer's open file survives navigation — leave the page empty.
-    await page.getByRole("main").getByRole("button", { name: "Close" }).first().click();
+    await expect(activeFile(page)).toHaveAttribute("title", CMD);
+    await closeActiveFile(page);
     await expect(page.getByText("No file open").first()).toBeVisible({ timeout: 5_000 });
   });
 
@@ -181,10 +158,10 @@ test.describe("Drag-drop file open", () => {
     await dropFiles(page, [NTDLL]);
 
     await expect(page.getByText("DOS Header", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("ntdll.dll", { exact: false }).first()).toBeVisible();
+    await expect(activeFile(page)).toHaveAttribute("title", NTDLL);
     await expect(page.getByTestId("file-drop-choice")).toHaveCount(0);
 
-    await page.getByRole("main").getByRole("button", { name: "Close" }).first().click();
+    await closeActiveFile(page);
     await expect(page.getByText("No file open").first()).toBeVisible({ timeout: 5_000 });
   });
 
@@ -203,15 +180,15 @@ test.describe("Drag-drop file open", () => {
   test("a page that handles drops keeps them: .exe on the PE viewer opens, no chooser", async ({
     tauriPage: page,
   }) => {
-    await gotoFreshPe(page);
+    await navigateTo(page, "/pe");
     await expect(page.getByText("No file open").first()).toBeVisible({ timeout: 10_000 });
 
     await dropFiles(page, [CMD]);
 
-    await expect(page.getByText("cmd.exe", { exact: false }).first()).toBeVisible({ timeout: 15_000 });
+    await expect(activeFile(page)).toHaveAttribute("title", CMD, { timeout: 15_000 });
     await expect(page.getByTestId("file-drop-choice")).toHaveCount(0);
 
-    await page.getByRole("main").getByRole("button", { name: "Close" }).first().click();
+    await closeActiveFile(page);
     await expect(page.getByText("No file open").first()).toBeVisible({ timeout: 5_000 });
   });
 });

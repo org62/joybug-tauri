@@ -11,7 +11,7 @@ import {
 import { formatTauriError, isBenignSessionError } from '@/lib/sessionHelpers';
 import { useNavigationChannel } from '@/hooks/useNavigationChannel';
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
-import { disassemblyNavigation } from '@/lib/navigationStore';
+import { disassemblyNavigation, type NavigationChannel } from '@/lib/navigationStore';
 import { NavHistoryStore } from '@/lib/navHistory';
 import { perfAsmLoadEnd, perfAsmLoadStart, type AsmLoadReason } from "@/lib/perf";
 import { hasUsableSymbols, type SymbolStatusKind } from '@/contexts/SessionContext';
@@ -191,7 +191,7 @@ export interface AssemblyViewState {
    *  while PC-follow owns the view. A fresh object is allocated on every
    *  navigation (even to the same address), so its identity change re-fires the
    *  view's scroll/selection effect. */
-  jumpTarget: { address: bigint } | null;
+  jumpTarget: { address: bigint; alignToTop?: boolean } | null;
   /** Bumps only on a full replace (goto / PC-follow / function load), never on a
    *  scroll extension. The view gates its PC-follow/jump auto-scroll on this so
    *  prepend/append don't re-fire it. */
@@ -278,6 +278,10 @@ export interface UseAssemblyViewOptions {
   disassemble?: AsmDisassembleFn;
   /** VA to disassemble first when using a file source. */
   initialAddress?: bigint;
+  /** Current visible instruction, owned by the file's workspace. */
+  scrollAnchor?: React.MutableRefObject<bigint | null>;
+  navigation?: NavigationChannel<string>;
+  historyRestore?: NavigationChannel<bigint>;
   /** Unified back/forward history for this view's dock scope. The hook pushes
    *  departed addresses on user navigation and consumes the store's
    *  disasmRestore channel. */
@@ -325,7 +329,8 @@ function isAddressInView(instructions: Instruction[], addr: bigint): boolean {
 }
 
 export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewState & AssemblyViewActions {
-  const { sessionId, isPaused, canLoad = true, pcAddress: pcAddressProp, registers = {}, resolveSymbol, symbolsRefreshKey, symbolStatuses, modules, disassemble, initialAddress, navHistory } = options;
+  const { sessionId, isPaused, canLoad = true, pcAddress: pcAddressProp, registers = {}, resolveSymbol, symbolsRefreshKey, symbolStatuses, modules, disassemble, initialAddress, scrollAnchor, navigation = disassemblyNavigation, navHistory, historyRestore } = options;
+  const initialScrollAnchor = useRef(scrollAnchor?.current ?? null);
 
   // State
   const [instructions, setInstructions] = useState<Instruction[]>([]);
@@ -339,7 +344,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   const [compareImage, setCompareImage] = useState(() => loadSettings().compareImage);
   // Where the last user navigation landed. A fresh object per call (even to the
   // same address) makes the view's scroll/selection effect re-fire on identity.
-  const [jumpTarget, setJumpTarget] = useState<{ address: bigint } | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<AssemblyViewState['jumpTarget']>(null);
   const setJumpTargetAddress = useCallback((address: bigint | null) => {
     setJumpTarget(address === null ? null : { address });
   }, []);
@@ -370,6 +375,11 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   });
 
   // Refs
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const lastRequestedAddress = useRef<bigint | null>(null);
   const requestInFlight = useRef(false);
   const listingRequest = useRef(0);
@@ -466,8 +476,9 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // (the user hasn't navigated away), the PC row is the user's position —
   // more precise than the view's anchor address.
   useEffect(() => {
+    if (disassemble) return;
     navHistory.currentDisasmAddress =
-      !disassemble && !userNavigatedAway.current && pcAddress !== null ? pcAddress : currentAddress;
+      !userNavigatedAway.current && pcAddress !== null ? pcAddress : currentAddress;
   }, [navHistory, currentAddress, pcAddress, disassemble]);
 
   // Why the next function load is requested, for the telemetry (`ui.asm.load.<reason>`).
@@ -493,10 +504,10 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     if (disassemble) {
       void disassemble(above ? 'backward' : 'forward', target, EXTEND_CHUNK).then(
         (rows) => {
-          if (request === decodeRequest.current) applyEdgeExtension(edge, target, rows);
+          if (mounted.current && request === decodeRequest.current) applyEdgeExtension(edge, target, rows);
         },
         () => {
-          if (request === decodeRequest.current) applyEdgeExtension(edge, target, []);
+          if (mounted.current && request === decodeRequest.current) applyEdgeExtension(edge, target, []);
         },
       );
       return;
@@ -556,9 +567,9 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     if (disassemble) {
       try {
         const rows = await disassemble('anchor', address, FILE_DISASM_COUNT);
-        if (request === decodeRequest.current) acceptReplacement(address, rows);
+        if (mounted.current && request === decodeRequest.current) acceptReplacement(address, rows);
       } catch (err) {
-        if (request !== decodeRequest.current) return;
+        if (!mounted.current || request !== decodeRequest.current) return;
         instructionsRef.current = [];
         setInstructions([]);
         setError(formatTauriError(err));
@@ -611,6 +622,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
 
   // Go to address with history management
   const goToAddressDirect = useCallback((address: bigint, opts?: GoToOptions) => {
+    if (disassemble && !mounted.current) return;
     const isAutoNavigation = opts?.auto ?? false;
     // Mark that user navigated away from PC (unless this is auto-navigation)
     if (!isAutoNavigation) {
@@ -628,13 +640,13 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     // row-accurate after in-view jump clicks, so prefer it over the anchor
     // (the sync effect above keeps it fed from the view's position).
     const record = opts?.record ?? !isAutoNavigation;
-    const departed = opts?.departedAddress ?? navHistory.currentDisasmAddress;
+    const departed = opts?.departedAddress ?? (scrollAnchor ? scrollAnchor.current : navHistory.currentDisasmAddress);
     if (record && departed !== null && departed !== address) {
       navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: departed });
     }
 
     loadDisassembly(address);
-  }, [navHistory, loadDisassembly]);
+  }, [navHistory, loadDisassembly, scrollAnchor, disassemble]);
 
   // Follow a jump/call target from a source row. Records the departed row so
   // "back" retraces every follow — including in-view targets, which only
@@ -645,13 +657,13 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     if (isAddressInView(instructionsRef.current, target)) {
       userNavigatedAway.current = true;
       navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: source });
-      navHistory.currentDisasmAddress = target;
+      if (!disassemble) navHistory.currentDisasmAddress = target;
       setJumpTargetAddress(target);
       moveWithinListing(target);
     } else {
       goToAddressDirect(target, { departedAddress: source });
     }
-  }, [navHistory, goToAddressDirect, moveWithinListing]);
+  }, [navHistory, goToAddressDirect, moveWithinListing, disassemble]);
 
   // Go to address with expression parsing
   const goToAddress = useCallback(async (expression: string, opts?: GoToOptions) => {
@@ -804,8 +816,23 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     const now = usableSymbolsByBase(symbolStatusesRef.current);
     prevSymbolStatuses.current = now;
     if (disassemble) {
-      // File mode: symbols come from one explicitly loaded file; reload.
-      invalidateListing("symbols_loaded");
+      const current = instructionsRef.current;
+      if (requestInFlight.current || !current.length) {
+        invalidateListing("symbols_loaded");
+        return;
+      }
+      const first = parseAddress(current[0].address);
+      if (first === null) return;
+      const listing = listingRequest.current;
+      const request = ++annotationRequestSeq.current;
+      void disassemble('forward', first, current.length).then((rows) => {
+        if (!mounted.current || listing !== listingRequest.current || request !== annotationRequestSeq.current) return;
+        if (!applyAnnotations(rows)) invalidateListing("symbols_loaded");
+      }).catch((err) => {
+        if (mounted.current && request === annotationRequestSeq.current) {
+          toastError(`Failed to refresh symbols in the listing: ${formatTauriError(err)}`);
+        }
+      });
       return;
     }
     // The modules whose symbols just became usable, or upgraded from export
@@ -819,7 +846,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       return listingTouchesRange(instructionsRef.current, Number(base), Number(base) + module.size);
     });
     if (relevant) refreshAnnotations();
-  }, [symbolsRefreshKey, disassemble, invalidateListing, refreshAnnotations]);
+  }, [symbolsRefreshKey, disassemble, invalidateListing, refreshAnnotations, applyAnnotations]);
 
   // The diagnostic disassembly switches (Settings -> Diagnostics) changed what
   // a listing contains: re-request the current one.
@@ -964,18 +991,23 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // PC-following effect so it runs first on mount and sets userNavigatedAway.
   // record: false — the cross-window jump records the departed location at the
   // dock level (tab switch, or an explicit push when no switch occurs).
-  useNavigationChannel(disassemblyNavigation, (addr) => {
-    goToAddress(addr, { record: false });
+  useNavigationChannel(navigation, (addr) => {
+    const fileAddress = disassemble ? parseAddress(addr) : null;
+    if (fileAddress !== null) goToAddressDirect(fileAddress, { record: false });
+    else void goToAddress(addr, { record: false });
   });
 
   // History restoration (unified back/forward). A channel, not a callback,
   // because the tab activation that precedes it may remount this view. No
   // history push — restoring is replay, not a new navigation. An address
   // already on screen (in-view follow entries) just scrolls, no reload.
-  useNavigationChannel(navHistory.disasmRestore, (addr) => {
+  useNavigationChannel(historyRestore ?? navHistory.disasmRestore, (addr) => {
     userNavigatedAway.current = true;
-    setJumpTargetAddress(addr);
-    navHistory.currentDisasmAddress = addr;
+    if (historyRestore) setJumpTarget({ address: addr, alignToTop: true });
+    else {
+      setJumpTargetAddress(addr);
+      navHistory.currentDisasmAddress = addr;
+    }
     if (isAddressInView(instructionsRef.current, addr)) moveWithinListing(addr);
     else loadDisassembly(addr);
   });
@@ -1059,24 +1091,18 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     // without being pulled back
   }, [pcAddress, pauseTick, sessionId, canLoad, currentAddress, goToAddressDirect, navHistory, moveWithinListing]);
 
-  // Invalidate every file promise on unmount/source change, including edge
-  // reads that reject after the image is closed and reopened at the same VA.
-  useLayoutEffect(() => {
-    if (!disassemble) return;
-    return () => {
-      listingRequest.current++;
-      decodeRequest.current = 0;
-      lastRequestedAddress.current = null;
-      requestInFlight.current = false;
-    };
-  }, [disassemble]);
-
   // File mode: disassemble the initial offset once on mount.
   useEffect(() => {
     if (!disassemble) return;
     if (lastRequestedAddress.current !== null) return;
+    if (initialScrollAnchor.current !== null) {
+      const address = initialScrollAnchor.current;
+      setJumpTarget({ address, alignToTop: true });
+      void loadDisassembly(address);
+      return;
+    }
     goToAddressDirect(initialAddress ?? 0n, { auto: true });
-  }, [disassemble, initialAddress, goToAddressDirect]);
+  }, [disassemble, initialAddress, goToAddressDirect, loadDisassembly]);
 
   // Clear state when the session ends or its process goes away (session mode
   // only). Keyed on `canLoad`, not `isPaused`: a running target is still a

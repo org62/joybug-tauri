@@ -68,7 +68,7 @@ function AppContent() {
   // departed host's snapshot is in place. A REPLACE (e.g. the PE reader
   // consuming its ?path= deep link) rewrites the current page, not a move.
   useEffect(() => {
-    const path = location.pathname + location.search;
+    const path = location.pathname === "/pe" ? "/pe" : location.pathname + location.search;
     if (navigationType === 'REPLACE') appNavHistory.currentPath = path;
     else appNavHistory.setRoute(path);
   }, [location.pathname, location.search, navigationType]);

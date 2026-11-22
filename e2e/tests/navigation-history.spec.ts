@@ -1,5 +1,5 @@
 import type { Page } from "../helpers/test-fixtures";
-import { test, expect, navigateTo, gotoFreshPe, APP_ORIGIN } from "../helpers/test-fixtures";
+import { test, expect, navigateTo, APP_ORIGIN } from "../helpers/test-fixtures";
 import {
   createAndStartSession,
   cleanupSession,
@@ -333,7 +333,8 @@ test.describe("Unified navigation history", () => {
     const NTDLL = "C:\\Windows\\System32\\ntdll.dll";
 
     // No history at all: back must not navigate anywhere (nor get stuck).
-    await gotoFreshPe(page);
+    await navigateTo(page, "/pe");
+    await expect(page.getByText("No file open").first()).toBeVisible();
     await resetNavHistory(page);
     await pressMouseBack(page);
     await page.keyboard.press("Alt+ArrowLeft");

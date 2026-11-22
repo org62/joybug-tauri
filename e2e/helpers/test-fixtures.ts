@@ -5,5 +5,4 @@
 export { test, expect } from "./test";
 export type { Fixtures, TestInfo } from "./test";
 export type { Page, Locator } from "./pw";
-export { navigateTo, gotoFreshPe } from "./lifecycle";
-export { APP_ORIGIN } from "./app";
+export { APP_ORIGIN, navigateTo } from "./app";

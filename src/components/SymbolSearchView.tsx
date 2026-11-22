@@ -69,6 +69,8 @@ interface SymbolSearchViewProps<T extends SymbolSearchItem> {
   onRowContextMenu?: (e: React.MouseEvent, item: T) => void;
   /** Clears results whenever this changes (e.g. session id / file path). */
   resetKey?: unknown;
+  /** Re-run the current query when the installed symbol table changes. */
+  refreshKey?: unknown;
   /** Dock tab id — "Go to" that tab focuses the search input. Omit outside a dock tab. */
   focusTabId?: string;
   /**
@@ -104,7 +106,7 @@ interface SymbolSearchViewProps<T extends SymbolSearchItem> {
  */
 export function SymbolSearchView<T extends SymbolSearchItem>({
   searchSymbols, enabled, placeholder, columnWidthsKey, historyKey, idleTitle, idleSubtitle, formatAddress,
-  onSelect, onRowContextMenu, resetKey, focusTabId, selectable, renderBulkBar,
+  onSelect, onRowContextMenu, resetKey, refreshKey, focusTabId, selectable, renderBulkBar,
   fetchPreviews, children,
 }: SymbolSearchViewProps<T>) {
   const focusRef = usePanelFocus<HTMLInputElement>(focusTabId);
@@ -113,6 +115,13 @@ export function SymbolSearchView<T extends SymbolSearchItem>({
   const [searching, setSearching] = useState(false);
   const [searched, setSearched] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestVersion = useRef(0);
+  const seenRefresh = useRef(refreshKey);
+  const invalidateSearch = useCallback(() => {
+    if (debounceRef.current !== null) clearTimeout(debounceRef.current);
+    debounceRef.current = null;
+    return ++requestVersion.current;
+  }, []);
 
   const { columnWidths, handleColumnResizeStart } = useColumnWidths(columnWidthsKey, DEFAULT_COLUMN_WIDTHS);
 
@@ -184,6 +193,8 @@ export function SymbolSearchView<T extends SymbolSearchItem>({
 
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  const symbolsRef = useRef(symbols);
+  symbolsRef.current = symbols;
   // Same order as the list's items, so the virtualizer's indices line up.
   const rowItems = useMemo(() => rows.map((r) => r.s), [rows]);
 
@@ -192,12 +203,15 @@ export function SymbolSearchView<T extends SymbolSearchItem>({
     const missing = visible.filter((s) => !previewsRef.current.has(s.va));
     if (missing.length === 0) return false;
     const data = await fetchPreviews(missing);
+    // The new rows may have requested previews while this batch owned the
+    // in-flight gate. Run the usual follow-up against the current results.
+    if (symbolsRef.current !== symbols) return true;
     setPreviews((prev) => {
       const next = new Map(prev);
       missing.forEach((s, i) => next.set(s.va, data[i] ?? null));
       return next;
     });
-  }, [fetchPreviews]);
+  }, [fetchPreviews, symbols]);
   // followUp: previews are fetched once per row, so the extra pass (catching
   // rows scrolled in mid-fetch) converges as soon as nothing is missing.
   const { virtualizerRef, schedule: schedulePreviewFetch } =
@@ -222,16 +236,17 @@ export function SymbolSearchView<T extends SymbolSearchItem>({
     anchorRef.current = null;
   }, []);
 
-  useEffect(() => () => { if (debounceRef.current) clearTimeout(debounceRef.current); }, []);
+  useEffect(() => () => { invalidateSearch(); }, [invalidateSearch]);
 
   // Clear everything when the underlying source changes or goes away.
   // (On mount this just re-sets the initial values — harmless.)
   useEffect(() => {
+    invalidateSearch();
     setTerm('');
     setSymbols([]);
     setSearched(false);
     setSearching(false);
-  }, [resetKey]);
+  }, [invalidateSearch, resetKey]);
 
   // A new result set (including the reset above clearing it) invalidates the selection.
   useEffect(() => { clearSelection(); }, [symbols, clearSelection]);
@@ -270,21 +285,34 @@ export function SymbolSearchView<T extends SymbolSearchItem>({
     [selected, symbols],
   );
 
-  const runSearch = useCallback(async (trimmed: string) => {
+  const runSearch = useCallback(async (trimmed: string, version: number) => {
+    let result: T[];
     try {
-      setSymbols(await searchSymbols(trimmed, SEARCH_LIMIT));
+      result = await searchSymbols(trimmed, SEARCH_LIMIT);
     } catch (error) {
+      if (version !== requestVersion.current) return;
       console.error('Symbol search failed:', error);
-      setSymbols([]);
+      result = [];
     }
+    if (version !== requestVersion.current) return;
+    setSymbols(result);
     setSearched(true);
     setSearching(false);
   }, [searchSymbols]);
 
+  useEffect(() => {
+    if (Object.is(seenRefresh.current, refreshKey)) return;
+    seenRefresh.current = refreshKey;
+    const trimmed = term.trim();
+    if (!enabled || trimmed.length < MIN_SEARCH_CHARS) return;
+    setSearching(true);
+    void runSearch(trimmed, invalidateSearch());
+  }, [enabled, invalidateSearch, refreshKey, runSearch, term]);
+
   const onChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
     setTerm(value);
-    if (debounceRef.current) clearTimeout(debounceRef.current);
+    const version = invalidateSearch();
     const trimmed = value.trim();
     if (trimmed.length < MIN_SEARCH_CHARS) {
       setSymbols([]);
@@ -293,8 +321,8 @@ export function SymbolSearchView<T extends SymbolSearchItem>({
       return;
     }
     setSearching(true);
-    debounceRef.current = setTimeout(() => { void runSearch(trimmed); }, DEBOUNCE_MS);
-  }, [runSearch]);
+    debounceRef.current = setTimeout(() => { void runSearch(trimmed, version); }, DEBOUNCE_MS);
+  }, [invalidateSearch, runSearch]);
 
   // Enter is the explicit "search this" gesture: it skips the remaining debounce
   // and records the term. Recall history therefore only collects terms the user
@@ -303,11 +331,10 @@ export function SymbolSearchView<T extends SymbolSearchItem>({
     if (e.key !== 'Enter') return;
     const trimmed = term.trim();
     if (trimmed.length < MIN_SEARCH_CHARS) return;
-    if (debounceRef.current) clearTimeout(debounceRef.current);
     pushInputHistory(historyKey, trimmed);
     setSearching(true);
-    void runSearch(trimmed);
-  }, [term, historyKey, runSearch]);
+    void runSearch(trimmed, invalidateSearch());
+  }, [term, historyKey, invalidateSearch, runSearch]);
 
   // Clicking a hit also proves the term good, which covers the common flow of
   // typing, waiting for the debounce, and picking a row without ever pressing Enter.

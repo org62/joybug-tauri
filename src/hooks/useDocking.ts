@@ -1,5 +1,5 @@
 import React from "react";
-import { LayoutData, LayoutBase, TabData } from "rc-dock";
+import { BoxData, LayoutData, LayoutBase, PanelData, TabData } from "rc-dock";
 
 /** Where a tab should land when it is opened into a layout that lacks it. */
 export interface TabPlacement {
@@ -14,6 +14,8 @@ export interface TabPlacement {
 export interface DockingConfig {
   storagePrefix?: string;
   initialLayout: LayoutData;
+  /** Initial selected tabs, without changing which panels are open. */
+  initialSelectedTabs?: readonly string[] | null;
   initialTabContents: { [key: string]: TabData };
   tabContentMap: Record<string, React.ReactElement>;
   tabContentFactory?: (tabId: string) => React.ReactElement | null;
@@ -36,6 +38,9 @@ export interface DockingOperations {
   setFocusedPanelByElement: (element: HTMLElement) => void;
   /** Active tab of the panel containing `tabId` (null if the tab is gone). */
   activeTabOf: (tabId: string) => string | null;
+  getSelectedTabs: () => string[];
+  /** Restore selections without reopening tabs. Null uses the configured defaults. */
+  restoreSelectedTabs: (selected: readonly string[] | null) => void;
   onLayoutChange: (
     newLayout: LayoutBase
   ) => void;
@@ -204,6 +209,40 @@ function activeTabOfPanelWith(box: any, tabId: string): string | null {
   return panel ? (panel.activeId ?? panel.tabs[0].id) : null;
 }
 
+function selectedTabs(layout: LayoutData): string[] {
+  const selected = new Set<string>();
+  for (const box of [layout.dockbox, layout.floatbox, layout.windowbox, layout.maxbox]) {
+    collectActiveTabIds(box, selected);
+  }
+  return [...selected];
+}
+
+function selectSurvivingTabs(box: BoxData, selected: readonly string[]): BoxData {
+  let changed = false;
+  const children = box.children.map((child): BoxData | PanelData => {
+    let next = child;
+    if ("children" in child) {
+      next = selectSurvivingTabs(child, selected);
+    } else {
+      const activeId = selected.find((id) => child.tabs.some((tab) => tab.id === id));
+      if (activeId && activeId !== child.activeId) next = { ...child, activeId };
+    }
+    if (next !== child) changed = true;
+    return next;
+  });
+  return changed ? { ...box, children } : box;
+}
+
+function layoutWithSelection(layout: LayoutData, selected: readonly string[]): LayoutData {
+  const dockbox = selectSurvivingTabs(layout.dockbox, selected);
+  const floatbox = layout.floatbox && selectSurvivingTabs(layout.floatbox, selected);
+  const windowbox = layout.windowbox && selectSurvivingTabs(layout.windowbox, selected);
+  const maxbox = layout.maxbox && selectSurvivingTabs(layout.maxbox, selected);
+  if (dockbox === layout.dockbox && floatbox === layout.floatbox &&
+      windowbox === layout.windowbox && maxbox === layout.maxbox) return layout;
+  return { ...layout, dockbox, floatbox, windowbox, maxbox };
+}
+
 /** Collect all tab IDs present in a layout box tree */
 function collectTabIds(box: any): string[] {
   const ids = new Set<string>();
@@ -231,12 +270,13 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
   const TAB_ID_COUNTER_STORAGE_KEY = `${storagePrefix}.tab_id_counter`;
 
   const [layout, setLayout] = React.useState<LayoutData>(() => {
+    let layout = initialLayout;
     try {
       const savedLayout = localStorage.getItem(LAYOUT_STORAGE_KEY);
-      return savedLayout ? JSON.parse(savedLayout) : initialLayout;
-    } catch {
-      return initialLayout;
-    }
+      if (savedLayout) layout = JSON.parse(savedLayout);
+    } catch { /* use the configured layout */ }
+    if (config.initialSelectedTabs === undefined) return layout;
+    return layoutWithSelection(layout, config.initialSelectedTabs ?? selectedTabs(initialLayout));
   });
 
   const [tabContents, setTabContents] = React.useState<{
@@ -263,7 +303,9 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
   // a switch caused by history restoration (showTab with recordHistory: false) so the diff
   // doesn't re-record it.
   const activeTabSetRef = React.useRef<Set<string>>(collectActiveTabIds(layout.dockbox));
-  const navTargetRef = React.useRef<string | null>(null);
+  const navTargetRef = React.useRef<string | true | null>(null);
+  const layoutRef = React.useRef(layout);
+  layoutRef.current = layout;
   const onTabSwitchRef = React.useRef(config.onTabSwitch);
   onTabSwitchRef.current = config.onTabSwitch;
 
@@ -531,6 +573,17 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
     });
   }, [LAYOUT_STORAGE_KEY, onTabsChanged, placement]);
 
+  const getSelectedTabs = React.useCallback(() => selectedTabs(layoutRef.current), []);
+
+  const restoreSelectedTabs = React.useCallback((selection: readonly string[] | null) => {
+    const selected = selection ?? selectedTabs(initialLayout);
+    setLayout((current) => {
+      const next = layoutWithSelection(current, selected);
+      if (next !== current) navTargetRef.current = true;
+      return next;
+    });
+  }, [initialLayout]);
+
   const onLayoutChange = React.useCallback(
     (
       newLayout: LayoutBase
@@ -645,8 +698,7 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
     const switchedTo = gained[0];
 
     // A switch we initiated via history restoration — don't record.
-    if (restoreTarget === switchedTo) return;
-
+    if (restoreTarget === true || restoreTarget === switchedTo) return;
     // If the departing tab no longer exists anywhere, it was closed (not switched away from) —
     // don't record it, otherwise "back" would reopen a just-closed tab.
     if (!findPanelContaining(layout.dockbox, switchedFrom)) return;
@@ -672,5 +724,7 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
     setFocusedPanelByElement,
     closeActiveTab,
     activeTabOf,
+    getSelectedTabs,
+    restoreSelectedTabs,
   };
 }

@@ -9,6 +9,7 @@ interface PeSymbolsViewProps {
   fetchPreviews?: (items: PeSymbol[]) => Promise<(SymbolPreview | null)[]>;
   symbolsLoaded: boolean;
   symbolCount: number;
+  refreshKey: string;
   mapping: PeMapping;
   mode: AddrMode;
   onGoToHex: (offset: number) => void;
@@ -20,7 +21,7 @@ interface PeSymbolsViewProps {
  * file-backed search instead of the session context, with addresses rendered
  * per the viewer's VA/RVA/file-offset display mode.
  */
-export const PeSymbolsView: React.FC<PeSymbolsViewProps> = ({ searchSymbols, fetchPreviews, symbolsLoaded, symbolCount, mapping, mode, onGoToHex, onGoToDisasm }) => {
+export const PeSymbolsView: React.FC<PeSymbolsViewProps> = ({ searchSymbols, fetchPreviews, symbolsLoaded, symbolCount, refreshKey, mapping, mode, onGoToHex, onGoToDisasm }) => {
   const navigate = useCallback((s: PeSymbol) => {
     const t = tripleFromVa(mapping, BigInt(s.va));
     if (s.is_function) onGoToDisasm(t.va);
@@ -31,11 +32,12 @@ export const PeSymbolsView: React.FC<PeSymbolsViewProps> = ({ searchSymbols, fet
     <SymbolSearchView<PeSymbol>
       searchSymbols={searchSymbols}
       enabled={symbolsLoaded}
+      refreshKey={refreshKey}
       placeholder={symbolsLoaded ? "Search symbols…" : "Load symbols to search"}
       columnWidthsKey="peSymbolsView.columnWidths"
       historyKey="symbol-search"
       idleTitle={symbolsLoaded ? `${symbolCount.toLocaleString()} symbols are loaded` : "No symbols loaded"}
-      idleSubtitle={symbolsLoaded ? undefined : "Load a PDB from the toolbar to search symbols"}
+      idleSubtitle={symbolsLoaded ? undefined : "Use the Symbols menu to find or load symbols"}
       formatAddress={(s) => formatAddr(tripleFromVa(mapping, BigInt(s.va)), mode)}
       fetchPreviews={fetchPreviews}
       onSelect={navigate}

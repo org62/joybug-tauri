@@ -1,4 +1,4 @@
-import { test, expect, navigateTo, gotoFreshPe } from "../helpers/test-fixtures";
+import { test, expect, navigateTo } from "../helpers/test-fixtures";
 import { ASM_PANEL, ASM_ROW, HEX_ADDRESS, SELECTED_ROW, hexPanelFor } from "../helpers/selectors";
 import { fixtureExe, rowAddress } from "../helpers/session-helpers";
 import { openPe, leaf, leafLink, pick } from "../helpers/pe-helpers";
@@ -15,9 +15,7 @@ const pickAddrMode = (page: Page, option: string) => pick(page, "pe-addr-mode", 
 
 test.describe("PE Viewer", () => {
   test("empty page shows the placeholder", async ({ tauriPage: page }) => {
-    // gotoFreshPe forces a full load so the placeholder is asserted against a
-    // genuine fresh start, not a PE another test opened and left cached.
-    await gotoFreshPe(page);
+    await navigateTo(page, "/pe");
     await expect(page.getByText("No file open").first()).toBeVisible({
       timeout: 10_000,
     });
@@ -41,7 +39,7 @@ test.describe("PE Viewer", () => {
     await expect(page.getByText("Imports", { exact: false }).first()).toBeVisible();
 
     // Dock tabs and the loaded file name.
-    await expect(page.getByText("Symbols", { exact: true }).first()).toBeVisible();
+    await expect(page.locator(".dock-tab", { hasText: /^Symbols$/ })).toBeVisible();
     await expect(page.getByText("Strings", { exact: true }).first()).toBeVisible();
     await expect(page.getByText("Disassembly", { exact: true }).first()).toBeVisible();
     await expect(page.getByText("ntdll.dll", { exact: false }).first()).toBeVisible();

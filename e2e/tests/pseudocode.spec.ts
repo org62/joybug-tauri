@@ -1,6 +1,7 @@
 import { test, expect, navigateTo } from "../helpers/test-fixtures";
 import type { Page } from "../helpers/test-fixtures";
 import { createAndStartSession, cleanupSession, closeWindow, fixtureExe, goToWindow, invoke } from "../helpers/session-helpers";
+import { openPe } from "../helpers/pe-helpers";
 import {
   waitForPaused,
   waitForModuleSymbols,
@@ -147,8 +148,11 @@ test.describe("Pseudocode", () => {
 
   test("decompiles a file in the image viewer, with no process", async ({ tauriPage: page }) => {
     const file = fixtureExe("hello_c");
-    if ((await page.url()).includes("/pe")) await navigateTo(page, "/");
-    await navigateTo(page, "/pe?path=" + encodeURIComponent(file));
+    // Read the default base before opening the UI document; pe_open would
+    // otherwise replace its live backend buffer.
+    const summary = await invoke(page, "pe_open", { path: file, base: null, pdbPath: null });
+    await invoke(page, "pe_close", { path: file });
+    await openPe(page, file);
 
     // The tab opens on the file's entry point.
     await dockTab(page, "Pseudocode").click();
@@ -159,7 +163,6 @@ test.describe("Pseudocode", () => {
     await expect(page.getByTestId("pseudocode-row-gutter")).toHaveCount(0);
 
     // What the view shows is what the backend decompiles at the entry point.
-    const summary = await invoke(page, "pe_open", { path: file, base: null, pdbPath: null });
     const entry = BigInt(summary.base) + BigInt(summary.info.nt_headers.OptionalHeader.AddressOfEntryPoint);
     const outcome = await invoke(page, "pe_decompile", {
       path: file,
@@ -205,11 +208,8 @@ test.describe("Pseudocode", () => {
 
   test("does not consume a session's pending instruction in the image viewer", async ({ tauriPage: page }) => {
     await configureMinimalStopSettings(page);
-    // Leave no cached image host mounted to consume the pending request before
-    // the next file has opened.
     await navigateTo(page, "/pe");
-    const closeFile = page.getByRole("button", { name: "Close", exact: true });
-    if (await closeFile.count()) await closeFile.click();
+    await expect(page.getByText("No file open").first()).toBeVisible();
     await expect(page.locator(PSEUDOCODE_PANEL)).toHaveCount(0);
     const file = fixtureExe("hello_c");
     const sessionId = await createAndStartSession(page, "Pseudocode scope", `${file} pseudocode-scope`);
@@ -228,7 +228,7 @@ test.describe("Pseudocode", () => {
       // No pseudocode tab is mounted to consume this session-scoped request.
       await expect(page.locator(PSEUDOCODE_PANEL)).toHaveCount(0);
       await page.locator(SELECTED_ROW).first().click();
-      await navigateTo(page, `/pe?path=${encodeURIComponent(file)}`);
+      await openPe(page, file);
       await page.waitForURL(/\/pe$/, { timeout: 10_000 });
       await dockTab(page, "Pseudocode").click();
       await expect(page.locator(PSEUDOCODE_CODE_ROW).first()).toBeVisible({ timeout: 30_000 });

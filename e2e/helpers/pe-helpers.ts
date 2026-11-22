@@ -1,20 +1,31 @@
-import { expect, type Page } from "./test-fixtures";
-import { navigateTo } from "./test-fixtures";
+import { expect } from "./expect";
+import type { Page } from "./pw";
+import { IMAGE_HEADER_GROUP } from "./launch-commands";
+import { navigateTo } from "./app";
 
-/** Open a PE in the standalone viewer by deep link and wait for its tree. */
+export const activeFile = (page: Page) =>
+  page.getByRole("main").getByRole("button", { name: "Open files", exact: true });
+
+export async function closeActiveFile(page: Page): Promise<void> {
+  await activeFile(page).click();
+  const close = page.getByRole("menuitem", { name: "Close file", exact: true });
+  await expect(close).toBeVisible();
+  await expect(close).not.toHaveAttribute("data-disabled", { timeout: 20_000 });
+  await close.click();
+}
+
+/** Dispatch the app's seam for native file drops, which WebDriver cannot drive. */
+export async function dropFiles(page: Page, paths: string[]): Promise<void> {
+  await page.evaluate((p: string[]) => {
+    window.dispatchEvent(new CustomEvent("joybug:test-file-drop", { detail: { paths: p } }));
+  }, paths);
+}
+
+/** Open an image through the standalone viewer's deep link. */
 export async function openPe(page: Page, path: string): Promise<void> {
-  // Leave the PE route first so the page remounts: its component state (the
-  // active dock tab, the tree's fold state, emulation/xref picks) otherwise
-  // carries over from the previous test. The open file itself is kept by the
-  // page's module-level snapshot, so re-opening the same path is instant.
-  if ((await page.url()).includes("/pe")) await navigateTo(page, "/");
   await navigateTo(page, "/pe?path=" + encodeURIComponent(path));
-  // The snapshot shows the previously opened file until the deep link's load
-  // lands, so "DOS Header" alone is not proof: wait for this file's name in
-  // the toolbar, which only changes when the new summary is in.
-  const fileName = path.split(/[\\/]/).pop()!;
-  await expect(page.getByText(fileName, { exact: false }).first()).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("DOS Header", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
+  await expect(activeFile(page)).toHaveAttribute("title", path, { timeout: 15_000 });
+  await expect(page.getByText(IMAGE_HEADER_GROUP, { exact: true }).first()).toBeVisible({ timeout: 15_000 });
 }
 
 /** A structure-tree leaf row, located by its label. */

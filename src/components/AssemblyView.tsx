@@ -11,7 +11,7 @@ import { Switch } from "./ui/switch";
 import { Label } from "./ui/label";
 import { Cpu, ArrowLeft, ArrowRight, RefreshCw, ChevronRight, Circle, CircleDot, Wrench, Copy, Bookmark, FileCode, HardDrive, LocateFixed, Zap, Undo2, Ellipsis, Crosshair, Play } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
-import { pseudocodeNavigation, sourceNavigation } from "@/lib/navigationStore";
+import { pseudocodeNavigation, sourceNavigation, type NavigationChannel } from "@/lib/navigationStore";
 import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS } from "@/lib/utils";
 import { useAssemblyView, buildAsmRows, Instruction, AsmDisassembleFn, type AsmModuleRange, type AsmSymbolStatus } from "@/hooks/useAssemblyView";
 import { NavHistoryStore } from "@/lib/navHistory";
@@ -53,6 +53,7 @@ const TRACE_POPUP_MAX_PASSES = 20;
 // keyboard actions. Shared empty value so a redundant clear is a no-op render.
 interface Selection { addrs: Set<string>; anchor: string | null }
 const EMPTY_SELECTION: Selection = { addrs: new Set(), anchor: null };
+interface ScrollTarget { address: bigint; alignToTop?: boolean }
 
 interface AssemblyViewProps {
   sessionId?: string;
@@ -106,9 +107,13 @@ interface AssemblyViewProps {
   translateGotoInput?: (address: bigint) => bigint;
   /** Unified back/forward history for this view's dock scope. */
   navHistory: NavHistoryStore;
+  navigation?: NavigationChannel<string>;
+  historyRestore?: NavigationChannel<bigint>;
+  /** VA of the top visible instruction; owned by the document. */
+  scrollAnchor?: React.MutableRefObject<bigint | null>;
 }
 
-export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, address, registers, resolveSymbol, breakpointAddresses, emulation, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStatuses, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory }: AssemblyViewProps) {
+export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, address, registers, resolveSymbol, breakpointAddresses, emulation, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStatuses, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
   const [addressInput, setAddressInput] = useState("");
   // Inline assembly input state
   const [assembleTarget, setAssembleTarget] = useState<{ address: string; defaultText: string } | null>(null);
@@ -172,6 +177,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
     disassemble,
     initialAddress,
     navHistory,
+    navigation,
+    historyRestore,
+    scrollAnchor,
   });
 
   // Display rows: instructions plus a label row above each exact-symbol hit.
@@ -286,9 +294,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
   // sync of the code views (a mounted Source / Pseudocode tab scrolls to the
   // matching line; neither steals the active tab).
   const handleRowClick = useCallback((addr: string) => {
-    sourceNavigation.request(addr);
+    if (!disassemble) sourceNavigation.request(addr);
     pseudocodeNavigation.request({ scope: pseudocodeScope, address: addr });
-  }, [pseudocodeScope]);
+  }, [pseudocodeScope, disassemble]);
 
   // Right-click keeps an existing multi-selection (so the menu can act on it)
   // but collapses to the clicked row when it lands outside the selection —
@@ -340,29 +348,49 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
 
   // Last requested centering target — re-applied when a hidden dock tab
   // becomes visible again (see the ResizeObserver effect below).
-  const centerTargetRef = useRef<bigint | null>(null);
+  const centerTargetRef = useRef<ScrollTarget | null>(null);
+  const waitingToReveal = useRef(false);
+  const loadingForScroll = useRef(isLoading);
+  useLayoutEffect(() => { loadingForScroll.current = isLoading; }, [isLoading]);
   const centerSequence = useRef(0);
   const gestureRequest = useRef<number | null>(null);
   const anchor = jumpTarget?.address ?? pcAddress ?? initialAddress ?? null;
+  const alignToTop = jumpTarget?.alignToTop;
+
+  const recordVisibleAnchor = useCallback((el: HTMLElement) => {
+    if (!scrollAnchor || el.clientHeight === 0 || waitingToReveal.current) return;
+    const rows = rowsForScrollRef.current;
+    let index = Math.floor(el.scrollTop / ASSEMBLY_ROW_HEIGHT);
+    while (index < rows.length && rows[index].kind === 'label') index++;
+    const row = rows[index];
+    if (row?.kind !== 'insn') return;
+    const address = BigInt(row.insn.address);
+    scrollAnchor.current = address;
+    // Keep the actual visible instruction if a mounted dock tab is hidden.
+    centerTargetRef.current = { address, alignToTop: true };
+  }, [scrollAnchor]);
 
   const markScrollGesture = useCallback(() => {
     gestureRequest.current = listingRequest.current;
     centerTargetRef.current = null;
+    waitingToReveal.current = false;
     centerSequence.current++;
   }, [listingRequest]);
 
-  const scrollToInstruction = useCallback((addr: bigint) => {
-    centerTargetRef.current = addr;
+  const scrollToInstruction = useCallback((target: ScrollTarget) => {
+    centerTargetRef.current = target;
+    waitingToReveal.current = !!scrollAnchor;
     const sequence = ++centerSequence.current;
     const request = listingRequest.current;
     const apply = () => {
       if (sequence !== centerSequence.current || request !== listingRequest.current) return;
+      if (scrollAnchor && loadingForScroll.current) return;
       // rc-dock keeps inactive tabs mounted at zero size; scrolling a 0-height
       // viewport computes a clamped offset of 0 and "succeeds". Bail instead —
       // the visibility observer re-centers when the tab is shown.
       const el = virtualizerRef.current?.scrollElement;
       if (!el || el.clientHeight === 0) return;
-      const key = `0X${addr.toString(16).toUpperCase()}`;
+      const key = `0X${target.address.toString(16).toUpperCase()}`;
       // Target the instruction row, not its label — centering the instruction
       // keeps the label visible one row above.
       const index = rowsForScrollRef.current.findIndex(
@@ -376,30 +404,37 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
         // slow frame under load) would "center" against a zero or stale height
         // and land the row at the top instead. Rows are fixed-height, so the
         // row's offset is its index times the row height.
-        const offset = index * ASSEMBLY_ROW_HEIGHT - (el.clientHeight - ASSEMBLY_ROW_HEIGHT) / 2;
-        virtualizerRef.current?.scrollToOffset(Math.max(0, offset), { align: 'start' });
+        const offset = index * ASSEMBLY_ROW_HEIGHT - (target.alignToTop ? 0 : (el.clientHeight - ASSEMBLY_ROW_HEIGHT) / 2);
+        if (scrollAnchor) {
+          el.scrollTop = Math.max(0, offset);
+          waitingToReveal.current = false;
+          recordVisibleAnchor(el);
+        } else {
+          virtualizerRef.current?.scrollToOffset(Math.max(0, offset), { align: 'start' });
+        }
       }
     };
     applyOverFrames(apply);
-  }, [listingRequest]);
+  }, [listingRequest, scrollAnchor, recordVisibleAnchor]);
 
   // Go-to-PC button: hand control back to PC-follow, then re-center the PC row
   // if it's already loaded (a reload re-centers via the PC scroll effect).
   const handleGoToPC = useCallback(() => {
     goToPC();
     gestureRequest.current = null;
-    if (pcAddress !== null) scrollToInstruction(pcAddress);
+    if (pcAddress !== null) scrollToInstruction({ address: pcAddress });
   }, [goToPC, pcAddress, scrollToInstruction]);
 
   // A new navigation outranks old scrolling, even if it stays in the listing.
   useLayoutEffect(() => {
     gestureRequest.current = null;
-    if (anchor !== null) scrollToInstruction(anchor);
+    if (anchor !== null) scrollToInstruction({ address: anchor, alignToTop });
     else {
       centerTargetRef.current = null;
+      waitingToReveal.current = false;
       centerSequence.current++;
     }
-  }, [anchor, jumpTarget, followSeq, scrollToInstruction]);
+  }, [anchor, alignToTop, jumpTarget, followSeq, scrollToInstruction]);
 
   // A replacement can arrive after the user has wheeled on the old rows.
   const handledLoad = useRef(loadGeneration);
@@ -408,9 +443,11 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
     if (handledLoad.current === loadGeneration) return;
     handledLoad.current = loadGeneration;
     if (anchor !== null && gestureRequest.current !== listingRequest.current) {
-      scrollToInstruction(anchor);
+      scrollToInstruction({ address: anchor, alignToTop });
+    } else if (virtualizerRef.current?.scrollElement) {
+      recordVisibleAnchor(virtualizerRef.current.scrollElement);
     }
-  }, [anchor, loadGeneration, listingRequest, scrollToInstruction]);
+  }, [anchor, alignToTop, loadGeneration, listingRequest, scrollToInstruction, recordVisibleAnchor]);
 
   // A PC move (or goto) that lands while the Disassembly tab is hidden scrolls
   // a 0-height viewport into nowhere — re-center once the panel is shown.
@@ -419,7 +456,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
   // Selection marks the exact navigation target, not the file's entry or PC.
   // Re-assert it when the replacement that fulfills the navigation arrives.
   useEffect(() => {
-    if (jumpTarget !== null) {
+    if (jumpTarget !== null && !jumpTarget.alignToTop) {
       const key = `0X${jumpTarget.address.toString(16).toUpperCase()}`;
       setSelection({ addrs: new Set([key]), anchor: key });
     }
@@ -443,9 +480,11 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
       if (el) el.scrollTop += prependSignal.count * ASSEMBLY_ROW_HEIGHT;
     }
     if (anchor !== null && gestureRequest.current !== listingRequest.current) {
-      scrollToInstruction(anchor);
+      scrollToInstruction({ address: anchor, alignToTop });
+    } else if (virtualizerRef.current?.scrollElement) {
+      recordVisibleAnchor(virtualizerRef.current.scrollElement);
     }
-  }, [prependSignal, appendSeq, anchor, listingRequest, scrollToInstruction]);
+  }, [prependSignal, appendSeq, anchor, alignToTop, listingRequest, scrollToInstruction, recordVisibleAnchor]);
 
   // An in-place annotation refresh (symbols landed) can add or remove label
   // rows above the viewport. Keep the instruction at the top of the viewport
@@ -501,8 +540,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
   const handleViewportScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     syncScrollLeft(el.scrollLeft);
+    recordVisibleAnchor(el);
     if (scrollbarPointer.current !== null) maybeExtendAtEdges(el, el.scrollTop);
-  }, [syncScrollLeft, maybeExtendAtEdges]);
+  }, [syncScrollLeft, maybeExtendAtEdges, recordVisibleAnchor]);
 
   useEffect(() => {
     const panel = containerRef.current;

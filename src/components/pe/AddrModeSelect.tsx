@@ -12,10 +12,11 @@ const MODES = Object.keys(ADDR_MODE_LABELS) as AddrMode[];
 export const AddrModeSelect: React.FC<{
   value: AddrMode;
   onChange: (mode: AddrMode) => void;
+  disabled?: boolean;
   className?: string;
   "data-testid"?: string;
-}> = ({ value, onChange, className, "data-testid": testId }) => (
-  <Select value={value} onValueChange={(v) => onChange(v as AddrMode)}>
+}> = ({ value, onChange, disabled, className, "data-testid": testId }) => (
+  <Select value={value} onValueChange={(v) => onChange(v as AddrMode)} disabled={disabled}>
     <SelectTrigger size="xs" className={className} title="Address display mode" data-testid={testId}>
       <SelectValue />
     </SelectTrigger>

@@ -8,6 +8,8 @@ export interface DockingLayoutProps extends DockingConfig {
   children?: React.ReactNode;
   className?: string;
   style?: React.CSSProperties;
+  /** Tab contents provide their own scrolling and size constraints. */
+  selfScrollingPanes?: boolean;
   onAddTab?: () => void;
   onResetLayout?: () => void;
   onToggleTab?: (tabId: string) => void;
@@ -24,10 +26,12 @@ export interface DockingLayoutRef {
   closeActiveTab: () => void;
   /** Active tab of the panel containing `tabId` (null if the tab is gone). */
   activeTabOf: (tabId: string) => string | null;
+  getSelectedTabs: () => string[];
+  restoreSelectedTabs: (selected: readonly string[] | null) => void;
 }
 
 const DockingLayoutComponent = React.forwardRef<DockingLayoutRef, DockingLayoutProps>(
-  ({ children, className, style, onAddTab, onResetLayout, onToggleTab, onTabsChanged, ...config }, ref) => {
+  ({ children, className, style, selfScrollingPanes, onAddTab, onResetLayout, onToggleTab, onTabsChanged, ...config }, ref) => {
     const { resolvedTheme } = useTheme();
     const docking = useDocking({ ...config, onTabsChanged });
 
@@ -45,6 +49,8 @@ const DockingLayoutComponent = React.forwardRef<DockingLayoutRef, DockingLayoutP
       showTab: docking.showTab,
       closeActiveTab: docking.closeActiveTab,
       activeTabOf: docking.activeTabOf,
+      getSelectedTabs: docking.getSelectedTabs,
+      restoreSelectedTabs: docking.restoreSelectedTabs,
       getActiveTabs: () => {
         const activeTabIds: string[] = [];
         const findTabIds = (box: any) => {
@@ -111,7 +117,7 @@ const DockingLayoutComponent = React.forwardRef<DockingLayoutRef, DockingLayoutP
         <DockLayout
           key={resolvedTheme}
           layout={docking.layout}
-          loadTab={enhancedLoadTab}
+          loadTab={selfScrollingPanes ? docking.loadTab : enhancedLoadTab}
           onLayoutChange={docking.onLayoutChange}
           style={{
             position: "absolute",

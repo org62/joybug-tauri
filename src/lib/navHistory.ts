@@ -23,7 +23,7 @@
 // - A dock host (SessionDocked / PeReader) registers a dock controller that can
 //   activate a tab without re-recording history, resolve which tab a restore
 //   would displace (for the forward stack), and names its disassembly tab and
-//   its *scope* (session id / PE file path). Tab/address parts of a location
+//   its *scope* (session id / image generation). Tab/address parts of a location
 //   are only restored into the scope they were recorded in.
 // - useAssemblyView feeds `currentDisasmAddress`, pushes on address
 //   navigations, and consumes `disasmRestore` (a NavigationChannel, because
@@ -39,7 +39,7 @@ export interface NavLocation {
   /** Address the disassembly view showed when this location was left
    *  (only for the disassembly tab). */
   disasmAddress?: bigint;
-  /** Dock host scope the tab/address belong to (session id, PE file path).
+  /** Dock host scope the tab/address belong to (session id, image generation).
    *  Guards restores: an address from another file/session is meaningless. */
   scope?: string;
 }
@@ -65,12 +65,16 @@ function dedupeConsecutive(stack: NavLocation[]): NavLocation[] {
 export interface NavDockController {
   /** Dock tab id of the disassembly view within this host. */
   disasmTabId: string;
-  /** Identity of what the host shows (session id, PE file path). */
+  /** Route hosting this controller, without a consumed image-open query. */
+  path: string;
+  /** Identity of what the host shows (session id, image generation). */
   scope: string | undefined;
   /** Activate a dock tab without recording the switch into history. */
-  restoreTab: (tabId: string) => void;
+  restoreTab: (tabId: string) => boolean;
   /** Active tab of the panel containing `tabId` (null if the tab is gone). */
   activeTabOf: (tabId: string) => string | null;
+  getDisasmAddress?: () => bigint | null;
+  disasmRestore?: NavigationChannel<bigint>;
 }
 
 export interface NavRouterController {
@@ -93,6 +97,7 @@ export class NavHistoryStore {
   private forwardStack: NavLocation[] = [];
   private dock: NavDockController | null = null;
   private router: NavRouterController | null = null;
+  private scopeActivators = new Map<string, (scope: string) => boolean>();
   private notifyScheduled = false;
   private listeners = new Set<() => void>();
   /** Restore coalescing (see navigate()): the location awaiting restoration. */
@@ -115,15 +120,16 @@ export class NavHistoryStore {
   /** Register the dock host. Returns an unregister function for effect cleanup. */
   setController(controller: NavDockController): () => void {
     this.dock = controller;
-    // A re-registration (deps changed, StrictMode replay) is not a departure.
-    this.departedHost = {};
-    // A cross-route restore: apply its tab/address now that the host exists
-    // (only into the scope it was recorded in — setRoute() drops a pending
-    // restore whose page never arrived).
+    if (controller.path === this.currentPath) this.departedHost = {};
     const pending = this.pendingHostRestore;
-    if (pending) {
-      this.pendingHostRestore = null;
-      if (pending.host.scope === controller.scope) this.applyHost(pending.host);
+    if (pending?.path === controller.path) {
+      // Switching scopes or dock tabs can replace rc-dock's mounted panes.
+      // Do it after the registering layout effect and its ref commits settle.
+      queueMicrotask(() => {
+        if (this.dock === controller && this.pendingHostRestore === pending) {
+          this.restoreHost(pending.path, pending.host);
+        }
+      });
     }
     return () => {
       if (this.dock !== controller) return;
@@ -138,6 +144,11 @@ export class NavHistoryStore {
     return () => {
       if (this.router === router) this.router = null;
     };
+  }
+
+  /** Workspace selection survives its dock. Activate it before mounting a restored route. */
+  registerScopeActivator(path: string, activate: (scope: string) => boolean) {
+    this.scopeActivators.set(path, activate);
   }
 
   /** Called by App whenever the router location changes. A user-initiated
@@ -191,16 +202,21 @@ export class NavHistoryStore {
     this.push({ path: this.currentPath, ...this.snapshotOf(fromTabId) });
   }
 
+  /** A file selection leaves the entire host, not a particular dock tab. */
+  recordHostDeparture(scope: string) {
+    if (this.dock?.scope === scope && this.dock.path === this.currentPath) {
+      this.push(this.hostSnapshot());
+    }
+  }
+
   /** A jump into disassembly while it's already the active tab produces no
    *  tab switch, so no departure gets recorded — snapshot the departed
    *  address explicitly so "back" can undo the jump. No-op otherwise. */
   recordJumpToDisasm() {
     const disasmTabId = this.disasmTabId;
-    if (
-      this.dock?.activeTabOf(disasmTabId) === disasmTabId &&
-      this.currentDisasmAddress !== null
-    ) {
-      this.push({ tabId: disasmTabId, disasmAddress: this.currentDisasmAddress });
+    const address = this.disasmAddress();
+    if (this.dock?.activeTabOf(disasmTabId) === disasmTabId && address !== null) {
+      this.push({ tabId: disasmTabId, disasmAddress: address });
     }
   }
 
@@ -214,9 +230,8 @@ export class NavHistoryStore {
     return this.navigate(this.forwardStack, this.backStack);
   }
 
-  /** The host content of `scope` is gone (session ended, another PE file
-   *  opened): its tab/address parts would be meaningless, so reduce those
-   *  entries to bare page locations. Route history survives. */
+  /** A host scope is gone (session deleted, image closed or rebased): reduce
+   *  its entries to bare page locations. Route history survives. */
   invalidateScope(scope: string | undefined) {
     if (scope === undefined) return;
     const strip = (stack: NavLocation[]) =>
@@ -224,6 +239,8 @@ export class NavHistoryStore {
     this.backStack = strip(this.backStack);
     this.forwardStack = strip(this.forwardStack);
     if (this.pendingHostRestore?.host.scope === scope) this.pendingHostRestore = null;
+    if (this.pendingRestore?.scope === scope) this.pendingRestore = { path: this.pendingRestore.path };
+    if (this.departedHost.scope === scope) this.departedHost = {};
     this.notify();
   }
 
@@ -261,10 +278,11 @@ export class NavHistoryStore {
           // Another page: navigate there; the host part is applied once that
           // page's dock host registers (it mounts after the navigation).
           this.restoring = true;
-          this.pendingHostRestore = host.tabId !== undefined ? { path, host } : null;
+          this.pendingHostRestore = host.scope !== undefined || host.tabId !== undefined ? { path, host } : null;
+          if (host.scope !== undefined) this.scopeActivators.get(path)?.(host.scope);
           this.router?.navigate(path);
         } else {
-          this.applyHost(host);
+          this.restoreHost(path, host);
         }
       });
     }
@@ -272,18 +290,33 @@ export class NavHistoryStore {
     return true;
   }
 
-  /** Activate the tab first (may remount the disassembly view), then deliver
-   *  the address through the channel so the mounted instance consumes it. */
-  private applyHost(host: HostPart) {
-    if (host.tabId !== undefined) this.dock?.restoreTab(host.tabId);
-    if (host.disasmAddress !== undefined) this.disasmRestore.request(host.disasmAddress);
+  /** Do not deliver an address until its document's controller is mounted. */
+  private restoreHost(path: string, host: HostPart) {
+    this.pendingHostRestore = null;
+    const dock = this.dock;
+    if (!dock || dock.path !== path) return;
+    if (host.scope !== dock.scope) {
+      if (host.scope !== undefined) {
+        this.pendingHostRestore = { path, host };
+        if (!this.scopeActivators.get(path)?.(host.scope)) this.pendingHostRestore = null;
+      }
+      return;
+    }
+    if (host.tabId !== undefined && !dock.restoreTab(host.tabId)) return;
+    if (host.disasmAddress !== undefined) {
+      (dock.disasmRestore ?? this.disasmRestore).request(host.disasmAddress);
+    }
+  }
+
+  private disasmAddress(): bigint | null {
+    return this.dock?.getDisasmAddress ? this.dock.getDisasmAddress() : this.currentDisasmAddress;
   }
 
   private displacedBy(target: NavLocation): NavLocation | null {
     // Mid-burst (a restore is still pending), the user's conceptual location
     // is the pending target, not what's on screen.
     if (this.pendingRestore) return this.pendingRestore;
-    if (target.path === this.currentPath && target.tabId !== undefined && this.dock) {
+    if (target.path === this.currentPath && target.tabId !== undefined && this.dock && this.dock.scope === target.scope) {
       return {
         path: this.currentPath,
         ...this.snapshotOf(this.dock.activeTabOf(target.tabId) ?? target.tabId),
@@ -297,8 +330,8 @@ export class NavHistoryStore {
   private snapshotOf(tabId: string): HostPart {
     return {
       tabId,
-      disasmAddress: tabId === this.disasmTabId ? this.currentDisasmAddress ?? undefined : undefined,
       scope: this.dock?.scope,
+      disasmAddress: tabId === this.disasmTabId ? this.disasmAddress() ?? undefined : undefined,
     };
   }
 

@@ -6,12 +6,15 @@
 import { existsSync, rmSync } from "fs";
 import path from "path";
 import { Page } from "./pw";
-import { APP_ORIGIN, waitForAppMount } from "./app";
+import { navigateTo, waitForAppMount } from "./app";
 import { dataDir } from "./launch-commands";
+import { expect } from "./expect";
+import { activeFile, closeActiveFile } from "./pe-helpers";
 
 /** Before each test: the resets the Playwright fixture used to do. */
 export async function beforeTest(page: Page): Promise<void> {
   await waitForAppMount(page);
+  await cleanupViewer(page);
 
   // Pin theme in localStorage so next-themes doesn't re-detect system
   // preference on each app start (which causes dark↔light flicker), then clear
@@ -39,14 +42,6 @@ export async function beforeTest(page: Page): Promise<void> {
   // carry the previous test's page trail into this one.
   await page.evaluate(() => window.dispatchEvent(new Event("joybug:reset-nav-history")));
 
-  // A failed test can leave a dialog or the command palette open; the page is
-  // shared within a spec file, so close it (Escape, up to twice) rather than
-  // let every later test trip over it.
-  for (let i = 0; i < 2 && (await page.getByRole("dialog").count()) > 0; i++) {
-    await page.keyboard.press("Escape");
-    await page.getByRole("dialog").waitFor({ state: "hidden", timeout: 1_000 }).catch(() => {});
-  }
-
   await cleanupAllSessions(page);
   await restoreSettings(page);
   // Wipe persisted per-target stores so no prior test's breakpoints/patches/
@@ -56,6 +51,7 @@ export async function beforeTest(page: Page): Promise<void> {
 
 /** After each test. */
 export async function afterTest(page: Page): Promise<void> {
+  await cleanupViewer(page);
   await cleanupAllSessions(page);
   await restoreSettings(page);
   await page.evaluate(() => {
@@ -143,37 +139,33 @@ export function clearPersistedStores(): void {
   }
 }
 
-/**
- * Client-side navigation via React Router — avoids a full page reload so
- * next-themes doesn't flash light→dark. Falls back to a full navigation when
- * the app isn't loaded (blank page) or the script fails.
- */
-export async function navigateTo(page: Page, routePath: string): Promise<void> {
-  const currentUrl = await page.url();
-  if (!currentUrl.startsWith(APP_ORIGIN)) {
-    await page.goto(`${APP_ORIGIN}${routePath}`);
-    return;
+/** Close real backend documents, including those left open on another route. */
+async function cleanupViewer(page: Page): Promise<void> {
+  await page.keyboard.press("Escape");
+  // A failed test can leave a modal covering the toolbar.
+  for (let i = 0; i < 2 && (await page.getByRole("dialog").count()) > 0; i++) {
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog").waitFor({ state: "hidden", timeout: 1_000 }).catch(() => {});
   }
-  try {
-    await page.evaluate((p: string) => {
-      window.history.pushState({}, "", p);
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    }, routePath);
-  } catch {
-    await page.goto(`${APP_ORIGIN}${routePath}`);
+  const current = new URL(await page.url());
+  // Strip an unfinished deep link instead of replaying it in cleanup.
+  if (current.pathname !== "/pe" || current.search) await navigateTo(page, "/pe");
+  const open = page.getByRole("main").getByRole("button", { name: "Open…", exact: true });
+  await expect(open).toBeVisible();
+  while (await activeFile(page).count()) {
+    const previous = await activeFile(page).getAttribute("title");
+    await closeActiveFile(page);
+    const prompt = page.getByRole("dialog", { name: /^Save changes to / });
+    const trigger = page.locator('main button[aria-label="Open files"]');
+    await expect(async () => {
+      if (await prompt.count()) {
+        await prompt.getByRole("button", { name: "Discard", exact: true }).click();
+        await expect(prompt).toBeHidden();
+      }
+      expect(await trigger.count() ? await trigger.getAttribute("title") : null).not.toBe(previous);
+    }).toPass({ timeout: 20_000, intervals: [50, 100] });
   }
-}
-
-/**
- * Open the PE viewer from a full document load. The PeReader caches its open
- * file in a module-level variable that survives client-side navigation (so
- * switching tabs keeps the file open), and that cache is invisible to the
- * per-test cleanup. A soft navigation would therefore restore a PE opened —
- * and left open — by an earlier test, hiding the empty-state placeholder. A
- * full load resets the module state, so any test that asserts the fresh-start
- * empty view must reach `/pe` this way.
- */
-export async function gotoFreshPe(page: Page): Promise<void> {
-  await page.goto(`${APP_ORIGIN}/pe`);
-  await waitForAppMount(page);
+  // Unmount the viewer before its saved layout is cleared.
+  await navigateTo(page, current.pathname === "/pe" ? "/" : current.pathname + current.search);
+  await expect(open).toBeHidden();
 }

@@ -18,13 +18,14 @@ import { TruncatedSymbol } from "@/components/ui/truncated-symbol";
 import { isProcessAvailable } from "@/lib/sessionHelpers";
 import { CHANGED_VALUE_CLASS, DATA_ROW_HEIGHT } from "@/lib/utils";
 import { useNavigationChannel } from "@/hooks/useNavigationChannel";
-import { memoryNavigation } from "@/lib/navigationStore";
+import { memoryNavigation, type MemoryNavRequest, type NavigationChannel } from "@/lib/navigationStore";
 import {
   ViewMode,
   viewModeConfig,
   pointerIntegerMode,
   formatAddress,
   formatSignedOffset,
+  parseAddress,
   byteToAscii,
   BYTES_PER_ROW,
   DEFAULT_CHUNK_SIZE,
@@ -38,6 +39,7 @@ import { ProcessUnavailableState } from "@/components/ui/empty-state";
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import { useHeaderScrollSync } from "@/hooks/useHeaderScrollSync";
+import { applyOverFrames, useRecenterOnReveal } from "@/hooks/useRecenterOnReveal";
 
 interface HexViewProps {
   sessionId?: string;
@@ -71,6 +73,11 @@ interface HexViewProps {
    *  opts an embedded view (the Stack tab) out of it, leaving the payload for
    *  the Memory tab(s). */
   navScope?: "shared" | "private";
+  navigation?: NavigationChannel<string | MemoryNavRequest>;
+  /** Absolute file offset of the first visible row; owned by the document. */
+  scrollAnchor?: React.MutableRefObject<bigint | null>;
+  /** Lets document actions commit valid cell input before reading the draft. */
+  flushEdit?: React.MutableRefObject<(() => void) | null>;
   /** Module symbols inside a window, for the "show symbols" rows. Absent in
    *  file (dataSource) mode, which also hides the toggle. */
   symbolSource?: HexSymbolSource;
@@ -97,12 +104,13 @@ const MAX_WHEEL_REVEAL = (DEFAULT_CHUNK_SIZE / BYTES_PER_ROW) * ROW_HEIGHT;
 // payload, so an embedded view can't swallow a "Go to Memory" meant for a Memory tab.
 const CLAIM_NOTHING = () => false;
 
-export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}, resolveSymbol, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, addressFormatter, translateGotoInput, followAddress, followKey, navScope, symbolSource, extraLabels, pointerSize = 8 }: HexViewProps) {
+export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}, resolveSymbol, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation = memoryNavigation, scrollAnchor, flushEdit, symbolSource, extraLabels, pointerSize = 8 }: HexViewProps) {
   // Stable identity: feeds the gutterLabel useCallback below.
   const fmtAddr = useMemo(
     () => addressFormatter ?? ((a: bigint) => formatAddress(a, pointerSize * 2)),
     [addressFormatter, pointerSize],
   );
+  const initialScrollAnchor = useRef(scrollAnchor?.current);
   const {
     baseAddress,
     memoryData,
@@ -140,6 +148,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     extendDown,
     applyPendingChanges,
     discardPendingChanges,
+    pendingChangeCount,
+    draftWriting,
     // Selection actions
     setSelection,
     clearSelection,
@@ -155,10 +165,27 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     copySelection,
     pasteBytes,
     toggleOffsetOrigin,
-  } = useHexEditor({ sessionId, memoryViewId, sessionStatus, registers, resolveSymbol, initialAddress, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey });
+  } = useHexEditor({ sessionId, memoryViewId, sessionStatus, registers, resolveSymbol, initialAddress, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey, scrollAnchor: initialScrollAnchor.current });
 
   const [addressInput, setAddressInput] = useState("");
   const hexViewContainerRef = useRef<HTMLDivElement>(null);
+
+  // Blur does not fire reliably when a focused pane is removed. Keep the
+  // latest commit available to document actions and flush it once on unmount.
+  const fileCommit = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => { fileCommit.current = dataSource?.draft ? commitEdit : null; }, [dataSource, commitEdit]);
+  const flushFileEdit = useCallback(() => {
+    const commit = fileCommit.current;
+    fileCommit.current = null;
+    commit?.();
+  }, []);
+  useLayoutEffect(() => {
+    if (flushEdit) flushEdit.current = flushFileEdit;
+    return () => {
+      flushFileEdit();
+      if (flushEdit?.current === flushFileEdit) flushEdit.current = null;
+    };
+  }, [flushEdit, flushFileEdit]);
 
   // "Show symbols": one app-wide preference, like the register/stack toggles.
   // Only offered when the host supplies a symbol source (session views); the
@@ -178,8 +205,13 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
   // External navigation (e.g., from symbol click or "Go to Memory"); object
   // payloads carry a byte range to select at the target (PE field spans).
   useNavigationChannel(
-    memoryNavigation,
-    (payload) => (typeof payload === "string" ? goToAddress(payload) : goToAddress(payload.address, payload.selectLength)),
+    navigation,
+    (payload) => {
+      flushFileEdit();
+      const address = typeof payload === "string" ? payload : payload.address;
+      const fileOffset = dataSource ? parseAddress(address) : null;
+      void goToAddress(fileOffset ?? address, typeof payload === "string" ? undefined : payload.selectLength);
+    },
     navScope === "private" ? CLAIM_NOTHING : undefined,
   );
 
@@ -213,19 +245,20 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     if (e.button !== 0) return;
 
     e.preventDefault();
+    if (dataSource?.draft) flushFileEdit();
 
     if (e.shiftKey && selectionStart !== null) {
       // Shift-click: extend selection
       extendSelection(offset);
     } else {
       // Normal click: start new selection
-      cancelEdit(); // Clear any existing edit state
+      if (!dataSource?.draft) cancelEdit();
       setSelection(offset, offset);
       setMouseDownOffset(offset);
       setIsDragging(true);
       didDragRef.current = false; // Reset drag tracking
     }
-  }, [selectionStart, extendSelection, setSelection, setIsDragging, cancelEdit]);
+  }, [selectionStart, extendSelection, setSelection, setIsDragging, cancelEdit, dataSource, flushFileEdit]);
 
   const handleByteMouseMove = useCallback((offset: number) => {
     if (isDragging && mouseDownOffset !== null) {
@@ -404,6 +437,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
 
   // Handle goto address (expression already resolved by AddressExpressionInput)
   const handleAddressResolved = (address: bigint) => {
+    flushFileEdit();
     goToAddress(translateGotoInput ? translateGotoInput(address) : address);
     setAddressInput("");
   };
@@ -454,12 +488,37 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     rowMinWidth,
     () => virtualizerRef.current?.scrollElement,
   );
+  // A file reveal waits for its replacement window and a visible viewport.
+  // Only then can a scroll event describe the newly displayed document row.
+  const waitingToReveal = useRef(false);
+  const fileViewportTarget = useRef<bigint | null>(null);
+  const recordVisibleAnchor = useCallback((viewport: HTMLDivElement) => {
+    if (!scrollAnchor || viewport.clientHeight === 0 || waitingToReveal.current) return;
+    const row = rowModel.rows[Math.floor(viewport.scrollTop / ROW_HEIGHT)];
+    if (!row) return;
+    const address = baseAddress + BigInt(row.dataRow * bytesPerRow);
+    scrollAnchor.current = address;
+    fileViewportTarget.current = address;
+  }, [scrollAnchor, rowModel, baseAddress, bytesPerRow]);
+  const revealFileRow = useCallback((address: bigint) => {
+    const viewport = virtualizerRef.current?.scrollElement;
+    if (!viewport || viewport.clientHeight === 0 || isLoading || rowModel.rows.length === 0) return;
+    if (viewport.scrollHeight < rowModel.rows.length * ROW_HEIGHT) return;
+    const offset = Number(address - baseAddress);
+    viewport.scrollTop = displayIndexForOffset(rowModel, offset, bytesPerRow) * ROW_HEIGHT;
+    waitingToReveal.current = false;
+    recordVisibleAnchor(viewport);
+  }, [isLoading, rowModel, baseAddress, bytesPerRow, recordVisibleAnchor]);
+  useRecenterOnReveal(virtualizerRef, !!scrollAnchor && rowModel.rows.length > 0, fileViewportTarget, revealFileRow);
+
   const handleViewportScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
+    syncScrollLeft(e.currentTarget.scrollLeft);
+    if (scrollAnchor && (clientHeight === 0 || waitingToReveal.current)) return;
+    recordVisibleAnchor(e.currentTarget);
     if (scrollTop < EDGE_EXTEND_THRESHOLD) extendUp();
     if (scrollHeight - scrollTop - clientHeight < EDGE_EXTEND_THRESHOLD) extendDown();
-    syncScrollLeft(e.currentTarget.scrollLeft);
-  }, [extendUp, extendDown, syncScrollLeft]);
+  }, [extendUp, extendDown, syncScrollLeft, scrollAnchor, recordVisibleAnchor]);
 
   // Wheeling while pinned at an edge produces no scroll event — catch it here
   // so the window still extends (e.g. scroll up right after a goto). The wheel
@@ -469,7 +528,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
   const pendingRevealRef = useRef(0);
   const handleWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
     const viewport = virtualizerRef.current?.scrollElement;
-    if (!viewport) return;
+    if (!viewport || (scrollAnchor && (viewport.clientHeight === 0 || waitingToReveal.current))) return;
+    flushFileEdit();
     if (e.deltaY < 0 && viewport.scrollTop <= 0) {
       if (extendUp()) {
         pendingRevealRef.current = e.deltaY;
@@ -484,7 +544,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
         pendingRevealRef.current = Math.min(pendingRevealRef.current + e.deltaY, MAX_WHEEL_REVEAL);
       }
     }
-  }, [extendUp, extendDown]);
+  }, [extendUp, extendDown, scrollAnchor, flushFileEdit]);
 
   // Keep the scroll position meaningful across window and row-model changes:
   // - goto (viewGeneration bump): scroll to the target row — again once the
@@ -508,7 +568,20 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     const isNewGeneration = viewGeneration !== prev.generation;
     if (isNewGeneration) {
       pendingRevealRef.current = 0;
-      gotoTargetOffsetRef.current = viewTargetOffset;
+      if (scrollAnchor) {
+        fileViewportTarget.current = baseAddress + BigInt(viewTargetOffset);
+        waitingToReveal.current = true;
+      } else {
+        gotoTargetOffsetRef.current = viewTargetOffset;
+      }
+    }
+    if (waitingToReveal.current && fileViewportTarget.current !== null) {
+      const target = fileViewportTarget.current;
+      applyOverFrames(() => {
+        if (waitingToReveal.current && prevWindowRef.current.generation === viewGeneration &&
+            fileViewportTarget.current === target) revealFileRow(target);
+      });
+      return;
     }
     const virtualizer = virtualizerRef.current;
     const viewport = virtualizer?.scrollElement;
@@ -517,6 +590,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     if (!virtualizer || !viewport) return;
     const isNewData = memoryData !== prev.data;
     const isNewModel = rowModel !== prev.model;
+
     if (!isNewGeneration && !isNewData && !isNewModel) return;
 
     if (gotoTargetOffsetRef.current !== null) {
@@ -528,7 +602,10 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
       return;
     }
 
-    if (rowModel.rows.length === 0 || prev.model.rows.length === 0) return;
+    if (rowModel.rows.length === 0 || prev.model.rows.length === 0) {
+      recordVisibleAnchor(viewport);
+      return;
+    }
     const scrollTop = viewport.scrollTop;
     const topDisplay = Math.min(Math.floor(scrollTop / ROW_HEIGHT), prev.model.rows.length - 1);
     const topRow = prev.model.rows[topDisplay];
@@ -546,7 +623,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     if (isNewData) pendingRevealRef.current = 0;
     const newTop = Math.max(0, (groupStart + Math.min(within, groupSize - 1)) * ROW_HEIGHT + remainder + reveal);
     if (Math.abs(newTop - scrollTop) >= 0.5) virtualizer.scrollToOffset(newTop);
-  }, [baseAddress, viewGeneration, bytesPerRow, memoryData, viewTargetOffset, rowModel]);
+    recordVisibleAnchor(viewport);
+  }, [baseAddress, viewGeneration, bytesPerRow, memoryData, viewTargetOffset, rowModel, scrollAnchor, revealFileRow, recordVisibleAnchor]);
 
   // The toolbar is identical in every state that renders one (loaded, empty
   // and error), so build it once — three copies of a 14-prop element drift the
@@ -562,8 +640,12 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
       memoryViewId={memoryViewId}
       viewMode={viewMode}
       setViewMode={setViewMode}
-      pendingChanges={pendingChanges}
-      applyPendingChanges={applyPendingChanges}
+      pendingChangeCount={pendingChangeCount}
+      draftWriting={draftWriting}
+      applyPendingChanges={dataSource?.draft ? () => {
+        flushFileEdit();
+        applyPendingChanges();
+      } : applyPendingChanges}
       showSymbols={showSymbols}
       onToggleSymbols={symbolSource ? toggleSymbols : undefined}
       discardPendingChanges={discardPendingChanges}
@@ -638,6 +720,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
       className="outline-none"
       tabIndex={0}
       onKeyDown={handleContainerKeyDown}
+      onBlur={dataSource?.draft ? flushFileEdit : undefined}
     >
       {/* Toolbar - Fixed */}
       {toolbar}
@@ -1073,7 +1156,8 @@ interface HexToolbarProps {
   memoryViewId?: string;
   viewMode: ViewMode;
   setViewMode: (mode: ViewMode) => void;
-  pendingChanges: Map<number, number>;
+  pendingChangeCount: number;
+  draftWriting: boolean;
   applyPendingChanges: () => void;
   discardPendingChanges: () => void;
   showSymbols: boolean;
@@ -1091,7 +1175,8 @@ function HexToolbar({
   memoryViewId,
   viewMode,
   setViewMode,
-  pendingChanges,
+  pendingChangeCount,
+  draftWriting,
   applyPendingChanges,
   discardPendingChanges,
   showSymbols,
@@ -1152,15 +1237,16 @@ function HexToolbar({
       <div className="flex-1" />
 
       {/* Pending changes actions */}
-      {pendingChanges.size > 0 && (
+      {pendingChangeCount > 0 && (
         <div className="flex items-center gap-1">
           <span className="text-xs text-syn-state">
-            {pendingChanges.size} pending
+            {pendingChangeCount} pending
           </span>
           <Button
             size="xs"
             variant="outline"
             onClick={applyPendingChanges}
+            disabled={draftWriting}
             className="rounded-sm"
             title="Apply changes"
           >
@@ -1170,6 +1256,7 @@ function HexToolbar({
             size="xs"
             variant="outline"
             onClick={discardPendingChanges}
+            disabled={draftWriting}
             className="rounded-sm"
             title="Discard changes"
           >

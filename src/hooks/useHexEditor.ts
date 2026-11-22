@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toastError, toastSuccess, toastInfo } from '@/lib/logger';
@@ -116,6 +116,8 @@ export interface HexEditorState {
   editBuffer: string;
   // Other
   pendingChanges: Map<number, number>;
+  pendingChangeCount: number;
+  draftWriting: boolean;
   littleEndian: boolean;
   // Change detection
   changedOffsets: Set<number>;
@@ -166,15 +168,32 @@ export interface HexEditorActions {
   toggleOffsetOrigin: (address: bigint) => void;
 }
 
-/// A non-session byte source (e.g. a PE file opened from disk). When provided,
-/// the hook reads/writes through these callbacks instead of the session's
-/// `request_memory_*` commands + events. Addresses are treated as byte offsets
-/// from 0. Session-only features (live polling, dereference) are disabled.
+/** Object identity distinguishes a byte restaged during an in-flight write. */
+export type HexDraftByte = Readonly<{ value: number }>;
+
+export interface HexFileDraft {
+  /** Stable, immutable snapshot until the next edit. Offsets are absolute. */
+  getSnapshot(): ReadonlyMap<bigint, HexDraftByte>;
+  /** Changes on successful backend writes, including a partially applied draft. */
+  getWriteRevision(): number;
+  isWriting(): boolean;
+  subscribe(listener: () => void): () => void;
+  stage(edits: ReadonlyMap<bigint, number>): void;
+  discard(): void;
+  apply(): Promise<void>;
+}
+
+const EMPTY_DRAFT: ReadonlyMap<bigint, HexDraftByte> = new Map();
+const noDraft = () => EMPTY_DRAFT;
+const noWrites = () => 0;
+const notWriting = () => false;
+const noSubscription = () => () => {};
+
+/** A non-session byte source. Addresses are byte offsets from 0. Session-only
+ * features (live polling, dereference) are disabled. */
 export interface HexDataSource {
   readBytes: (offset: number, size: number) => Promise<Uint8Array>;
-  writeBytes: (offset: number, data: number[]) => Promise<void>;
-  /// Stable key for state persistence across remounts (e.g. the file path).
-  persistKey?: string;
+  draft?: HexFileDraft;
 }
 
 export interface UseHexEditorOptions {
@@ -184,6 +203,7 @@ export interface UseHexEditorOptions {
   registers?: RegisterContext;
   resolveSymbol?: SymbolResolver;
   initialAddress?: bigint;
+  scrollAnchor?: bigint | null;
   initialViewMode?: ViewMode;
   dataSource?: HexDataSource;
   /** Changes when background symbol loading completes — re-resolves pointer-mode annotations. */
@@ -198,14 +218,14 @@ export interface UseHexEditorOptions {
 }
 
 export function useHexEditor(options: UseHexEditorOptions): HexEditorState & HexEditorActions {
-  const { sessionId, memoryViewId = 'memory', sessionStatus, registers = {}, resolveSymbol, initialAddress, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey, pointerSize = 8 } = options;
+  const { sessionId, memoryViewId = 'memory', sessionStatus, registers = {}, resolveSymbol, initialAddress, scrollAnchor, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey, pointerSize = 8 } = options;
+  const draft = dataSource?.draft;
 
   // Whether the view has a byte source at all (live session or file).
   const active = !!sessionId || !!dataSource;
 
-  // Persistence key for this view
-  const keyBase = sessionId ?? dataSource?.persistKey;
-  const persistenceKey = keyBase ? `${keyBase}-${memoryViewId}` : undefined;
+  // Only live views persist here; the file workspace owns its document state.
+  const persistenceKey = sessionId ? `${sessionId}-${memoryViewId}` : undefined;
   const persisted = persistenceKey ? sessionStateStore.get(persistenceKey) : undefined;
 
   // Initialize from: persisted state > initialAddress > 0
@@ -245,7 +265,41 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
   const [bytesPerRow] = useState<number>(BYTES_PER_ROW);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [pendingChanges, setPendingChanges] = useState<Map<number, number>>(new Map());
+  const [sessionChanges, setSessionChanges] = useState<Map<number, number>>(new Map());
+  const draftEdits = useSyncExternalStore(draft?.subscribe ?? noSubscription, draft?.getSnapshot ?? noDraft);
+  const writeRevision = useSyncExternalStore(draft?.subscribe ?? noSubscription, draft?.getWriteRevision ?? noWrites);
+  const draftWriting = useSyncExternalStore(draft?.subscribe ?? noSubscription, draft?.isWriting ?? notWriting);
+  // Keep requests across StrictMode's effect replay, but not real unmounts.
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const pendingChanges = useMemo(() => {
+    if (!draft) return sessionChanges;
+    const visible = new Map<number, number>();
+    const end = baseAddress + BigInt(memoryData.length);
+    for (const [offset, byte] of draftEdits) {
+      if (offset >= baseAddress && offset < end) visible.set(Number(offset - baseAddress), byte.value);
+    }
+    return visible;
+  }, [draft, sessionChanges, baseAddress, memoryData.length, draftEdits]);
+  const pendingChangeCount = draft ? draftEdits.size : sessionChanges.size;
+
+  const stageBytes = useCallback((base: bigint, offset: number, bytes: ArrayLike<number>, count = bytes.length) => {
+    if (count <= 0) return;
+    if (draft) {
+      const edits = new Map<bigint, number>();
+      for (let i = 0; i < count; i++) edits.set(base + BigInt(offset + i), bytes[i]);
+      draft.stage(edits);
+    } else if (!dataSource) {
+      setSessionChanges((prev) => {
+        const next = new Map(prev);
+        for (let i = 0; i < count; i++) next.set(offset + i, bytes[i]);
+        return next;
+      });
+    }
+  }, [draft, dataSource]);
   const littleEndian = true; // Always little-endian as per requirements
 
   // Dereference data for pointer mode (keyed by address string)
@@ -334,7 +388,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     setSelectionStart(shiftClamped);
     setSelectionEnd(shiftClamped);
     setEditingOffset((v) => (v === null || v + delta < 0 ? null : v + delta));
-    setPendingChanges((prev) => {
+    setSessionChanges((prev) => {
       if (prev.size === 0) return prev;
       const next = new Map<number, number>();
       prev.forEach((value, offset) => {
@@ -355,7 +409,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       // Quiet polling ticks usually return identical bytes — keep the old
       // array identity so the view and the change-diff skip re-rendering.
       const old = memoryDataRef.current;
-      const unchanged = pending.kind === 'refresh' &&
+      const unchanged = !dataSource && pending.kind === 'refresh' &&
         bytes.length === old.length && old.every((b, i) => b === bytes[i]);
       if (!unchanged) setMemoryData(bytes);
       if (pending.kind === 'replace') {
@@ -405,7 +459,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
         setMemoryData(combined);
       }
     }
-  }, [setBaseAddress, shiftWindowOffsets]);
+  }, [dataSource, setBaseAddress, shiftWindowOffsets]);
 
   // Issue a memory read. Background reads (polling, auto-reload after a step,
   // window extensions) skip the loading spinner.
@@ -422,13 +476,15 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       setExtendStatus({ direction: kind === 'prepend' ? 'up' : 'down', address, size, done: false });
     }
 
-    // File data-source: read synchronously (Promise) and apply in place.
+    // File reads resolve inline. A superseded read cannot change the window.
     if (dataSource) {
       try {
         const bytes = await dataSource.readBytes(Number(address), size);
-        if (pendingRead.current === pending) pendingRead.current = null;
+        if (!mounted.current || pendingRead.current !== pending) return;
+        pendingRead.current = null;
         applyReadResult(pending, bytes, size);
       } catch (err) {
+        if (!mounted.current || pendingRead.current !== pending) return;
         pendingRead.current = null;
         handleReadFailure(pending, formatTauriError(err));
       }
@@ -466,6 +522,15 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     const size = memoryDataRef.current.length || DEFAULT_CHUNK_SIZE;
     requestRead('refresh', baseAddressRef.current, size, background);
   }, [active, requestRead]);
+
+  // The workspace can write through either Hex Apply or document Save. Refresh
+  // after any in-flight read settles so it cannot leave stale bytes on screen.
+  const seenWriteRevision = useRef(writeRevision);
+  useEffect(() => {
+    if (writeRevision === seenWriteRevision.current || pendingRead.current) return;
+    seenWriteRevision.current = writeRevision;
+    refreshWindow();
+  }, [writeRevision, memoryData, extendStatus, isLoading, refreshWindow]);
 
   // Extend the window one chunk upward (scroll up past the beginning).
   // Returns true if a fetch was started.
@@ -514,6 +579,19 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     }
   }, [sessionId]);
 
+  const revealOffset = useCallback((address: bigint) => {
+    const alignedBase = address - (address % BigInt(PAGE_SIZE));
+    const cursorOffset = Number(address - alignedBase);
+    setBaseAddress(alignedBase);
+    setTopExhausted(false);
+    setBottomExhausted(false);
+    setViewGeneration((g) => g + 1);
+    setViewTargetOffset(cursorOffset);
+    // An unaligned target can sit up to a page into the window.
+    loadWindow(alignedBase, cursorOffset > 0 ? DEFAULT_CHUNK_SIZE * 2 : DEFAULT_CHUNK_SIZE);
+    return cursorOffset;
+  }, [loadWindow, setBaseAddress]);
+
   // Go to specific address (supports expressions like rax+0x10, symbol+offset).
   // The window base is aligned down to the page so scrolling within the same
   // page never refetches; the cursor marks the exact requested byte and the
@@ -533,14 +611,8 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       targetAddress = address;
     }
 
-    const alignedBase = targetAddress - (targetAddress % BigInt(PAGE_SIZE));
-    const cursorOffset = Number(targetAddress - alignedBase);
-
-    setBaseAddress(alignedBase);
-    setTopExhausted(false);
-    setBottomExhausted(false);
-    setViewGeneration((g) => g + 1);
-    setViewTargetOffset(cursorOffset);
+    if (dataSource && !mounted.current) return;
+    const cursorOffset = revealOffset(targetAddress);
     if (selectLength && selectLength > 0) {
       setSelection(cursorOffset, cursorOffset + selectLength - 1);
     } else if (cursorOffset > 0) {
@@ -549,10 +621,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       clearSelection();
     }
     setEditingOffset(null);
-    // An unaligned target sits up to a page into the window — read a second
-    // chunk so it still has a full chunk of context below it.
-    loadWindow(alignedBase, cursorOffset > 0 ? DEFAULT_CHUNK_SIZE * 2 : DEFAULT_CHUNK_SIZE);
-  }, [loadWindow, registers, resolveSymbol, sessionId, setBaseAddress, setSelection, clearSelection]);
+  }, [dataSource, revealOffset, registers, resolveSymbol, sessionId, setSelection, clearSelection]);
 
   // Set view mode
   const setViewMode = useCallback((mode: ViewMode) => {
@@ -599,6 +668,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     const unitOffset = Math.floor(offset / config.bytesPerUnit) * config.bytesPerUnit;
 
     if (unitOffset < 0 || unitOffset >= memoryData.length) return;
+    if (dataSource && !draft) return;
 
     setEditingOffset(unitOffset);
     setEditingColumn('hex');
@@ -606,21 +676,22 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     // Select all bytes in the unit
     const unitEnd = Math.min(unitOffset + config.bytesPerUnit - 1, memoryData.length - 1);
     setSelection(unitOffset, unitEnd);
-  }, [viewMode, memoryData.length, setSelection]);
+  }, [viewMode, memoryData.length, dataSource, draft, setSelection, pointerSize]);
 
   // Start editing in ascii mode (click on ascii column)
   const startAsciiEdit = useCallback((offset: number) => {
     if (offset < 0 || offset >= memoryData.length) return;
+    if (dataSource && !draft) return;
     setEditingOffset(offset);
     setEditingColumn('ascii');
     setEditBuffer("");
     setSelection(offset, offset);
-  }, [memoryData.length, setSelection]);
+  }, [dataSource, draft, memoryData.length, setSelection]);
 
   // Handle key input - the main editing function
   const handleKeyInput = useCallback((key: string) => {
     // If no selection, nothing to edit
-    if (selectionStart === null) return false;
+    if (selectionStart === null || (dataSource && !draft)) return false;
 
     // Start editing at selection start if not already editing
     const offset = editingOffset ?? selectionStart;
@@ -630,9 +701,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       // ASCII mode: printable characters become bytes directly
       if (key.length === 1 && key.charCodeAt(0) >= 32 && key.charCodeAt(0) < 127) {
         const byteValue = key.charCodeAt(0);
-        const newPendingChanges = new Map(pendingChanges);
-        newPendingChanges.set(offset, byteValue);
-        setPendingChanges(newPendingChanges);
+        stageBytes(baseAddress, offset, [byteValue]);
 
         // Advance to next byte
         const nextOffset = offset + 1;
@@ -650,6 +719,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     } else {
       // Hex column editing - mode-aware
       const config = viewModeConfig(viewMode, pointerSize);
+      if (draft && (offset < 0 || offset + config.bytesPerUnit > memoryData.length)) return false;
 
       if (viewMode === 'float') {
         // Float mode: accept digits, decimal point, minus, exponent
@@ -678,13 +748,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
           // Auto-commit when buffer reaches full length for the current mode
           if (newBuffer.length === config.displayWidth) {
             const bytes = config.parseValue(newBuffer);
-            if (bytes) {
-              const newPendingChanges = new Map(pendingChanges);
-              for (let i = 0; i < bytes.length; i++) {
-                newPendingChanges.set(offset + i, bytes[i]);
-              }
-              setPendingChanges(newPendingChanges);
-            }
+            if (bytes) stageBytes(baseAddress, offset, bytes);
 
             // Advance to next unit
             const nextOffset = offset + config.bytesPerUnit;
@@ -702,7 +766,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       }
     }
     return false;
-  }, [selectionStart, editingOffset, editingColumn, editBuffer, pendingChanges, memoryData.length, setSelection, viewMode]);
+  }, [selectionStart, editingOffset, editingColumn, editBuffer, baseAddress, dataSource, draft, stageBytes, memoryData.length, setSelection, viewMode, pointerSize]);
 
   // Cancel current edit
   const cancelEdit = useCallback(() => {
@@ -731,18 +795,12 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
         bytes = config.parseValue(padded);
       }
 
-      if (bytes) {
-        const newPendingChanges = new Map(pendingChanges);
-        for (let i = 0; i < bytes.length; i++) {
-          newPendingChanges.set(editingOffset + i, bytes[i]);
-        }
-        setPendingChanges(newPendingChanges);
-      }
+      if (bytes && (!draft || editingOffset + bytes.length <= memoryData.length)) stageBytes(baseAddress, editingOffset, bytes);
     }
 
     setEditingOffset(null);
     setEditBuffer("");
-  }, [editingOffset, editBuffer, editingColumn, pendingChanges, viewMode]);
+  }, [editingOffset, editBuffer, editingColumn, baseAddress, draft, memoryData.length, stageBytes, viewMode, pointerSize]);
 
   // ============================================================================
   // Clipboard actions
@@ -782,6 +840,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
   }, [selectionStart, selectionEnd, memoryData, baseAddress, sessionId, viewMode]);
 
   const pasteBytes = useCallback(async (mode: 'hex' | 'text') => {
+    if (dataSource && !draft) return;
     if (selectionStart === null) {
       toastInfo('No cursor position for paste', sessionId);
       return;
@@ -841,23 +900,14 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       }
 
       // Add to pending changes
-      const newPendingChanges = new Map(pendingChanges);
-      let pastedCount = 0;
-      for (let i = 0; i < bytes.length; i++) {
-        const offset = selectionStart + i;
-        if (offset < memoryData.length) {
-          newPendingChanges.set(offset, bytes[i]);
-          pastedCount++;
-        }
-      }
+      const pastedCount = Math.min(bytes.length, memoryData.length - selectionStart);
+      stageBytes(baseAddress, selectionStart, bytes, pastedCount);
 
       if (pastedCount < bytes.length) {
         toastInfo(`Pasted ${pastedCount} of ${bytes.length} bytes (truncated at buffer end)`, sessionId);
       } else {
         toastSuccess(`Pasted ${pastedCount} byte${pastedCount !== 1 ? 's' : ''}`, sessionId);
       }
-
-      setPendingChanges(newPendingChanges);
 
       // Move cursor to next unit after pasted data (for repeated paste)
       const nextOffset = selectionStart + pastedCount;
@@ -874,64 +924,70 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     } catch (err) {
       toastError('Failed to read from clipboard', sessionId);
     }
-  }, [selectionStart, pendingChanges, memoryData.length, sessionId, setSelection, viewMode]);
+  }, [selectionStart, baseAddress, dataSource, draft, stageBytes, memoryData.length, sessionId, setSelection, viewMode, pointerSize]);
 
   // Apply pending changes by writing them back (to session memory or file).
   const applyPendingChanges = useCallback(async () => {
-    if (!active || pendingChanges.size === 0) return;
+    if (!active) return;
+    if (draft) {
+      if (draft.isWriting()) return;
+      const count = draft.getSnapshot().size;
+      if (!count) return;
+      try {
+        await draft.apply();
+        toastSuccess(`Wrote ${count} byte${count !== 1 ? 's' : ''}`);
+      } catch (err) {
+        toastError(`Failed to write file: ${formatTauriError(err)}`);
+      }
+      return;
+    }
+    if (sessionChanges.size === 0) return;
 
     setIsLoading(true);
 
-    // Write one contiguous chunk to whichever backend is active.
-    const writeChunk = async (chunkStart: number, chunkData: number[]) => {
-      if (dataSource) {
-        await dataSource.writeBytes(Number(baseAddress) + chunkStart, chunkData);
-      } else {
-        await invoke('request_memory_write', {
-          sessionId,
-          address: Number(baseAddress) + chunkStart,
-          data: chunkData,
-        });
-      }
-    };
+    const writeChunk = (chunkStart: number, chunkData: number[]) => invoke('request_memory_write', {
+      sessionId,
+      address: Number(baseAddress) + chunkStart,
+      data: chunkData,
+    });
 
     try {
       // Group consecutive changes into chunks for efficiency
-      const sortedOffsets = Array.from(pendingChanges.keys()).sort((a, b) => a - b);
+      const sortedOffsets = Array.from(sessionChanges.keys()).sort((a, b) => a - b);
       let chunkStart = sortedOffsets[0];
-      let chunkData: number[] = [pendingChanges.get(sortedOffsets[0])!];
+      let chunkData: number[] = [sessionChanges.get(sortedOffsets[0])!];
 
       for (let i = 1; i < sortedOffsets.length; i++) {
         const offset = sortedOffsets[i];
         if (offset === sortedOffsets[i - 1] + 1) {
           // Consecutive, add to current chunk
-          chunkData.push(pendingChanges.get(offset)!);
+          chunkData.push(sessionChanges.get(offset)!);
         } else {
           // Non-consecutive, write current chunk and start new one
           await writeChunk(chunkStart, chunkData);
           chunkStart = offset;
-          chunkData = [pendingChanges.get(offset)!];
+          chunkData = [sessionChanges.get(offset)!];
         }
       }
 
       // Write final chunk
       await writeChunk(chunkStart, chunkData);
 
-      if (dataSource) toastSuccess(`Wrote ${pendingChanges.size} byte${pendingChanges.size !== 1 ? 's' : ''}`, sessionId);
-      setPendingChanges(new Map());
+      setSessionChanges(new Map());
       // Refresh to get updated data
       refreshWindow(false);
     } catch (err) {
       const errorMsg = formatTauriError(err);
-      toastError(`Failed to write ${dataSource ? 'file' : 'memory'}: ${errorMsg}`, sessionId);
+      toastError(`Failed to write memory: ${errorMsg}`, sessionId);
       setIsLoading(false);
     }
-  }, [active, sessionId, dataSource, pendingChanges, baseAddress, refreshWindow]);
+  }, [active, sessionId, draft, sessionChanges, baseAddress, refreshWindow]);
 
   // Discard pending changes
   const discardPendingChanges = useCallback(() => {
-    setPendingChanges(new Map());
-  }, []);
+    if (draft) draft.discard();
+    else setSessionChanges(new Map());
+  }, [draft]);
 
   // Listen for memory read results
   useEffect(() => {
@@ -1058,9 +1114,9 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
   useEffect(() => {
     if (initialLoadDone.current || !listenersReady) return;
 
-    // File data-source: always load from the persisted/initial offset (or 0).
     if (dataSource) {
-      loadWindow(persisted?.baseAddress ?? initialAddress ?? 0n);
+      if (scrollAnchor != null) revealOffset(scrollAnchor);
+      else loadWindow(initialAddress ?? 0n);
       return;
     }
 
@@ -1071,7 +1127,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     if (addressToLoad !== undefined && addressToLoad !== 0n) {
       loadWindow(addressToLoad);
     }
-  }, [sessionId, dataSource, loadWindow, initialAddress, sessionStatus, listenersReady, persisted?.baseAddress]);
+  }, [sessionId, dataSource, loadWindow, initialAddress, sessionStatus, listenersReady, persisted?.baseAddress, scrollAnchor, revealOffset]);
 
   // Reset error and data when the session ends OR the debugged process goes
   // away (Stopped/Error) — a dead target's bytes must not keep rendering.
@@ -1189,6 +1245,8 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     editBuffer,
     // Other state
     pendingChanges,
+    pendingChangeCount,
+    draftWriting,
     littleEndian,
     // Change detection
     changedOffsets,

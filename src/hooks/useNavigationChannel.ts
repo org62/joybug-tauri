@@ -35,7 +35,7 @@ export function useNavigationChannel<T = string>(
   useEffect(() => {
     const m = matchRef.current;
     const pending = m ? channel.consumeIf(m) : channel.consume();
-    if (pending) {
+    if (pending !== null) {
       onNavigateRef.current(pending);
     }
   }, [channel, version]);

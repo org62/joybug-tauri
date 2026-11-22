@@ -166,3 +166,20 @@ export async function waitForAppMount(page: Page, timeout = 30_000): Promise<voi
     return !!root && root.children.length > 0;
   }, undefined, { timeout });
 }
+
+/** Navigate through React Router without reloading the app's in-memory state. */
+export async function navigateTo(page: Page, routePath: string): Promise<void> {
+  const currentUrl = await page.url();
+  if (!currentUrl.startsWith(APP_ORIGIN)) {
+    await page.goto(`${APP_ORIGIN}${routePath}`);
+    return;
+  }
+  try {
+    await page.evaluate((p: string) => {
+      window.history.pushState({}, "", p);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, routePath);
+  } catch {
+    await page.goto(`${APP_ORIGIN}${routePath}`);
+  }
+}

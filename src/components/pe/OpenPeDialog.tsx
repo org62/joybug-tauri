@@ -16,6 +16,14 @@ interface OpenPeDialogProps {
   onConfirm: (path: string, base: string | null, pdbPath: string | null) => void;
 }
 
+export async function browsePdbPath(): Promise<string | null> {
+  const path = await openFileDialog({
+    multiple: false, directory: false,
+    filters: [{ name: "PDB", extensions: ["pdb"] }],
+  });
+  return typeof path === "string" ? path : null;
+}
+
 /**
  * "Open PE" dialog: pick a file, optionally override the load base (defaults to
  * the file's ImageBase) and point at a specific PDB. A same-named PDB next to the
@@ -38,8 +46,8 @@ export const OpenPeDialog: React.FC<OpenPeDialogProps> = ({ open, onOpenChange, 
     if (typeof sel === "string") setPath(sel);
   };
   const browsePdb = async () => {
-    const sel = await openFileDialog({ multiple: false, directory: false, filters: [{ name: "PDB", extensions: ["pdb"] }] });
-    if (typeof sel === "string") setPdb(sel);
+    const selected = await browsePdbPath();
+    if (selected !== null) setPdb(selected);
   };
 
   const confirm = () => {
