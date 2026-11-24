@@ -22,7 +22,7 @@ import { SymbolPreview } from "@/components/SymbolSearchView";
 import { PeStringsView } from "@/components/pe/PeStringsView";
 import { PeXrefsView, PeXref, PeXrefsFetchFn } from "@/components/pe/PeXrefsView";
 import { OpenPeDialog } from "@/components/pe/OpenPeDialog";
-import { ImageSymbolsMenu, OpenFilesMenu, SaveChangesDialog } from "@/components/pe/ImageFileMenus";
+import { ImageSymbolsMenu, SaveChangesDialog } from "@/components/pe/ImageFileMenus";
 import { useQuickEmulation, QuickEmulationResult, QuickEmulationState, EmulationRunner } from "@/hooks/useQuickEmulation";
 import { HexDataSource } from "@/hooks/useHexEditor";
 import { AsmDisassembleFn, Instruction } from "@/hooks/useAssemblyView";
@@ -309,8 +309,12 @@ export default function PeReader() {
   const dockingRef = useRef<DockingLayoutRef>(null);
   const initialSelectedTabs = useRef(active?.selectedTabs);
   const openButton = useRef<HTMLButtonElement>(null);
-  const fileButton = useRef<HTMLButtonElement>(null);
-  const focusOpen = () => openButton.current?.focus();
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const focusFileControls = () => {
+    const close = closeButton.current;
+    if (close && !close.disabled) close.focus();
+    else openButton.current?.focus();
+  };
   const [openDialog, setOpenDialog] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const platform = usePlatform();
@@ -486,13 +490,21 @@ export default function PeReader() {
   return (
     <Page scroll={false} container={false}>
       <div className="flex flex-col h-full min-h-0">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 border-b shrink-0 select-none">
+        <div role="group" aria-label="Image viewer controls" className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 border-b shrink-0 select-none">
           <Button ref={openButton} size="sm" variant="outline" onClick={() => setOpenDialog(true)}>
             <FileUp /> Open…
           </Button>
           <Button size="sm" variant="outline" disabled={!active?.dirty || active.writing || active.retiring}
             onClick={() => { if (active) void imageWorkspace.save(active, windows); }}>
             <Save /> Save
+          </Button>
+          <Button size="sm" variant="outline" disabled={!active || active.writing || active.retiring}
+            onClick={() => { if (active) void imageWorkspace.save(active, windows, true); }}>
+            Save As…
+          </Button>
+          <Button ref={closeButton} size="sm" variant="outline" disabled={!active?.canRetire}
+            onClick={() => { if (active) void imageWorkspace.close(active).then(focusFileControls); }}>
+            Close file
           </Button>
           <ImageSymbolsMenu active={active} />
           <AddrModeSelect value={mode} disabled={!active} className="w-28" data-testid="pe-addr-mode"
@@ -501,12 +513,9 @@ export default function PeReader() {
               active.mode = mode;
               imageWorkspace.notify();
             }} />
-          <DockWindowsMenu dockingRef={dockingRef} tabs={PE_TABS} />
-          {active && (
-            <div className="ml-auto flex min-w-0 flex-[1_1_5rem] justify-end">
-              <OpenFilesMenu active={active} documents={imageWorkspace.documents} windows={windows} triggerRef={fileButton} focusOpen={focusOpen} />
-            </div>
-          )}
+          <div className="ml-auto shrink-0">
+            <DockWindowsMenu dockingRef={dockingRef} tabs={PE_TABS} />
+          </div>
         </div>
         <div className="relative flex-1 min-h-0" ref={setPaneContainer}>
           <PeReaderContext.Provider value={ctxValue}>
@@ -516,7 +525,7 @@ export default function PeReader() {
         </div>
       </div>
       <OpenPeDialog open={openDialog} onOpenChange={setOpenDialog} onConfirm={loadPath} />
-      <SaveChangesDialog returnFocus={() => (fileButton.current ?? openButton.current)?.focus()} />
+      <SaveChangesDialog returnFocus={focusFileControls} />
     </Page>
   );
 }

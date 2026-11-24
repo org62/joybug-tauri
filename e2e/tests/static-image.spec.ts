@@ -124,6 +124,7 @@ const hexPane = (page: Page) => page.locator(hexPanelFor("pe-hex"));
 const pending = (page: Page) => hexPane(page).getByText("1 pending", { exact: true });
 const byteCell = (page: Page, offset: number) => hexPane(page)
   .locator(`${HEX_ADDRESS}[data-address="${offset & ~15}"][data-unit-from="0"] + div span.cursor-pointer`).nth(offset & 15);
+const workspaceSwitcher = (page: Page) => page.locator("header").getByRole("button", { name: "Switch session or file", exact: true });
 const documentItem = (page: Page, file: string) => page.getByRole("menuitemradio", { name: file, exact: true });
 const dirtyDialog = (page: Page, file: string) =>
   page.getByRole("dialog", { name: `Save changes to ${path.basename(file)}?`, exact: true });
@@ -141,18 +142,19 @@ function scratchImages() {
 }
 
 async function selectFile(page: Page, file: string) {
-  await activeFile(page).click();
+  await workspaceSwitcher(page).click();
   await documentItem(page, file).click();
   await expect(activeFile(page)).toHaveAttribute("title", file, POLL);
 }
 
 async function inspectFiles(page: Page, active: string, inactive: string) {
-  await expect(activeFile(page)).toContainText("+1");
-  await activeFile(page).click();
+  const switcher = workspaceSwitcher(page);
+  await expect(switcher).toContainText("+2");
+  await switcher.click();
+  await expect(page.getByRole("menuitem", { name: /^hello_c.*Paused$/ })).toBeVisible();
   await expect(page.getByRole("menuitemradio")).toHaveCount(2);
   await expect(documentItem(page, active)).toHaveAttribute("aria-checked", "true");
   await expect(documentItem(page, inactive)).toHaveAttribute("aria-checked", "false");
-  await expect(page.getByRole("menuitem", { name: "Save As…", exact: true })).toBeEnabled();
   await page.keyboard.press("Escape");
 }
 
@@ -215,8 +217,9 @@ test.describe("Image workspace", () => {
   test("same-name images keep independent views, drafts and navigation history", async ({ tauriPage: page }) => {
     test.setTimeout(90_000);
     const scratch = scratchImages();
-    const a = scratch.copy("a", fixtureExe("hello_c"));
-    const b = scratch.copy("b", fixtureExe("echo_c"));
+    const name = `same-name-image-${"long-".repeat(8)}sample${IS_WINDOWS ? ".exe" : ""}`;
+    const a = scratch.copy("a", fixtureExe("hello_c"), name);
+    const b = scratch.copy("b", fixtureExe("echo_c"), name);
     const offsetA = 0x310;
     const offsetB = 0x9b0;
     // One hex digit stays in the cell until switching focus; blur must stage it.
@@ -233,6 +236,16 @@ test.describe("Image workspace", () => {
       await expect(open.getByPlaceholder("auto: same-named PDB next to the file")).toBeVisible();
       await open.getByRole("button", { name: "Open", exact: true }).click();
       await expect(activeFile(page)).toHaveAttribute("title", a, POLL);
+
+      const captionClose = page.locator("header").getByRole("button", { name: "Close window", exact: true });
+      const viewport = await page.windowSize();
+      try {
+        await page.setViewportSize({ ...viewport, width: 760 });
+        expect(await captionClose.evaluate((button) => button.getBoundingClientRect().right))
+          .toBeLessThanOrEqual(760);
+      } finally {
+        await page.setViewportSize(viewport);
+      }
 
       await gotoHex(page, offsetA);
       const selectedA = await moveListing(page, 6);
@@ -253,10 +266,22 @@ test.describe("Image workspace", () => {
       await inspectFiles(page, b, a);
       const header = page.locator("header[data-tauri-drag-region]");
       await expect(header).toHaveCount(1);
-      await expect(header.locator(`[data-active-session="${session}"][data-active-session-status="Paused"]`)).toContainText("hello_c");
-      await expect(header.getByRole("button", { name: "Close window", exact: true })).toBeVisible();
-      await expect(header.getByRole("button", { name: "Open files", exact: true })).toHaveCount(0);
-      await expect(main.getByRole("button", { name: "Close window", exact: true })).toHaveCount(0);
+      const liveSession = header.locator(`button[data-active-session="${session}"][data-active-session-status="Paused"]`);
+      await expect(main.getByRole("button", { name: "Save As…", exact: true })).toBeEnabled();
+      const toolbar = main.getByRole("group", { name: "Image viewer controls" });
+      const windows = toolbar.getByRole("button", { name: "Windows", exact: true });
+      const rightGap = await windows.evaluate((button) => {
+        const bar = button.closest<HTMLElement>('[role="group"]')!;
+        const innerRight = bar.getBoundingClientRect().left + bar.clientLeft + bar.clientWidth
+          - parseFloat(getComputedStyle(bar).paddingRight);
+        return Math.abs(innerRight - button.getBoundingClientRect().right);
+      });
+      expect(rightGap).toBeLessThan(1);
+      await windows.click();
+      await expect(page.getByRole("menuitemcheckbox", { name: "Structures", exact: true })).toBeVisible();
+      await expect(page.getByRole("menuitemcheckbox", { name: "Hex", exact: true })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: /^(Process|Debug)$/ })).toHaveCount(0);
+      await page.keyboard.press("Escape");
 
       await gotoHex(page, offsetB);
       const anchorB = await moveListing(page, 12);
@@ -265,7 +290,6 @@ test.describe("Image workspace", () => {
       await dockTab(page, "Symbols").click();
       await dropFiles(page, [`${path.dirname(a)}/./${path.basename(a)}`]);
       await expect(activeFile(page)).toHaveAttribute("title", a, POLL);
-      await inspectFiles(page, a, b);
       await expect(activeFile(page)).toHaveAttribute("aria-describedby");
       await expect(activeFile(page)).toContainText("(modified)");
       await expect(dockTab(page, "Strings")).toHaveClass(/dock-tab-active/);
@@ -274,8 +298,7 @@ test.describe("Image workspace", () => {
       await expect(pending(page)).toBeVisible();
       await expect(byteCell(page, offsetA)).toHaveText(`0${digit.toUpperCase()}`);
 
-      // Choosing a file is a single history move; route-away and back restore
-      // that same document and its pane positions before going forward to Logs.
+      // Switching files in the viewer records one document departure.
       await selectFile(page, b);
       await expect(dockTab(page, "Symbols")).toHaveClass(/dock-tab-active/);
       await expect(page.getByTestId("pe-addr-mode")).toHaveText("RVA");
@@ -286,13 +309,34 @@ test.describe("Image workspace", () => {
       await page.keyboard.press("Alt+ArrowRight");
       await expect(activeFile(page)).toHaveAttribute("title", b, POLL);
       await expectPositions(page, anchorB, offsetB);
+
+      await workspaceSwitcher(page).click();
+      await page.getByRole("menuitem", { name: /^hello_c.*Paused$/ }).click();
+      await page.waitForURL(new RegExp(`/session/${session}$`));
+      await expect(liveSession).toContainText("hello_c");
+      await expect(main.locator('[data-session-status="Paused"]')).toBeVisible();
+      await workspaceSwitcher(page).click();
+      await expect(documentItem(page, a)).toHaveAttribute("aria-checked", "false");
+      await expect(documentItem(page, b)).toHaveAttribute("aria-checked", "false");
+      await documentItem(page, a).click();
+      await page.waitForURL(/\/pe$/);
+      await expect(activeFile(page)).toHaveAttribute("title", a, POLL);
+      await expect(dockTab(page, "Strings")).toHaveClass(/dock-tab-active/);
+      await expectPositions(page, anchorA, offsetA, selectedA);
+      await page.keyboard.press("Alt+ArrowLeft");
+      await page.waitForURL(new RegExp(`/session/${session}$`));
+      await expect(liveSession).toBeVisible();
+      await page.keyboard.press("Alt+ArrowRight");
+      await expect(activeFile(page)).toHaveAttribute("title", a, POLL);
+      await expectPositions(page, anchorA, offsetA, selectedA);
+
+      await selectFile(page, b);
       await navigateTo(page, "/logs");
       const logs = page.getByRole("heading", { name: "Application Logs" });
       await expect(logs).toBeVisible();
       // Activate A on a second visit, so Back through Logs has to activate B
       // even though the workspace most recently had A selected.
-      await navigateTo(page, `/pe?path=${encodeURIComponent(a)}`);
-      await expect(activeFile(page)).toHaveAttribute("title", a, POLL);
+      await selectFile(page, a);
       await page.waitForURL(/\/pe$/);
       await page.keyboard.press("Alt+ArrowLeft");
       await expect(logs).toBeVisible();
@@ -309,11 +353,19 @@ test.describe("Image workspace", () => {
       await selectFile(page, b);
       await closeActiveFile(page);
       await expect(activeFile(page)).toHaveAttribute("title", a, POLL);
+      await expect(toolbar.getByRole("button", { name: "Close file", exact: true })).toBeFocused();
       await closeActiveFile(page);
       await dirtyDialog(page, a).getByRole("button", { name: "Discard", exact: true }).click();
       await expect(activeFile(page)).toHaveCount(0);
       await expect(main.locator(".dock-tabpane-active").getByText("No file open", { exact: true }).first()).toBeVisible();
-      await expect(main.getByRole("button", { name: "Open…", exact: true })).toBeEnabled();
+      const openFile = toolbar.getByRole("button", { name: "Open…", exact: true });
+      await expect(openFile).toBeEnabled();
+      await expect(openFile).toBeFocused();
+      await expect(windows).toBeEnabled();
+      await expect(liveSession).not.toHaveAttribute("aria-haspopup");
+      await liveSession.click();
+      await page.waitForURL(new RegExp(`/session/${session}$`));
+      await expect(main.locator('[data-session-status="Paused"]')).toBeVisible();
     } finally {
       scratch.remove();
     }

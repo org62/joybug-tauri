@@ -3,14 +3,11 @@ import type { Page } from "./pw";
 import { IMAGE_HEADER_GROUP } from "./launch-commands";
 import { navigateTo } from "./app";
 
-export const activeFile = (page: Page) =>
-  page.getByRole("main").getByRole("button", { name: "Open files", exact: true });
+export const activeFile = (page: Page) => page.locator("header button[data-active-file]");
 
 export async function closeActiveFile(page: Page): Promise<void> {
-  await activeFile(page).click();
-  const close = page.getByRole("menuitem", { name: "Close file", exact: true });
-  await expect(close).toBeVisible();
-  await expect(close).not.toHaveAttribute("data-disabled", { timeout: 20_000 });
+  const close = page.getByRole("main").getByRole("button", { name: "Close file", exact: true });
+  await expect(close).toBeEnabled({ timeout: 20_000 });
   await close.click();
 }
 

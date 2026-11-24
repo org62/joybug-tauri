@@ -152,11 +152,11 @@ async function cleanupViewer(page: Page): Promise<void> {
   if (current.pathname !== "/pe" || current.search) await navigateTo(page, "/pe");
   const open = page.getByRole("main").getByRole("button", { name: "Open…", exact: true });
   await expect(open).toBeVisible();
-  while (await activeFile(page).count()) {
-    const previous = await activeFile(page).getAttribute("title");
+  const trigger = activeFile(page);
+  while (await trigger.count()) {
+    const previous = await trigger.getAttribute("title");
     await closeActiveFile(page);
     const prompt = page.getByRole("dialog", { name: /^Save changes to / });
-    const trigger = page.locator('main button[aria-label="Open files"]');
     await expect(async () => {
       if (await prompt.count()) {
         await prompt.getByRole("button", { name: "Discard", exact: true }).click();

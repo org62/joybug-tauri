@@ -75,9 +75,9 @@
 
 ### Standalone image viewer
 
-Inspect PE and ELF files without running them. Keep multiple images open with one shared dock layout; the **Open files** menu distinguishes them by full path and restores each file's view when you switch. Open files and unsaved changes survive route changes, not app restarts.
+Inspect PE and ELF files without running them. The title-bar switcher lists live debug sessions and open files together. It distinguishes same-named files by full path and restores each file's view when you switch. Open files and unsaved changes survive route changes, not app restarts.
 
-Hex edits stay staged until **Apply** or **Save**. Apply changes the in-memory image; Save writes it to the original. **Save As…** writes a copy without marking the original as saved. Closing a modified file offers Save, Discard, and Cancel.
+Hex edits stay staged until **Apply** or **Save**. Apply changes the in-memory image; Save writes it to the original. The viewer toolbar's **Save As…** writes a copy without marking the original as saved. **Close file** offers Save, Discard, and Cancel for a modified file. Use **Windows** at the right end of the toolbar to manage viewer panes.
 
 PE header fields can also be edited by name. Use **Symbols → Load PDB from file…** to load matching symbols into an open PE, or **Find symbols automatically** to discover symbols. A rejected PDB leaves any installed symbols intact. PE32 (x86) and PE32+ (x64 and ARM64) are supported.
 

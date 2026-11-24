@@ -1,80 +1,17 @@
-import { useId, useRef, useState, type RefObject } from "react";
-import { ChevronDown, Download } from "lucide-react";
+import { useId, useRef, useState } from "react";
+import { Download } from "lucide-react";
 import { browsePdbPath } from "@/components/pe/OpenPeDialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
-  DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
+  DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toastError } from "@/lib/logger";
-import { archLabel } from "@/lib/peDecode";
 import { imageWorkspace, type ImageDocument } from "@/lib/peWorkspace";
 import { formatTauriError, moduleBasename } from "@/lib/sessionHelpers";
-
-export function OpenFilesMenu({ active, documents, windows, triggerRef, focusOpen }: {
-  active: ImageDocument;
-  documents: readonly ImageDocument[];
-  windows: boolean;
-  triggerRef: RefObject<HTMLButtonElement>;
-  focusOpen: () => void;
-}) {
-  const id = useId();
-  const { info, format } = active.summary;
-  const [menuDocument, setMenuDocument] = useState<ImageDocument | null>(null);
-  const target = menuDocument ?? active;
-  const targetOpen = documents.includes(target);
-  return (
-    <DropdownMenu onOpenChange={(open) => setMenuDocument(open ? active : null)}>
-      <DropdownMenuTrigger asChild>
-        <Button
-          ref={triggerRef}
-          variant="outline"
-          size="xs"
-          className="min-w-0 max-w-[15rem] shrink border-border bg-muted/40 gap-1.5"
-          aria-label="Open files"
-          aria-describedby={id}
-          title={active.path}
-        >
-          <span className="sr-only" id={id}>Active file: {active.path}{active.dirty ? " (modified)" : ""}</span>
-          <span className="truncate font-mono">{moduleBasename(active.path)}</span>
-          {active.dirty && <span className="shrink-0 text-syn-state" aria-hidden>●</span>}
-          <span data-testid="pe-arch-badge" className="shrink-0 rounded border px-1 text-muted-foreground">
-            {archLabel(info.nt_headers.FileHeader.Machine, info.nt_headers.OptionalHeader.Magic, format)}
-          </span>
-          {documents.length > 1 && <span className="shrink-0 text-muted-foreground">+{documents.length - 1}</span>}
-          <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-56 max-w-[calc(100vw-1rem)]">
-        <DropdownMenuRadioGroup value={active.scope}>
-          {documents.map((doc) => (
-            <DropdownMenuRadioItem
-              key={doc.scope}
-              value={doc.scope}
-              onSelect={() => imageWorkspace.select(doc)}
-              aria-label={doc.path}
-              aria-describedby={doc.dirty ? `${id}-${doc.scope}` : undefined}
-              title={doc.path}
-            >
-              <span className="min-w-0 break-all font-mono">{doc.path}</span>
-              {doc.dirty && <span id={`${id}-${doc.scope}`} className="ml-auto shrink-0 text-xs text-syn-state">Modified</span>}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem disabled={!targetOpen || target.retiring || target.writing} onSelect={() => void imageWorkspace.save(target, windows, true)}>Save As…</DropdownMenuItem>
-        <DropdownMenuItem disabled={!targetOpen || !target.canRetire} onSelect={() => {
-          void imageWorkspace.close(target).then(() => {
-            if (!imageWorkspace.active) focusOpen();
-          });
-        }}>Close file</DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
 
 export function ImageSymbolsMenu({ active }: { active: ImageDocument | null }) {
   const trigger = useRef<HTMLButtonElement>(null);

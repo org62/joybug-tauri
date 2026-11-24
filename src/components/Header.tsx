@@ -4,7 +4,7 @@ import { Moon, Search, Snail, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { WindowControls } from "@/components/WindowControls";
-import { ActiveSessionIndicator } from "@/components/ActiveSessionIndicator";
+import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
 import { useCommandPaletteContext } from "@/contexts/CommandPaletteContext";
 import { useKeybindingContext } from "@/contexts/KeybindingContext";
 import { imageTerms } from "@/lib/imageTerms";
@@ -85,8 +85,8 @@ export default function Header() {
       {/* Grab area — the widest part of the bar you can drag the window by. */}
       <div data-tauri-drag-region className="flex-1 min-w-4" />
 
-      <div className="flex items-center gap-1 pr-1 shrink-0">
-        <ActiveSessionIndicator />
+      <div className="flex min-w-0 items-center gap-1 pr-1">
+        <WorkspaceSwitcher />
 
         <Button
           variant="ghost"
