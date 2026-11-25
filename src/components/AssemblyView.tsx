@@ -14,6 +14,7 @@ import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuChe
 import { pseudocodeNavigation, sourceNavigation, type NavigationChannel } from "@/lib/navigationStore";
 import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS } from "@/lib/utils";
 import { useAssemblyView, buildAsmRows, Instruction, AsmDisassembleFn, type AsmRow, type AsmModuleRange, type AsmSymbolStatus } from "@/hooks/useAssemblyView";
+import { buildJumpLayout, routesAtRow, type JumpLayout, type JumpRoute } from "@/lib/jumpLayout";
 import { NavHistoryStore } from "@/lib/navHistory";
 import { RegisterContext, SymbolResolver } from "@/lib/hexUtils";
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
@@ -44,6 +45,8 @@ type ColumnWidths = { symbol: number; bytes: number; mnemonic: number };
 
 const DEFAULT_COLUMN_WIDTHS: ColumnWidths = { symbol: 320, bytes: 144, mnemonic: 64 };
 const ASSEMBLY_ROW_HEIGHT = DATA_ROW_HEIGHT;
+const JUMP_GUTTER_WIDTH = 40;
+const COLUMN_GRIP_WIDTH = 6; // w-1 handle + mx-px margins
 // Passes listed in the lightning-trace popup for a repeatedly executed row.
 const TRACE_POPUP_MAX_PASSES = 20;
 
@@ -133,7 +136,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
   // single row, drag / shift-click = contiguous range, ctrl-click = toggle a
   // row in/out (non-contiguous picks).
   const [selection, setSelection] = useState<Selection>(EMPTY_SELECTION);
-  const [hoveredJump, setHoveredJump] = useState<{ source: string; target: string; drawArrow: boolean } | null>(null);
+  const [hoveredJump, setHoveredJump] = useState<{ source: string; target: string } | null>(null);
   // Resizable column widths
   const { columnWidths, handleColumnResizeStart } = useColumnWidths<keyof ColumnWidths>(COLUMN_WIDTHS_KEY, DEFAULT_COLUMN_WIDTHS);
   // Context menu for right-click
@@ -191,12 +194,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
   // An annotation refresh can replace the hovered operand with a label at the
   // same virtual index without a scroll event or a mouseleave.
   useLayoutEffect(() => { setHoveredJump(null); }, [loadGeneration, annotationSeq, hasRows]);
-  const jumpRows = useMemo(() => {
-    if (!hoveredJump?.drawArrow) return null;
-    const source = instructionRowIndex(rows, hoveredJump.source);
-    const target = instructionRowIndex(rows, hoveredJump.target);
-    return source < 0 || target < 0 ? null : { source, target };
-  }, [rows, hoveredJump]);
+  const jumpLayout = useMemo(() => buildJumpLayout(rows), [rows]);
+  const activeRoute = hoveredJump && jumpLayout.bySourceVA.get(hoveredJump.source);
 
   // Uppercased instruction addresses, computed once per listing change. The
   // selection set is keyed on these, and range expansion slices from this array
@@ -262,7 +261,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
     }
   }, [rangeSet]);
 
-  const handleRowMouseEnter = useCallback((e: React.MouseEvent, addr: string) => {
+  const handleRowMouseEnter = useCallback((e: React.MouseEvent, addr: string, route?: JumpRoute) => {
+    if (route) setHoveredJump({ source: route.sourceVA, target: route.targetVA });
     const anchor = dragAnchorRef.current;
     if (anchor === null) return;
     if (e.buttons !== 1) {
@@ -343,9 +343,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
     }
     try {
       setHoveredJump({
-        source: source.address.toUpperCase(),
+        source: source.address,
         target: `0X${BigInt(source.jump_target).toString(16).toUpperCase()}`,
-        drawArrow: source.is_jump && !source.mem_ref,
       });
     } catch {
       setHoveredJump(null);
@@ -529,20 +528,11 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
     if (only !== 'above' && el.scrollHeight - (offset + el.clientHeight) <= threshold) loadMoreBelow();
   }, [loadMoreAbove, loadMoreBelow]);
 
-  // Minimum row width: below this the panel scrolls horizontally instead of
-  // crushing the columns into an unreadable layout. Mirrors the row markup:
-  // three w-4 gutter slots + px-2 padding, the three resizable columns with their
-  // w-1 + mx-px resize handles, and a readable floor for the operands column.
-  const rowMinWidth = useMemo(() => {
-    const RESIZER = 6; // w-1 handle + mx-px margins
-    const GUTTERS = 16 /* px-2 */ + 3 * 16; /* jump, PC, breakpoint */
-    const OPERANDS_MIN = 160;
-    const cols =
-      columnWidths.symbol + RESIZER +
-      (showBytes ? columnWidths.bytes + RESIZER : 0) +
-      columnWidths.mnemonic + RESIZER;
-    return `${GUTTERS + cols + OPERANDS_MIN}px`;
-  }, [columnWidths, showBytes]);
+  // Label rows span the address and visible byte columns, including their grips.
+  const preGutterWidth = columnWidths.symbol + COLUMN_GRIP_WIDTH +
+    (showBytes ? columnWidths.bytes + COLUMN_GRIP_WIDTH : 0);
+  const rowMinWidth = `${16 /* padding */ + 32 /* PC + breakpoint */ + preGutterWidth +
+    JUMP_GUTTER_WIDTH + columnWidths.mnemonic + COLUMN_GRIP_WIDTH + 160 /* operands */}px`;
 
   const { headerInnerRef, syncScrollLeft } = useHeaderScrollSync(
     rowMinWidth,
@@ -859,7 +849,6 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
             style={{ minWidth: rowMinWidth }}
             className="flex items-center px-2 py-0.5 font-mono text-xs text-foreground/60 select-none"
           >
-            <JumpGutter />
             <span className="w-4 shrink-0" />
             <span className="w-4 shrink-0" />
             <span className="shrink-0 truncate" style={{ width: columnWidths.symbol }}>Address</span>
@@ -870,6 +859,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
                 <div className={COLUMN_GRIP_CLASS} onMouseDown={(e) => handleColumnResizeStart("bytes", e)} />
               </>
             )}
+            <JumpSpacer />
             <span className="shrink-0 truncate" style={{ width: columnWidths.mnemonic }}>Mnemonic</span>
             <div className={COLUMN_GRIP_CLASS} onMouseDown={(e) => handleColumnResizeStart("mnemonic", e)} />
             <span className="flex-1">Operands</span>
@@ -888,9 +878,11 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
           virtualizerRef={virtualizerRef}
           onViewportScroll={handleViewportScroll}
           renderItem={(row, index) => {
-            const segment = jumpSegmentAt(jumpRows, index);
+            const activeSource = activeRoute && activeRoute.first <= index && index <= activeRoute.last
+              ? activeRoute.sourceVA : undefined;
             if (row.kind === 'label') {
-              return <LabelRow symbol={row.symbol} address={row.address} segment={segment} />;
+              return <LabelRow symbol={row.symbol} address={row.address} width={preGutterWidth}
+                layout={jumpLayout} index={index} activeSource={activeSource} />;
             }
             const inst = row.insn;
             const instAddrUpper = inst.address.toUpperCase();
@@ -910,7 +902,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
                 rowTrace={rowTrace}
                 isSelected={selection.addrs.has(instAddrUpper)}
                 isHoverTarget={isHoverTarget}
-                segment={segment}
+                layout={jumpLayout}
+                index={index}
+                activeSource={activeSource}
                 hasBreakpoint={hasBreakpoint}
                 isPatched={inst.is_patched ?? false}
                 showBytes={showBytes}
@@ -1143,35 +1137,64 @@ function formatInstructionsForCopy(insts: Instruction[], addressFormatter?: (va:
     .join("\n");
 }
 
-type JumpSegment = "through" | "start-up" | "start-down" | "end-from-above" | "end-from-below" | "self";
+interface JumpGutterProps {
+  layout: JumpLayout;
+  index: number;
+  activeSource?: string;
+}
 
-function jumpSegmentAt(rows: { source: number; target: number } | null, index: number): JumpSegment | null {
-  if (!rows) return null;
-  const { source, target } = rows;
-  if (index === source) return source === target ? "self" : source < target ? "start-down" : "start-up";
-  if (index === target) return source < target ? "end-from-above" : "end-from-below";
-  return index > Math.min(source, target) && index < Math.max(source, target) ? "through" : null;
+function JumpSpacer() {
+  return <span aria-hidden className="shrink-0 pointer-events-none" style={{ width: JUMP_GUTTER_WIDTH }} />;
 }
 
 const mid = ASSEMBLY_ROW_HEIGHT / 2;
-const JUMP_PATH: Record<JumpSegment, string> = {
-  through: `M3 0 V${ASSEMBLY_ROW_HEIGHT}`,
-  "start-up": `M14 ${mid} H3 V0`,
-  "start-down": `M14 ${mid} H3 V${ASSEMBLY_ROW_HEIGHT}`,
-  "end-from-above": `M3 0 V${mid} H14`,
-  "end-from-below": `M3 ${ASSEMBLY_ROW_HEIGHT} V${mid} H14`,
-  self: `M14 ${mid - 5} H3 V${mid} H14`,
-};
+const portY = mid - 3;
+const tipX = JUMP_GUTTER_WIDTH - 2;
+const arrowhead = `M${tipX - 4} ${mid - 3} l4 3 -4 3`;
 
-function JumpGutter({ segment = null }: { segment?: JumpSegment | null }) {
-  const className = "w-4 shrink-0 pointer-events-none text-syn-link";
-  if (!segment) return <span aria-hidden className={className} />;
+function jumpPaths(route: JumpRoute, index: number, stem: number) {
+  const source = `M${tipX} ${portY} H${stem}`;
+  if (route.targetRow === null) {
+    const down = route.direction === "down";
+    const tipY = down ? ASSEMBLY_ROW_HEIGHT - 2 : 2;
+    const dy = down ? 3 : -3;
+    return { line: `${source} V${tipY}`, head: `M${stem - 2.5} ${tipY - dy} l2.5 ${dy} 2.5 ${-dy}` };
+  }
+  if (route.targetRow === route.sourceRow) return { line: `${source} V${mid} H${tipX}`, head: arrowhead };
+  const down = route.direction === "down";
+  if (index === route.sourceRow) return { line: `${source} V${down ? ASSEMBLY_ROW_HEIGHT : 0}` };
+  if (index === route.targetRow) return { line: `M${stem} ${down ? 0 : ASSEMBLY_ROW_HEIGHT} V${mid} H${tipX}`, head: arrowhead };
+  return { line: `M${stem} 0 V${ASSEMBLY_ROW_HEIGHT}` };
+}
+
+function JumpGutter({ layout, index, activeSource }: JumpGutterProps) {
+  const segments = useMemo(() => {
+    const step = Math.min(6, 25 / Math.max(1, layout.lanes.length - 1));
+    return routesAtRow(layout, index).map(route => ({
+      route, ...jumpPaths(route, index, 28 - step * route.lane),
+    }));
+  }, [layout, index]);
+  if (!segments.length) return <JumpSpacer />;
+  let active;
+  const groups: React.ReactElement[] = [];
+  for (const { route, line, head } of segments) {
+    const emphasized = activeSource === route.sourceVA;
+    const group = (
+      <g key={route.sourceVA} data-jump-source={route.sourceVA}
+        style={{ color: `var(--chart-${1 + route.lane % 3})` }}
+        stroke="currentColor" opacity={emphasized ? 1 : 0.8} strokeWidth={emphasized ? 2.25 : 1.25}>
+        <path d={line} />
+        {head && <path d={head} />}
+      </g>
+    );
+    if (emphasized) active = group;
+    else groups.push(group);
+  }
+  if (active) groups.push(active); // Draw over its neighbors without remounting.
   return (
-    <svg aria-hidden className={className} width={16} height={ASSEMBLY_ROW_HEIGHT}>
-      <path d={JUMP_PATH[segment]} stroke="currentColor" strokeWidth={1.5} fill="none" />
-      {(segment === "end-from-above" || segment === "end-from-below" || segment === "self") && (
-        <path d={`M10 ${mid - 3} L14 ${mid} l-4 3`} stroke="currentColor" strokeWidth={1.5} fill="none" />
-      )}
+    <svg aria-hidden className="shrink-0 pointer-events-none" width={JUMP_GUTTER_WIDTH}
+      height={ASSEMBLY_ROW_HEIGHT} fill="none">
+      {groups}
     </svg>
   );
 }
@@ -1180,7 +1203,7 @@ function JumpGutter({ segment = null }: { segment?: JumpSegment | null }) {
 // (offset 0). Purely presentational: no selection, breakpoint gutter, or
 // context menu; same fixed height as instruction rows so scroll math stays
 // uniform.
-const LabelRow = memo(function LabelRow({ symbol, address, segment }: { symbol: string; address: string; segment: JumpSegment | null }) {
+const LabelRow = memo(function LabelRow({ symbol, address, width, ...gutter }: JumpGutterProps & { symbol: string; address: string; width: number }) {
   return (
     <div
       data-testid="asm-label-row"
@@ -1188,17 +1211,16 @@ const LabelRow = memo(function LabelRow({ symbol, address, segment }: { symbol: 
       style={{ height: ASSEMBLY_ROW_HEIGHT }}
       title={address}
     >
-      <JumpGutter segment={segment} />
       <span className="w-4 shrink-0" />
       <span className="w-4 shrink-0" />
-      <TruncatedSymbol text={symbol} className="flex-1 font-semibold text-foreground/90" />
+      <TruncatedSymbol text={symbol} className="shrink-0 font-semibold text-foreground/90" style={{ width }} />
+      <JumpGutter {...gutter} />
     </div>
   );
 });
 
 // Instruction row component
-interface InstructionRowProps {
-  segment: JumpSegment | null;
+interface InstructionRowProps extends JumpGutterProps {
   instruction: Instruction;
   isPC: boolean;
   /** Where the lightning emulation stopped — the instruction that runs next. */
@@ -1214,7 +1236,7 @@ interface InstructionRowProps {
   columnWidths: ColumnWidths;
   onClick: (address: string) => void;
   onMouseDown: (e: React.MouseEvent, address: string) => void;
-  onMouseEnter: (e: React.MouseEvent, address: string) => void;
+  onMouseEnter: (e: React.MouseEvent, address: string, route?: JumpRoute) => void;
   onJumpTargetClick: (target: string, sourceAddress: string) => void;
   onJumpTargetHover: (source: Instruction | null) => void;
   /** Present only when the host can open a Memory view. */
@@ -1253,7 +1275,8 @@ const ROW_HIGHLIGHT_BG: Record<RowHighlight, string> = {
   executed: "bg-syn-covered/[0.07]",
 };
 
-const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhostPC, rowTrace, isSelected, isHoverTarget, segment, hasBreakpoint, isPatched, showBytes, columnWidths, onClick, onMouseDown, onMouseEnter, onJumpTargetClick, onJumpTargetHover, onMemRefClick, onContextMenu, addressFormatter, onTraceHover, onTraceMove, onTraceLeave }: InstructionRowProps) {
+const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhostPC, rowTrace, isSelected, isHoverTarget, layout, index, activeSource, hasBreakpoint, isPatched, showBytes, columnWidths, onClick, onMouseDown, onMouseEnter, onJumpTargetClick, onJumpTargetHover, onMemRefClick, onContextMenu, addressFormatter, onTraceHover, onTraceMove, onTraceLeave }: InstructionRowProps) {
+  const route = layout.bySourceVA.get(instruction.address);
   // The first column always shows the address, reformatted per the PE viewer's
   // address mode (VA/RVA/file). Symbols render as label rows above, not here.
   const addressText =
@@ -1267,8 +1290,8 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
         <span
           className={LINK_VALUE_CLASS}
           onClick={() => onJumpTargetClick(jump_target, instruction.address)}
-          onMouseEnter={() => onJumpTargetHover(instruction)}
-          onMouseLeave={() => onJumpTargetHover(null)}
+          onMouseEnter={route ? undefined : () => onJumpTargetHover(instruction)}
+          onMouseLeave={route ? undefined : () => onJumpTargetHover(null)}
           title={`Jump to ${jump_target}`}
         >
           {op_str}
@@ -1327,9 +1350,15 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
       style={{ height: ASSEMBLY_ROW_HEIGHT, lineHeight: `${ASSEMBLY_ROW_HEIGHT}px` }}
       onClick={() => onClick(instruction.address)}
       onMouseDown={(e) => onMouseDown(e, instruction.address)}
-      onMouseEnter={(e) => { onMouseEnter(e, instruction.address); if (rowTrace) onTraceHover?.(e, instruction.address.toUpperCase()); }}
+      onMouseEnter={(e) => {
+        onMouseEnter(e, instruction.address, route);
+        if (rowTrace) onTraceHover?.(e, instruction.address.toUpperCase());
+      }}
       onMouseMove={rowTrace ? onTraceMove : undefined}
-      onMouseLeave={rowTrace ? onTraceLeave : undefined}
+      onMouseLeave={() => {
+        if (route) onJumpTargetHover(null);
+        if (rowTrace) onTraceLeave?.();
+      }}
       onContextMenu={(e) => onContextMenu(e, instruction.address, instruction.mnemonic, instruction.op_str, isPatched)}
     >
       {/* Patch marker. Deliberately NOT part of the highlight ladder: that
@@ -1342,7 +1371,6 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
         <span aria-hidden className="absolute inset-y-0 left-0 w-[2px] bg-syn-patched" />
       )}
 
-      <JumpGutter segment={segment} />
       {/* PC indicator */}
       <span className="w-4 shrink-0 text-syn-state">
         {isPC && <ChevronRight className="h-3 w-3" />}
@@ -1370,6 +1398,8 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
           {instruction.bytes}
         </span>
       )}
+
+      <JumpGutter layout={layout} index={index} activeSource={activeSource} />
 
       {/* Mnemonic - color coded */}
       {/* Three states, not five. call / jmp / ret used to get a hue each, but they

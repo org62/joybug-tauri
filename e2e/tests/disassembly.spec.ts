@@ -366,7 +366,7 @@ test.describe("Disassembly View", () => {
     }
   });
 
-  test("hovering a jump connects its row to the target without changing selection", async ({ tauriPage: page }) => {
+  test("jump routes persist and hovering a mnemonic emphasizes only its route", async ({ tauriPage: page }) => {
     await configureMinimalStopSettings(page);
     const sessionId = await createAndStartSession(page, "Disasm Jump Hover");
     try {
@@ -374,15 +374,16 @@ test.describe("Disassembly View", () => {
       await waitForDisassemblyLoaded(page, ASM_PANEL);
       const pc = (await getPcAddress(page, sessionId))!;
       const arm = await debuggeeArch(page, sessionId) === "Arm64";
-      // Never resumed: jump over a nop, then jump back to the paused PC.
+      // Never resumed: two opposite jumps around a nop, followed by an off-list jump.
       await invoke(page, "request_memory_write", {
         sessionId, address: pc, data: arm
-          ? [0x02, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17]
-          : [0xeb, 0x01, 0x90, 0xeb, 0xfb],
+          ? [0x02, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17, 0x00, 0x00, 0x04, 0x14]
+          : [0xeb, 0x01, 0x90, 0xeb, 0xfb, 0xe9, 0x00, 0x00, 0x10, 0x00],
       });
       const first = rowAddress(pc);
       const nop = rowAddress(pc + (arm ? 4 : 2));
       const last = rowAddress(pc + (arm ? 8 : 3));
+      const stub = rowAddress(pc + (arm ? 12 : 5));
       const input = page.locator(`${ASM_PANEL} input`).first();
       await input.fill(first);
       await input.press("Enter");
@@ -394,46 +395,111 @@ test.describe("Disassembly View", () => {
       await expect(row(nop)).toContainText("nop");
       await expectAssemblyContext(page, BigInt(pc), { highlight: "selected" });
 
-      for (const down of [true, false]) {
-        await (down ? forward : backward).hover();
-        await expect(async () => {
-          // Measure in screen coordinates, not SVG path strings. The two bends
-          // meet the vertical stem at row boundaries; the head points right.
-          const [source, stem, target] = await page.evaluate(({ selector, addresses }) =>
-            addresses.map((address) => {
-              const row = document.querySelector(`${selector}[data-address="${address}"]`)!;
-              const [line, head] = row.querySelectorAll<SVGPathElement>(":scope > svg > path");
-              const rect = row.getBoundingClientRect();
-              const point = (path: SVGPathElement, fraction: number) => {
-                const p = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(path.getScreenCTM()!);
-                return { x: p.x, y: p.y };
-              };
-              return {
-                center: rect.top + rect.height / 2, top: rect.top, bottom: rect.bottom,
-                start: point(line, 0), end: point(line, 1),
-                headTip: head && point(head, 0.5), highlight: row.getAttribute("data-highlight"),
-              };
-            }), { selector: ASM_ROW, addresses: down ? [first, nop, last] : [last, nop, first] });
-          expect(source.start.y).toBeCloseTo(source.center);
+      const panel = page.locator(ASM_PANEL);
+      const bytes = panel.getByText("Bytes", { exact: true });
+      async function toggleBytes() {
+        await panel.getByTestId("asm-more-menu").click();
+        await page.getByTestId("asm-bytes-toggle").click();
+      }
+      if (!await bytes.count()) await toggleBytes();
+      await expect(bytes).toBeVisible();
+      // Locator.hover() scrolls to center its element. Move the real pointer
+      // without changing the viewport we're measuring.
+      async function moveTo(locator: Locator) {
+        const box = (await locator.boundingBox())!;
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      }
+      await moveTo(input);
+      const mnemonic = arm ? "b" : "jmp";
+      const snapshot = () => page.evaluate(({ selector, first, nop, last, stub, mnemonic }) => {
+        function segment(address: string, source: string) {
+          const row = document.querySelector(`${selector}[data-address="${address}"]`)!;
+          const group = row.querySelector<SVGGElement>(`g[data-jump-source="${source}"]`)!;
+          const [line, head] = group.querySelectorAll<SVGPathElement>("path");
+          const rect = row.getBoundingClientRect();
+          const point = (path: SVGPathElement, fraction: number) => {
+            const p = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(path.getScreenCTM()!);
+            return { x: p.x, y: p.y };
+          };
+          const label = Array.from(row.children).find(el => el.textContent === (address === nop ? "nop" : mnemonic))!;
+          return {
+            style: { width: parseFloat(getComputedStyle(line).strokeWidth), opacity: +getComputedStyle(group).opacity, color: getComputedStyle(line).stroke },
+            geom: {
+              start: point(line, 0), end: point(line, 1), head: head ? [0, 0.5, 1].map(f => point(head, f)) : null,
+              center: rect.top + rect.height / 2, top: rect.top, bottom: rect.bottom, mnemonicX: label.getBoundingClientRect().left,
+            },
+          };
+        }
+        return [[first, nop, last].map(a => segment(a, first)), [last, nop, first].map(a => segment(a, last)), [segment(stub, stub)]];
+      }, { selector: ASM_ROW, first, nop, last, stub, mnemonic });
+      async function checkGeometry() {
+        const routes = await snapshot();
+        for (const i of [0, 1]) {
+          const [source, stem, target] = routes[i].map(s => s.geom);
+          expect(source.start.y).toBeCloseTo(source.center - 3);
           expect(source.start.x).toBeGreaterThan(stem.start.x);
-          expect(source.end).toEqual(down ? stem.start : stem.end);
+          expect(source.end).toEqual(i === 0 ? stem.start : stem.end);
+          expect(stem.start.x).toBeCloseTo(stem.end.x);
           expect(stem.start.y).toBeCloseTo(stem.top);
           expect(stem.end.y).toBeCloseTo(stem.bottom);
-          expect(target.start).toEqual(down ? stem.end : stem.start);
+          expect(target.start).toEqual(i === 0 ? stem.end : stem.start);
           expect(target.end.y).toBeCloseTo(target.center);
-          expect(target.end.x).toBeGreaterThan(target.start.x);
-          expect(target.headTip?.x).toBeCloseTo(target.end.x);
-          expect(target.headTip?.y).toBeCloseTo(target.center);
-          expect(target.highlight).toBe(down ? "hover-target" : "selected");
-        }).toPass({ intervals: [50, 100] });
-        if (down) {
-          await row(first).getByText(arm ? "b" : "jmp", { exact: true }).hover();
-          await expect(page.locator(`${ASM_ROW} > svg`)).toHaveCount(0);
-          await expect(page.locator(`${ASM_ROW}[data-highlight="hover-target"]`)).toHaveCount(0);
+          expect(target.head![1].x).toBeCloseTo(target.end.x);
+          expect(target.head![1].y).toBeCloseTo(target.end.y);
+          expect(target.head![0].x).toBeLessThan(target.end.x);
+          expect(target.head![2].x).toBeLessThan(target.end.x);
+          expect(target.mnemonicX - target.end.x).toBeGreaterThanOrEqual(0);
+          expect(target.mnemonicX - target.end.x).toBeLessThanOrEqual(4);
         }
+        expect(routes[0][1].geom.start.x).not.toBe(routes[1][1].geom.start.x);
+        const { head, end, top, bottom } = routes[2][0].geom;
+        expect(head![1].x).toBeCloseTo(end.x);
+        expect(head![1].y).toBeCloseTo(end.y);
+        for (const wing of [head![0], head![2]]) {
+          expect(wing.y).toBeGreaterThan(top);
+          expect(wing.y).toBeLessThan(end.y);
+        }
+        expect(end.y).toBeLessThan(bottom);
+        return routes;
+      }
+      await expect(checkGeometry).toPass({ intervals: [50, 100] });
+      const resting = await snapshot();
+      for (const route of resting) for (const { style } of route) {
+        expect(style.width).toBe(1.25);
+        expect(style.opacity).toBe(0.8);
+      }
+      await page.screenshot("e2e/results/jump-routes-rest.png");
+      for (const active of [0, 1, -1]) {
+        const address = active === 0 ? first : active === 1 ? last : nop;
+        await moveTo(row(address).getByText(active < 0 ? "nop" : mnemonic, { exact: true }));
+        await expect(async () => {
+          const current = await snapshot();
+          current.forEach((route, i) => route.forEach(({ geom, style }, j) => {
+            expect(geom).toEqual(resting[i][j].geom);
+            const base = resting[i][j].style;
+            if (i === active) {
+              expect(style.width).toBeGreaterThan(base.width);
+              expect(style.opacity).toBeGreaterThan(base.opacity);
+              expect(style.color).toBe(base.color);
+            } else {
+              expect(style).toEqual(base);
+            }
+          }));
+        }).toPass({ intervals: [50, 100] });
+        await expect(row(first)).toHaveAttribute("data-highlight", "selected");
+        if (active === 0) await expect(row(last)).toHaveAttribute("data-highlight", "hover-target");
+        else await expect(page.locator(`${ASM_ROW}[data-highlight="hover-target"]`)).toHaveCount(0);
+        if (active === 0) await page.screenshot("e2e/results/jump-routes-hover.png");
       }
       await forward.click();
       await expect(page.locator(`${SELECTED_ROW}[data-address="${last}"]`)).toBeVisible();
+      await toggleBytes();
+      await expect(bytes).toHaveCount(0);
+      await expect(async () => {
+        const routes = await checkGeometry();
+        const heading = await panel.getByText("Mnemonic", { exact: true }).boundingBox();
+        expect(heading!.x).toBeCloseTo(routes[0][2].geom.mnemonicX);
+      }).toPass({ intervals: [50, 100] });
     } finally {
       await cleanupSession(page, sessionId);
       await restoreDefaultSettings(page);
