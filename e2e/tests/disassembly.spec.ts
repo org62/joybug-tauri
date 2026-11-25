@@ -23,6 +23,7 @@ import {
 } from "../helpers/event-helpers";
 import { ASM_PANEL, ASM_ROW, PC_ROW, SELECTED_ROW, ASM_LABEL_ROW, ASM_INVALID_ROW } from "../helpers/selectors";
 import { INITIAL_BP_MODULE } from "../helpers/launch-commands";
+import { expectAssemblyContext } from "../helpers/assembly-viewport";
 import type { Locator, Page } from "../helpers/test-fixtures";
 
 /** DOM scan shared by the invalid-byte tests: locate the rendered `db` row and
@@ -361,6 +362,80 @@ test.describe("Disassembly View", () => {
 
       await cleanupSession(page, sessionId);
     } finally {
+      await restoreDefaultSettings(page);
+    }
+  });
+
+  test("hovering a jump connects its row to the target without changing selection", async ({ tauriPage: page }) => {
+    await configureMinimalStopSettings(page);
+    const sessionId = await createAndStartSession(page, "Disasm Jump Hover");
+    try {
+      await waitForPaused(page, sessionId);
+      await waitForDisassemblyLoaded(page, ASM_PANEL);
+      const pc = (await getPcAddress(page, sessionId))!;
+      const arm = await debuggeeArch(page, sessionId) === "Arm64";
+      // Never resumed: jump over a nop, then jump back to the paused PC.
+      await invoke(page, "request_memory_write", {
+        sessionId, address: pc, data: arm
+          ? [0x02, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17]
+          : [0xeb, 0x01, 0x90, 0xeb, 0xfb],
+      });
+      const first = rowAddress(pc);
+      const nop = rowAddress(pc + (arm ? 4 : 2));
+      const last = rowAddress(pc + (arm ? 8 : 3));
+      const input = page.locator(`${ASM_PANEL} input`).first();
+      await input.fill(first);
+      await input.press("Enter");
+      const row = (address: string) => page.locator(`${ASM_ROW}[data-address="${address}"]`);
+      const forward = row(first).locator(`[title="Jump to ${last}"]`);
+      const backward = row(last).locator(`[title="Jump to ${first}"]`);
+      await expect(forward).toBeVisible();
+      await expect(backward).toBeVisible();
+      await expect(row(nop)).toContainText("nop");
+      await expectAssemblyContext(page, BigInt(pc), { highlight: "selected" });
+
+      for (const down of [true, false]) {
+        await (down ? forward : backward).hover();
+        await expect(async () => {
+          // Measure in screen coordinates, not SVG path strings. The two bends
+          // meet the vertical stem at row boundaries; the head points right.
+          const [source, stem, target] = await page.evaluate(({ selector, addresses }) =>
+            addresses.map((address) => {
+              const row = document.querySelector(`${selector}[data-address="${address}"]`)!;
+              const [line, head] = row.querySelectorAll<SVGPathElement>(":scope > svg > path");
+              const rect = row.getBoundingClientRect();
+              const point = (path: SVGPathElement, fraction: number) => {
+                const p = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(path.getScreenCTM()!);
+                return { x: p.x, y: p.y };
+              };
+              return {
+                center: rect.top + rect.height / 2, top: rect.top, bottom: rect.bottom,
+                start: point(line, 0), end: point(line, 1),
+                headTip: head && point(head, 0.5), highlight: row.getAttribute("data-highlight"),
+              };
+            }), { selector: ASM_ROW, addresses: down ? [first, nop, last] : [last, nop, first] });
+          expect(source.start.y).toBeCloseTo(source.center);
+          expect(source.start.x).toBeGreaterThan(stem.start.x);
+          expect(source.end).toEqual(down ? stem.start : stem.end);
+          expect(stem.start.y).toBeCloseTo(stem.top);
+          expect(stem.end.y).toBeCloseTo(stem.bottom);
+          expect(target.start).toEqual(down ? stem.end : stem.start);
+          expect(target.end.y).toBeCloseTo(target.center);
+          expect(target.end.x).toBeGreaterThan(target.start.x);
+          expect(target.headTip?.x).toBeCloseTo(target.end.x);
+          expect(target.headTip?.y).toBeCloseTo(target.center);
+          expect(target.highlight).toBe(down ? "hover-target" : "selected");
+        }).toPass({ intervals: [50, 100] });
+        if (down) {
+          await row(first).getByText(arm ? "b" : "jmp", { exact: true }).hover();
+          await expect(page.locator(`${ASM_ROW} > svg`)).toHaveCount(0);
+          await expect(page.locator(`${ASM_ROW}[data-highlight="hover-target"]`)).toHaveCount(0);
+        }
+      }
+      await forward.click();
+      await expect(page.locator(`${SELECTED_ROW}[data-address="${last}"]`)).toBeVisible();
+    } finally {
+      await cleanupSession(page, sessionId);
       await restoreDefaultSettings(page);
     }
   });
