@@ -375,14 +375,15 @@ test.describe("Disassembly View", () => {
       const pc = (await getPcAddress(page, sessionId))!;
       const arm = await debuggeeArch(page, sessionId) === "Arm64";
       // Never executed. A reciprocal pair spans a nop. Two more branches share
-      // a normal destination beyond the off-list stub, testing incoming-only hover.
+      // a normal destination; the two off-list stubs point in opposite directions.
       await invoke(page, "request_memory_write", {
         sessionId, address: pc, data: arm
           ? [
             0x02, 0, 0, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17,
             0x03, 0, 0, 0x14, 0x02, 0, 0, 0x14, 0, 0, 0x04, 0x14, 0x1f, 0x20, 0x03, 0xd5,
+            0, 0, 0xfc, 0x17, 0xff, 0xff, 0xff, 0x17,
           ]
-          : [0xeb, 1, 0x90, 0xeb, 0xfb, 0xeb, 7, 0xeb, 5, 0xe9, 0, 0, 0x10, 0, 0x90],
+          : [0xeb, 1, 0x90, 0xeb, 0xfb, 0xeb, 7, 0xeb, 5, 0xe9, 0, 0, 0x10, 0, 0x90, 0xe9, 0, 0, 0xf0, 0xff, 0xeb, 0xf9],
       });
       const first = rowAddress(pc);
       const nop = rowAddress(pc + (arm ? 4 : 2));
@@ -391,6 +392,8 @@ test.describe("Disassembly View", () => {
       const nearer = rowAddress(pc + (arm ? 16 : 7));
       const stub = rowAddress(pc + (arm ? 20 : 9));
       const destination = rowAddress(pc + (arm ? 24 : 14));
+      const upStub = rowAddress(pc + (arm ? 28 : 15));
+      const intoStub = rowAddress(pc + (arm ? 32 : 20));
       const input = page.locator(`${ASM_PANEL} input`).first();
       await input.fill(first);
       await input.press("Enter");
@@ -418,7 +421,7 @@ test.describe("Disassembly View", () => {
       }
       await moveTo(input);
       const mnemonic = arm ? "b" : "jmp";
-      const sources = [first, last, farther, nearer, stub];
+      const sources = [first, last, farther, nearer, stub, upStub, intoStub];
       const snapshot = () => page.evaluate(({ selector, panelSelector, sources, nop, destination, mnemonic }) => {
         function rowGeometry(address: string) {
           const row = document.querySelector(`${selector}[data-address="${address}"]`)!;
@@ -478,16 +481,18 @@ test.describe("Disassembly View", () => {
           }
         }
         expect(routes[first].geom.crossing[1].x).not.toBeCloseTo(routes[last].geom.crossing[1].x);
-        const { head, start, end } = routes[stub].geom;
-        expect(start.y).toBeCloseTo(rows[stub].center - 3);
-        expect(end.x).toBeLessThan(start.x);
-        expect(end.y).toBeGreaterThan(start.y);
-        expect(end.y).toBeLessThan(rows[stub].bottom);
-        expect(head[1].x).toBeCloseTo(end.x);
-        expect(head[1].y).toBeCloseTo(end.y);
-        for (const wing of [head[0], head[2]]) {
-          expect(wing.y).toBeGreaterThan(rows[stub].top);
-          expect(wing.y).toBeLessThan(end.y);
+        // Both chevrons stay in their row with visible stem between wings and elbow.
+        for (const [address, sign] of [[stub, 1], [upStub, -1]] as const) {
+          const { head, start, end } = routes[address].geom;
+          expect(end.x).toBeLessThan(start.x);
+          expect(end.y).toBeGreaterThan(rows[address].top);
+          expect(end.y).toBeLessThan(rows[address].bottom);
+          expect(head[1].x).toBeCloseTo(end.x);
+          expect(head[1].y).toBeCloseTo(end.y);
+          for (const wing of [head[0], head[2]]) {
+            expect((end.y - wing.y) * sign).toBeGreaterThan(0);
+            expect((wing.y - start.y) * sign).toBeGreaterThan(2);
+          }
         }
       }
       await expect(checkGeometry).toPass(poll);
@@ -517,6 +522,11 @@ test.describe("Disassembly View", () => {
           }
         }).toPass(poll);
       }
+      // On the stub's row, its shaft can cross the arriving route's last
+      // horizontal segment. From rest the arrival remains pickable there.
+      const arrival = resting[intoStub].geom;
+      await page.mouse.move(Math.max(arrival.stemX, resting[upStub].geom.end.x), arrival.end.y);
+      await expectEmphasis(intoStub);
       for (const [address, active] of [[first, first], [last, last], [destination, nearer], [nop, null]] as const) {
         await moveTo(row(address).getByText(address === nop || address === destination ? "nop" : mnemonic, { exact: true }));
         await expectEmphasis(active);

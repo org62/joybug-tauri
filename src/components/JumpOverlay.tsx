@@ -20,7 +20,10 @@ interface JumpOverlayProps {
 
 function jumpPaths(route: JumpRoute, first: number, rowHeight: number, stem: number) {
   const sourceTop = (route.sourceRow - first) * rowHeight;
-  const source = `M${tip} ${sourceTop + rowHeight / 2 - 3} H${stem}`;
+  // Mirror off-list stubs so their arrowheads have equal clearance from the
+  // elbow. Loaded routes keep the upper port separate from incoming heads.
+  const stubUp = route.targetRow === null && route.direction === "up";
+  const source = `M${tip} ${sourceTop + rowHeight / 2 + (stubUp ? 3 : -3)} H${stem}`;
   if (route.targetRow === null) {
     const down = route.direction === "down";
     const y = sourceTop + (down ? rowHeight - 2 : 2);
@@ -34,10 +37,11 @@ function jumpPaths(route: JumpRoute, first: number, rowHeight: number, stem: num
 
 export function JumpOverlay({ layout, first, last, rowHeight, left, activeSource, selectingRows, onHover, onNavigate, onRowContextMenu }: JumpOverlayProps) {
   const step = Math.min(8, (firstStem - 3) / Math.max(1, layout.lanes.length - 1));
-  // At a shared arrowhead, paint the nearest source last. A route already
-  // picked by its distinct stem takes precedence along the shared segment.
+  // Paint loaded destinations over crossing stubs, nearest source last at
+  // shared heads. A route already picked by its stem still takes precedence.
   const paths = useMemo(() => routesInRange(layout, first, last)
-    .sort((a, b) => (b.last - b.first) - (a.last - a.first) || b.sourceRow - a.sourceRow)
+    .sort((a, b) => Number(a.targetRow !== null) - Number(b.targetRow !== null)
+      || (b.last - b.first) - (a.last - a.first) || b.sourceRow - a.sourceRow)
     .map(route => ({ route, ...jumpPaths(route, first, rowHeight, firstStem - route.lane * step) })),
   [layout, first, last, rowHeight, step]);
   // Hit slop is behind the actual strokes, never in front of a neighboring lane.
