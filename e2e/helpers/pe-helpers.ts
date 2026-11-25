@@ -2,6 +2,7 @@ import { expect } from "./expect";
 import type { Page } from "./pw";
 import { IMAGE_HEADER_GROUP } from "./launch-commands";
 import { navigateTo } from "./app";
+import { ASM_PANEL } from "./selectors";
 
 export const activeFile = (page: Page) => page.locator("header button[data-active-file]");
 
@@ -23,6 +24,13 @@ export async function openPe(page: Page, path: string): Promise<void> {
   await navigateTo(page, "/pe?path=" + encodeURIComponent(path));
   await expect(activeFile(page)).toHaveAttribute("title", path, { timeout: 15_000 });
   await expect(page.getByText(IMAGE_HEADER_GROUP, { exact: true }).first()).toBeVisible({ timeout: 15_000 });
+}
+
+/** Enter an address in the visible disassembly's Go To box. */
+export async function gotoVa(page: Page, va: string) {
+  const input = page.locator(`${ASM_PANEL} input`).first();
+  await input.fill(va);
+  await input.press("Enter");
 }
 
 /** A structure-tree leaf row, located by its label. */

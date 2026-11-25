@@ -66,6 +66,8 @@ interface AssemblyViewProps {
   sessionId?: string;
   /** Identity of the session or opened image receiving passive pseudocode sync. */
   pseudocodeScope: string;
+  /** Publish a deliberate listing selection without navigating another pane. */
+  onSelectAddress: (address: bigint) => void;
   isPaused?: boolean;
   /** False when no target can serve disassembly requests (session stopped). */
   canLoad?: boolean;
@@ -120,7 +122,7 @@ interface AssemblyViewProps {
   scrollAnchor?: React.MutableRefObject<bigint | null>;
 }
 
-export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, address, registers, resolveSymbol, breakpointAddresses, emulation, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStatuses, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
+export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPaused, canLoad, address, registers, resolveSymbol, breakpointAddresses, emulation, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStatuses, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
   const [addressInput, setAddressInput] = useState("");
   // Inline assembly input state
   const [assembleTarget, setAssembleTarget] = useState<{ address: string; defaultText: string } | null>(null);
@@ -186,6 +188,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
     navigation,
     historyRestore,
     scrollAnchor,
+    onSelectAddress,
   });
 
   // Display rows: instructions plus a label row above each exact-symbol hit.
@@ -241,6 +244,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
     // Rows own their selection — stop the browser starting a native text
     // selection underneath the row-drag (click still fires for links).
     e.preventDefault();
+    // Cancelling mousedown also cancels native focus transfer. A row click
+    // must not leave keyboard input in another split pane (or a Go To input).
+    containerRef.current?.focus({ preventScroll: true });
     const a = addr.toUpperCase();
     if (e.ctrlKey || e.metaKey) {
       setSelection((prev) => {
@@ -299,13 +305,13 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
 
   // Stable row handlers so the memoized InstructionRow can bail out of
   // unrelated parent re-renders (emulation results, hover state, scrolling).
-  // Selection itself is handled on mousedown; click only does the passive
-  // sync of the code views (a mounted Source / Pseudocode tab scrolls to the
-  // matching line; neither steals the active tab).
-  const handleRowClick = useCallback((addr: string) => {
+  // Operand clicks still publish the source to Source/Pseudocode, but the
+  // graph follows the branch destination through the listing's navigation.
+  const handleRowClick = useCallback((addr: string, followsOperand = false) => {
+    if (!followsOperand) onSelectAddress(BigInt(addr));
     if (!disassemble) sourceNavigation.request(addr);
     pseudocodeNavigation.request({ scope: pseudocodeScope, address: addr });
-  }, [pseudocodeScope, disassemble]);
+  }, [pseudocodeScope, disassemble, onSelectAddress]);
 
   // Right-click keeps an existing multi-selection (so the menu can act on it)
   // but collapses to the clicked row when it lands outside the selection —
@@ -668,7 +674,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, isPaused, canLoad, ad
   })();
 
   return (
-    <DockPanel ref={containerRef} data-testid="assembly-panel">
+    <DockPanel ref={containerRef} tabIndex={-1} data-testid="assembly-panel">
       {/* Toolbar */}
       <PanelToolbar>
         {/* Go-to address input */}
@@ -1183,7 +1189,7 @@ interface InstructionRowProps {
   isPatched: boolean;
   showBytes: boolean;
   columnWidths: ColumnWidths;
-  onClick: (address: string) => void;
+  onClick: (address: string, followsOperand?: boolean) => void;
   onMouseDown: (e: React.MouseEvent, address: string) => void;
   onMouseEnter: (e: React.MouseEvent, address: string) => void;
   onJumpTargetClick: (target: string, sourceAddress: string) => void;
@@ -1238,7 +1244,11 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
       return (
         <span
           className={LINK_VALUE_CLASS}
-          onClick={() => onJumpTargetClick(jump_target, instruction.address)}
+          onClick={(event) => {
+            event.stopPropagation();
+            onClick(instruction.address, true);
+            onJumpTargetClick(jump_target, instruction.address);
+          }}
           onMouseEnter={operandOnly ? () => onJumpTargetHover(jump_target, rowRoute) : undefined}
           onMouseLeave={operandOnly ? () => onRouteHover(rowRoute ?? null) : undefined}
           title={`Jump to ${jump_target}`}

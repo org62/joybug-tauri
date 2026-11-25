@@ -11,6 +11,30 @@
 
 type Listener = () => void;
 
+/** Passive listing position, owned by one process or opened image. Unlike a
+ * navigation request this is a snapshot: mounting a dock tab does not consume it. */
+export class DisassemblyGraphTarget {
+  private listeners = new Set<Listener>();
+  private snapshot: { address: bigint | null; sequence: number };
+
+  constructor(address: bigint | null = null) {
+    this.snapshot = { address, sequence: 0 };
+  }
+
+  select = (address: bigint) => {
+    // Selecting the same listing row again reveals it after a graph-local pan.
+    this.snapshot = { address, sequence: this.snapshot.sequence + 1 };
+    this.listeners.forEach(listener => listener());
+  };
+
+  subscribe = (listener: Listener) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getSnapshot = () => this.snapshot;
+}
+
 export class NavigationChannel<T = string> {
   private _pending: T | null = null;
   private _version = 0;

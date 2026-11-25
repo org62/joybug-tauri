@@ -4,8 +4,29 @@ use crate::session::symbols::process_module_extra_info_request;
 use crate::session::UICommand;
 use crate::state::SessionStatesMap;
 use super::types::{ModuleData, ThreadData};
-use tauri::State;
+use tauri::{Manager, State};
 use tracing::debug;
+
+/// Acquire the target bytes on the snapshot connection. Capstone never holds
+/// the pooled socket or the server's platform lock.
+#[tauri::command]
+pub async fn function_graph(
+    session_id: String,
+    address: String,
+    session_states: State<'_, SessionStatesMap>,
+    app_handle: tauri::AppHandle,
+) -> Result<super::graph::GraphOutcome> {
+    let address = super::parse_hex_u64(&address, "address")?;
+    let session = super::get_session_arc(&session_id, &session_states)?;
+    super::run_blocking(move || {
+        let arch = super::get_session_arch(&session);
+        let snapshot = super::with_oob_snapshot_client(
+            &session, &session_id, &app_handle.state::<super::OobPool>(),
+            |client, pid| client.function_graph_snapshot(pid, address),
+        )?.map_err(|e| crate::error::Error::TargetOperation(e.to_string()))?;
+        super::graph::decode(arch, snapshot)
+    }).await
+}
 
 #[tauri::command]
 pub fn request_disassembly(

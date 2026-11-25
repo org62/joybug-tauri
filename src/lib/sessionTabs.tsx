@@ -2,7 +2,7 @@ import { imageTerms } from "@/lib/imageTerms";
 import React from "react";
 import type { PlatformFeatures } from "@/contexts/PlatformContext";
 import {
-  Code, Cpu, Box, Layers, ListTree, Search, HardDrive, MapPin, FileCode, FileDiff, Braces,
+  Code, Cpu, Box, Layers, ListTree, Search, HardDrive, MapPin, FileCode, FileDiff, Braces, GitFork,
   ScanSearch, Puzzle, Crosshair, Bookmark as BookmarkIcon, Boxes, Type, Radar, Fingerprint, KeyRound, Activity,
 } from "lucide-react";
 import type { ActionId } from "@/lib/keybindings";
@@ -69,6 +69,8 @@ const TAB_DEFS = [
   { id: "disassembly", title: "Disassembly", category: "Code", home: "panel-center", minWidth: WIDE,
     action: "panel.disassembly", icon: <Code className="size-4" />,
     keywords: ["disassembly", "asm", "code"] },
+  { id: "graph", title: "Disassembly Graph", category: "Code", home: "panel-center", minWidth: WIDE,
+    icon: <GitFork className="size-4" />, keywords: ["graph", "cfg", "basic block"] },
   { id: "source", title: "Source", category: "Code", home: "panel-center", minWidth: WIDE,
     action: "panel.source", icon: <FileCode className="size-4" />,
     keywords: ["source", "code", "c", "cpp", "line"] },

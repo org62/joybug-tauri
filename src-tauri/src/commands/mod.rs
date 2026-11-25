@@ -9,6 +9,7 @@ mod etw_trace;
 #[cfg(not(windows))]
 #[path = "etw_trace_unsupported.rs"]
 mod etw_trace;
+mod graph;
 mod jit_debugger;
 mod jobs;
 mod logging;

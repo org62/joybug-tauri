@@ -280,6 +280,8 @@ export interface UseAssemblyViewOptions {
   initialAddress?: bigint;
   /** Current visible instruction, owned by the file's workspace. */
   scrollAnchor?: React.MutableRefObject<bigint | null>;
+  /** Deliberate listing navigation, not PC-follow, scroll or mount restoration. */
+  onSelectAddress: (address: bigint) => void;
   navigation?: NavigationChannel<string>;
   historyRestore?: NavigationChannel<bigint>;
   /** Unified back/forward history for this view's dock scope. The hook pushes
@@ -329,7 +331,7 @@ function isAddressInView(instructions: Instruction[], addr: bigint): boolean {
 }
 
 export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewState & AssemblyViewActions {
-  const { sessionId, isPaused, canLoad = true, pcAddress: pcAddressProp, registers = {}, resolveSymbol, symbolsRefreshKey, symbolStatuses, modules, disassemble, initialAddress, scrollAnchor, navigation = disassemblyNavigation, navHistory, historyRestore } = options;
+  const { sessionId, isPaused, canLoad = true, pcAddress: pcAddressProp, registers = {}, resolveSymbol, symbolsRefreshKey, symbolStatuses, modules, disassemble, initialAddress, scrollAnchor, onSelectAddress, navigation = disassemblyNavigation, navHistory, historyRestore } = options;
   const initialScrollAnchor = useRef(scrollAnchor?.current ?? null);
 
   // State
@@ -345,9 +347,10 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // Where the last user navigation landed. A fresh object per call (even to the
   // same address) makes the view's scroll/selection effect re-fire on identity.
   const [jumpTarget, setJumpTarget] = useState<AssemblyViewState['jumpTarget']>(null);
-  const setJumpTargetAddress = useCallback((address: bigint | null) => {
-    setJumpTarget(address === null ? null : { address });
-  }, []);
+  const setUserJumpTarget = useCallback((address: bigint, alignToTop = false) => {
+    setJumpTarget({ address, alignToTop });
+    onSelectAddress(address);
+  }, [onSelectAddress]);
 
   // Infinite-scroll extension. `loadGeneration` bumps ONLY on a full replace
   // (goto / PC-follow / function load), never on prepend/append — the component
@@ -628,10 +631,10 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     if (!isAutoNavigation) {
       userNavigatedAway.current = true;
       // Set jump target for highlighting and scrolling
-      setJumpTargetAddress(address);
+      setUserJumpTarget(address);
     } else {
       // Auto-navigation (following PC) - no jump target highlight
-      setJumpTargetAddress(null);
+      setJumpTarget(null);
     }
 
     // Record the departed address. PC auto-follow isn't a navigation the user
@@ -646,7 +649,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     }
 
     loadDisassembly(address);
-  }, [navHistory, loadDisassembly, scrollAnchor, disassemble]);
+  }, [navHistory, loadDisassembly, scrollAnchor, disassemble, setUserJumpTarget]);
 
   // Follow a jump/call target from a source row. Records the departed row so
   // "back" retraces every follow — including in-view targets, which only
@@ -658,12 +661,12 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       userNavigatedAway.current = true;
       navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: source });
       if (!disassemble) navHistory.currentDisasmAddress = target;
-      setJumpTargetAddress(target);
+      setUserJumpTarget(target);
       moveWithinListing(target);
     } else {
       goToAddressDirect(target, { departedAddress: source });
     }
-  }, [navHistory, goToAddressDirect, moveWithinListing, disassemble]);
+  }, [navHistory, goToAddressDirect, moveWithinListing, disassemble, setUserJumpTarget]);
 
   // Go to address with expression parsing
   const goToAddress = useCallback(async (expression: string, opts?: GoToOptions) => {
@@ -783,14 +786,15 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: departed });
     }
     userNavigatedAway.current = false;
-    setJumpTargetAddress(null);
+    setJumpTarget(null);
+    onSelectAddress(pcAddress);
     navHistory.currentDisasmAddress = pcAddress;
     if (isAddressInView(instructionsRef.current, pcAddress)) {
       moveWithinListing(pcAddress);
     } else {
       loadDisassembly(pcAddress);
     }
-  }, [pcAddress, navHistory, loadDisassembly, moveWithinListing]);
+  }, [pcAddress, navHistory, loadDisassembly, moveWithinListing, onSelectAddress]);
 
   // Re-request the current view when background symbol loading completes so raw
   // addresses upgrade to symbol names. The ref starts at the mount value, so no
@@ -1003,11 +1007,8 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // already on screen (in-view follow entries) just scrolls, no reload.
   useNavigationChannel(historyRestore ?? navHistory.disasmRestore, (addr) => {
     userNavigatedAway.current = true;
-    if (historyRestore) setJumpTarget({ address: addr, alignToTop: true });
-    else {
-      setJumpTargetAddress(addr);
-      navHistory.currentDisasmAddress = addr;
-    }
+    setUserJumpTarget(addr, !!historyRestore);
+    if (!historyRestore) navHistory.currentDisasmAddress = addr;
     if (isAddressInView(instructionsRef.current, addr)) moveWithinListing(addr);
     else loadDisassembly(addr);
   });
@@ -1060,7 +1061,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
 
         userNavigatedAway.current = false;
         // Clear any previous jump target so PC scroll effect can work
-        setJumpTargetAddress(null);
+        setJumpTarget(null);
         // Re-fire the view's PC auto-scroll even when nothing below re-decodes
         // (same-address re-hit, PC already in the loaded window).
         setFollowSeq((s) => s + 1);

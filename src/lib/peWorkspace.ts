@@ -4,7 +4,7 @@ import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import type { ModuleExtraInfo } from "@/hooks/useModuleInfo";
 import type { HexDraftByte, HexFileDraft } from "@/hooks/useHexEditor";
 import { toastError, toastSuccess } from "@/lib/logger";
-import { NavigationChannel, type MemoryNavRequest } from "@/lib/navigationStore";
+import { DisassemblyGraphTarget, NavigationChannel, type MemoryNavRequest } from "@/lib/navigationStore";
 import { appNavHistory } from "@/lib/navHistory";
 import type { AddrMode } from "@/lib/peAddress";
 import { applyFieldEdit } from "@/lib/peDecode";
@@ -33,6 +33,7 @@ export class ImageDocument {
   readonly path: string;
   readonly hexNavigation = new NavigationChannel<string | MemoryNavRequest>();
   readonly disasmNavigation = new NavigationChannel<string>();
+  readonly graphTarget = new DisassemblyGraphTarget();
   readonly historyRestore = new NavigationChannel<bigint>();
   readonly hexAnchor = { current: null as bigint | null };
   readonly disasmAnchor = { current: null as bigint | null };

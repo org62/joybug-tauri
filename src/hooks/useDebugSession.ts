@@ -61,6 +61,7 @@ export function useDebugSession(sessionId: string | undefined) {
     sessionId,
     processId: undefined as number | undefined,
     generation: 0,
+    lastPausedPc: null as bigint | null,
     threadRequest: 0,
     sessionRevision: 0,
     status: undefined as DebugSession["status"] | undefined,
@@ -70,6 +71,7 @@ export function useDebugSession(sessionId: string | undefined) {
       sessionId,
       processId: undefined,
       generation: targetRef.current.generation + 1,
+      lastPausedPc: null,
       threadRequest: 0,
       sessionRevision: targetRef.current.sessionRevision + 1,
       status: undefined,
@@ -273,10 +275,11 @@ export function useDebugSession(sessionId: string | undefined) {
       ? newSession.current_event?.process_id ?? newSession.attach_pid ?? undefined
       : undefined;
     target.sessionRevision++;
-    if (target.processId !== processId) {
+    if (target.processId !== processId || isProcessAvailable(target.status) !== isProcessAvailable(newSession.status)) {
       target.generation++;
       target.threadRequest++;
       target.processId = processId;
+      target.lastPausedPc = null;
       setThreads([]);
     } else if (target.status !== newSession.status) {
       // Counts include the debug freeze on Windows. Neither that count nor a
@@ -290,6 +293,12 @@ export function useDebugSession(sessionId: string | undefined) {
       })));
     }
     target.status = newSession.status;
+    // The event's numeric address is not a lossless 64-bit PC. Use the
+    // selected thread's exact register, retaining it across resume events.
+    const context = isPausedSession(newSession.status) ? newSession.current_event?.context : null;
+    if (context) {
+      target.lastPausedPc = BigInt(context.arch === "X64" ? context.rip : context.arch === "X86" ? context.eip : context.pc);
+    }
     // Before React sees it: the pause must be on record when the views commit.
     perfSessionUpdate(newSession);
     setSession(newSession);
@@ -323,6 +332,7 @@ export function useDebugSession(sessionId: string | undefined) {
           targetRef.current.generation++;
           targetRef.current.threadRequest++;
           targetRef.current.processId = undefined;
+          targetRef.current.lastPausedPc = null;
           setThreads([]);
           setSession(null);
           setIsLoading(false);
@@ -582,6 +592,7 @@ export function useDebugSession(sessionId: string | undefined) {
     targetRef.current.generation++;
     targetRef.current.threadRequest++;
     targetRef.current.processId = undefined;
+    targetRef.current.lastPausedPc = null;
     setThreads([]);
     const generation = targetRef.current.generation;
     try {
@@ -684,6 +695,8 @@ export function useDebugSession(sessionId: string | undefined) {
 
   return {
     session,
+    processGeneration: targetRef.current.generation,
+    lastPausedPc: targetRef.current.lastPausedPc,
     displayStatus,
     isLoading,
     busyAction,

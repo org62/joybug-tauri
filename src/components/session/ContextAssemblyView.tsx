@@ -44,6 +44,7 @@ export const ContextAssemblyView = () => {
     <AssemblyView
       sessionId={sessionId}
       pseudocodeScope={`session:${sessionId}:${processId}`}
+      onSelectAddress={sessionData.graphTarget.select}
       isPaused={isPaused}
       canLoad={isProcessAvailable(displayStatus)}
       address={address}

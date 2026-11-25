@@ -14,6 +14,8 @@ import DockingLayout, { DockingLayoutRef } from "@/components/DockingLayout";
 import { DockingConfig } from "@/hooks/useDocking";
 import { HexView } from "@/components/HexView";
 import { AssemblyView } from "@/components/AssemblyView";
+import DisassemblyGraphView from "@/components/DisassemblyGraphView";
+import type { FunctionGraphResult } from "@/lib/functionGraph";
 import { PseudocodeView } from "@/components/PseudocodeView";
 import { PeStructureTree, PE_TREE_MIN_WIDTH } from "@/components/pe/PeStructureTree";
 import { AddrModeSelect } from "@/components/pe/AddrModeSelect";
@@ -167,6 +169,7 @@ const PeDisasmTab: React.FC = () => {
     <AssemblyView
       disassemble={disassemble}
       pseudocodeScope={pseudocodeScope}
+      onSelectAddress={document.graphTarget.select}
       initialAddress={initialAddress}
       symbolsRefreshKey={symbolsRefreshKey}
       resolveSymbol={resolveSymbol}
@@ -192,6 +195,24 @@ const PeDisasmTab: React.FC = () => {
     />
   );
 };
+
+const PeGraphTab: React.FC = () => {
+  const { document, initialAddress, mapping, mode } = usePeReader();
+  if (!document || !mapping) return <NoFilePlaceholder />;
+  return <ImageGraph document={document} initialAddress={initialAddress} mapping={mapping} mode={mode} />;
+};
+
+function ImageGraph({ document, initialAddress, mapping, mode }: {
+  document: ImageDocument; initialAddress: bigint; mapping: PeMapping; mode: AddrMode;
+}) {
+  const { graphTarget, draft, path } = document;
+  const { address, sequence } = useSyncExternalStore(graphTarget.subscribe, graphTarget.getSnapshot);
+  const revision = useSyncExternalStore(draft.subscribe, draft.getWriteRevision);
+  const load = useCallback((va: string) => invoke<FunctionGraphResult>("pe_function_graph", { path, va }), [path]);
+  const formatAddress = useCallback((va: string) => formatVa(mapping, BigInt(va), mode), [mapping, mode]);
+  return <DisassemblyGraphView scope={document.scope} target={`0x${(address ?? initialAddress).toString(16)}`} targetSequence={sequence} pc={null}
+    revision={revision} load={load} formatAddress={formatAddress} />;
+}
 
 const PePseudocodeTab: React.FC = () => {
   const { summary, initialAddress, symbolsRefreshKey, pseudocodeScope, onGoToDisasm } = usePeReader();
@@ -271,6 +292,7 @@ const PE_TAB_DEFS = [
   { id: "pe-strings", title: "Strings", view: PeStringsTab },
   { id: "pe-xrefs", title: "Xrefs", view: PeXrefsTab },
   { id: "pe-disassembly", title: "Disassembly", view: PeDisasmTab },
+  { id: "pe-graph", title: "Disassembly Graph", view: PeGraphTab },
   { id: "pe-pseudocode", title: "Pseudocode", view: PePseudocodeTab },
   { id: "pe-hex", title: "Hex", view: PeHexTab },
 ].map(({ id, title, view: View }) => ({ id, title, content: <ImagePane><View /></ImagePane> }));
@@ -283,7 +305,7 @@ const PE_DOCK_CONFIG: DockingConfig = {
       mode: "horizontal",
       children: [
         { size: 360, tabs: [{ id: "pe-structures" }, { id: "pe-symbols" }, { id: "pe-strings" }, { id: "pe-xrefs" }], activeId: "pe-structures" },
-        { tabs: [{ id: "pe-disassembly" }, { id: "pe-pseudocode" }], activeId: "pe-disassembly" },
+        { tabs: [{ id: "pe-disassembly" }, { id: "pe-graph" }, { id: "pe-pseudocode" }], activeId: "pe-disassembly" },
         { tabs: [{ id: "pe-hex" }], activeId: "pe-hex" },
       ],
     },

@@ -27,8 +27,6 @@ interface PatchesUpdatedPayload {
   /// Bumped by the backend only on view-affecting changes; the every-pause
   /// re-broadcast keeps it stable (used by useAssemblyView to skip re-decodes).
   revision: number;
-  /// False for that re-broadcast.
-  changed?: boolean;
 }
 
 interface AssemblePatchErrorPayload {
@@ -54,8 +52,8 @@ function convertPatches(raw: RawPatch[]): Patch[] {
 
 export function usePatches(sessionId?: string, canUseMemoryOps?: boolean, sessionPatches?: RawPatch[]) {
   const [patches, setPatches] = useState<Patch[]>([]);
-  // The backend's revision as of the last real change seen here: a key for
-  // what depends on the patches applied, stable across the per-pause re-broadcast.
+  // Even a pause rebroadcast can be our first snapshot after a missed edit.
+  // Its revision is otherwise unchanged, so byte-dependent views stay put.
   const [revision, setRevision] = useState(0);
 
   const sessionPatchRef = useRef(sessionPatches);
@@ -79,7 +77,7 @@ export function usePatches(sessionId?: string, canUseMemoryOps?: boolean, sessio
     const unlistenUpdated = listen<PatchesUpdatedPayload>('patches-updated', (event) => {
       if (event.payload.session_id === sessionId) {
         setPatches(convertPatches(event.payload.patches));
-        if (event.payload.changed) setRevision(event.payload.revision);
+        setRevision(event.payload.revision);
       }
     });
 

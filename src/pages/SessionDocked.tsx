@@ -4,7 +4,7 @@ import { useParams, useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import { SessionStatusBadge } from "@/components/session/SessionStatusBadge";
-import { disassemblyNavigation, memoryNavigation, memoryRegionsNavigation, sourceNavigation, panelFocus, peviewerModuleNavigation, typesNavigation } from "@/lib/navigationStore";
+import { DisassemblyGraphTarget, disassemblyNavigation, memoryNavigation, memoryRegionsNavigation, sourceNavigation, panelFocus, peviewerModuleNavigation, typesNavigation } from "@/lib/navigationStore";
 import {
   SESSION_TAB_DEFS, SESSION_TAB_CATEGORIES, SESSION_TAB_BY_ACTION, tabTitle, sessionTabDefFor, visibleSessionTabs,
   type SessionTabId,
@@ -19,6 +19,7 @@ import { TabData } from "rc-dock";
 import { SessionContext, SessionStatus } from "@/contexts/SessionContext";
 import { isProcessAvailable, isPausedSession, isTargetLive, dumpMenuLabels } from "@/lib/sessionHelpers";
 import { ContextAssemblyView } from "@/components/session/ContextAssemblyView";
+import { ContextDisassemblyGraphView } from "@/components/session/ContextDisassemblyGraphView";
 import { ContextSourceView } from "@/components/session/ContextSourceView";
 import { ContextPseudocodeView } from "@/components/session/ContextPseudocodeView";
 import { ContextRegisterView } from "@/components/session/ContextRegisterView";
@@ -69,6 +70,8 @@ export default function SessionDocked() {
 
   const {
     session,
+    processGeneration,
+    lastPausedPc,
     displayStatus,
     isLoading,
     busyAction,
@@ -300,6 +303,12 @@ export default function SessionDocked() {
   // running (invasive), or a non-invasive Open session. They never need a pause.
   const canUseMemoryOps = isProcessAvailable(displayStatus) && !isRunOnlySandbox;
   const processId = session?.current_event?.process_id;
+  const graphScope = session && session.id === sessionId && canUseMemoryOps && isProcessAvailable(session.status)
+    ? `session:${session.id}:${processGeneration}` : null;
+  const graphPc = graphScope && isPausedSession(session?.status) && session?.current_event?.context ? lastPausedPc : null;
+  // A different stop PC supersedes a deliberate listing choice. Resume, a
+  // repeated pause at the same PC, or a dock tab remount preserves that choice.
+  const graphTarget = useMemo(() => new DisassemblyGraphTarget(lastPausedPc), [graphScope, lastPausedPc]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -619,6 +628,9 @@ export default function SessionDocked() {
     isPaused,
     canUseMemoryOps,
     processId,
+    graphScope,
+    graphTarget,
+    graphPc,
     modules,
     threads,
     symbolStatuses,
@@ -643,13 +655,14 @@ export default function SessionDocked() {
     onNavigateToSource: handleNavigateToSource,
     onNavigateToType: handleNavigateToType,
     onFindAccesses: handleFindAccesses,
-  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, modules, threads, symbolStatuses, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
+  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, graphPc, modules, threads, symbolStatuses, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
   
   // Static tab content - components will update via context.
   // Typed against the registry, so adding a tab to SESSION_TAB_DEFS without
   // wiring its content here is a compile error rather than a blank panel.
   const dynamicTabContent: Record<SessionTabId, React.ReactElement> = useMemo(() => ({
     disassembly: <ContextAssemblyView />,
+    graph: <ContextDisassemblyGraphView />,
     source: <ContextSourceView />,
     pseudocode: <ContextPseudocodeView />,
     registers: <ContextRegisterView />,

@@ -4,17 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createAndStartSession, fixtureExe, invoke } from "../helpers/session-helpers";
 import { IS_WINDOWS, IMAGE_HEADER_GROUP } from "../helpers/launch-commands";
-import { activeFile, closeActiveFile, dropFiles, leaf, openPe, pick } from "../helpers/pe-helpers";
-import { ASM_PANEL, ASM_ROW, HEX_ADDRESS, SELECTED_ROW, hexPanelFor } from "../helpers/selectors";
+import { activeFile, closeActiveFile, dropFiles, gotoVa, leaf, openPe, pick } from "../helpers/pe-helpers";
+import { ASM_ROW, HEX_ADDRESS, SELECTED_ROW, hexPanelFor } from "../helpers/selectors";
 import { assemblyViewport, expectAssemblyContext, expectAssemblyWheel, refreshUnderPointer } from "../helpers/assembly-viewport";
 import { configureMinimalStopSettings, waitForPaused } from "../helpers/wait-helpers";
 import type { Page } from "../helpers/test-fixtures";
-
-async function gotoVa(page: Page, va: string) {
-  const input = page.locator(`${ASM_PANEL} input`).first();
-  await input.fill(va);
-  await input.press("Enter");
-}
 
 /**
  * The offline image viewer on the suite's own fixture: a PE on Windows, an

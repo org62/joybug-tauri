@@ -22,13 +22,17 @@ union Word { unsigned int u; float f; };
 volatile struct Shape g_shape = { { 1, 2 }, 5, 1, BLUE, "shape", { 1.0, 2.0, 3.0, 4.0 } };
 volatile union Word g_word = { 7 };
 
+/* Keep compute non-leaf so it has unwind bounds on Windows ARM64 as well
+ * as x64. The graph tests need a whole function, not a guessed window. */
+static NOINLINE int above_threshold(int value);
+
 static int compute(int n)
 {
     int acc = 0;
     for (int i = 1; i <= n; i++)
     {
         acc += i * 2;
-        if (acc > 1000)
+        if (above_threshold(acc))
         {
             acc -= 100;
         }
@@ -41,6 +45,11 @@ static int hello_c_marker(int seed)
     int result = compute(seed);
     printf("hello_c_marker result=%d\n", result);
     return result;
+}
+
+static NOINLINE int above_threshold(int value)
+{
+    return value > 1000;
 }
 
 // A second thread parked in a long sleep, so the thread specs have a thread

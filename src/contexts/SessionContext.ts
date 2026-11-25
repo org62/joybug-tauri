@@ -6,6 +6,7 @@ import type { BookmarkState } from "@/hooks/useBookmarks";
 import type { WatchpointTraceState } from "@/hooks/useWatchpointTrace";
 import type { SandboxLaunchConfig, EtwConfig } from "@/lib/sandbox";
 import type { CallStackFrame } from "@/components/CallStackFrameList";
+import type { DisassemblyGraphTarget } from "@/lib/navigationStore";
 
 // Re-export for convenience in other components
 export { type SerializableThreadContext } from "@/components/RegisterView";
@@ -238,6 +239,10 @@ export interface SessionContextData {
    * Cached results (scans) key on this so they drop when the target restarts —
    * their addresses belong to the dead process. */
   processId: number | undefined;
+  /** Null until this process can serve graph requests; never reused on restart. */
+  graphScope: string | null;
+  graphTarget: DisassemblyGraphTarget;
+  graphPc: bigint | null;
   modules: Module[];
   threads: Thread[];
   symbolStatuses: ModuleSymbolStatus[];

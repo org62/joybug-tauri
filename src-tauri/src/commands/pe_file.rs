@@ -260,6 +260,21 @@ pub async fn pe_disassemble(
     .await
 }
 
+/// Decode the active mapped bytes, including edits not yet saved to disk.
+#[tauri::command]
+pub async fn pe_function_graph(
+    path: String,
+    va: String,
+    pe_files: State<'_, PeFilesState>,
+) -> Result<super::graph::GraphOutcome> {
+    let va = super::parse_hex_u64(&va, "va")?;
+    let files = pe_files.inner().clone();
+    run_blocking(move || with_file(&files, &path, |file| {
+        let snapshot = file.function_graph_snapshot(va).map_err(Error::InvalidParameter)?;
+        super::graph::decode(file.arch(), snapshot)
+    })).await
+}
+
 /// Decompile the function containing `va` to pseudocode. The engine reads the
 /// file on disk, so bytes edited in the viewer and not saved are not in it.
 #[tauri::command]
