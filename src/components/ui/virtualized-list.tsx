@@ -8,6 +8,8 @@ interface VirtualizedListProps<T> {
   /** Measure expanding rows; rowHeight remains the initial estimate. */
   measureRows?: boolean;
   renderItem: (item: T, index: number) => React.ReactNode;
+  /** Scrolls with the content, above the mounted rows. Range is inclusive. */
+  renderOverlay?: (first: number, last: number) => React.ReactNode;
   overscan?: number;
   className?: string;
   style?: React.CSSProperties;
@@ -27,6 +29,7 @@ function VirtualizedListInner<T>({
   rowHeight,
   measureRows = false,
   renderItem,
+  renderOverlay,
   overscan = 20,
   className,
   style,
@@ -55,6 +58,7 @@ function VirtualizedListInner<T>({
     return <ScrollArea className={className} style={style} orientation={resolvedOrientation} />;
   }
 
+  const mounted = virtualizer.getVirtualItems();
   return (
     // Rows are absolutely positioned and re-anchored explicitly by their
     // owners (the hex view re-anchors on row-model changes); browser scroll
@@ -75,7 +79,7 @@ function VirtualizedListInner<T>({
           position: "relative",
         }}
       >
-        {virtualizer.getVirtualItems().map((virtualRow) => {
+        {mounted.map((virtualRow) => {
           const item = items[virtualRow.index];
           const key = getItemKey
             ? getItemKey(item, virtualRow.index)
@@ -98,6 +102,8 @@ function VirtualizedListInner<T>({
             </div>
           );
         })}
+        {renderOverlay && mounted.length > 0 &&
+          renderOverlay(mounted[0].index, mounted[mounted.length - 1].index)}
       </div>
     </ScrollArea>
   );

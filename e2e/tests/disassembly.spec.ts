@@ -366,7 +366,7 @@ test.describe("Disassembly View", () => {
     }
   });
 
-  test("jump routes persist and hovering a mnemonic emphasizes only its route", async ({ tauriPage: page }) => {
+  test("persistent jump routes support row hover, lane picking and two-way navigation", async ({ tauriPage: page }) => {
     await configureMinimalStopSettings(page);
     const sessionId = await createAndStartSession(page, "Disasm Jump Hover");
     try {
@@ -374,16 +374,23 @@ test.describe("Disassembly View", () => {
       await waitForDisassemblyLoaded(page, ASM_PANEL);
       const pc = (await getPcAddress(page, sessionId))!;
       const arm = await debuggeeArch(page, sessionId) === "Arm64";
-      // Never resumed: two opposite jumps around a nop, followed by an off-list jump.
+      // Never executed. A reciprocal pair spans a nop. Two more branches share
+      // a normal destination beyond the off-list stub, testing incoming-only hover.
       await invoke(page, "request_memory_write", {
         sessionId, address: pc, data: arm
-          ? [0x02, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17, 0x00, 0x00, 0x04, 0x14]
-          : [0xeb, 0x01, 0x90, 0xeb, 0xfb, 0xe9, 0x00, 0x00, 0x10, 0x00],
+          ? [
+            0x02, 0, 0, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17,
+            0x03, 0, 0, 0x14, 0x02, 0, 0, 0x14, 0, 0, 0x04, 0x14, 0x1f, 0x20, 0x03, 0xd5,
+          ]
+          : [0xeb, 1, 0x90, 0xeb, 0xfb, 0xeb, 7, 0xeb, 5, 0xe9, 0, 0, 0x10, 0, 0x90],
       });
       const first = rowAddress(pc);
       const nop = rowAddress(pc + (arm ? 4 : 2));
       const last = rowAddress(pc + (arm ? 8 : 3));
-      const stub = rowAddress(pc + (arm ? 12 : 5));
+      const farther = rowAddress(pc + (arm ? 12 : 5));
+      const nearer = rowAddress(pc + (arm ? 16 : 7));
+      const stub = rowAddress(pc + (arm ? 20 : 9));
+      const destination = rowAddress(pc + (arm ? 24 : 14));
       const input = page.locator(`${ASM_PANEL} input`).first();
       await input.fill(first);
       await input.press("Enter");
@@ -411,95 +418,149 @@ test.describe("Disassembly View", () => {
       }
       await moveTo(input);
       const mnemonic = arm ? "b" : "jmp";
-      const snapshot = () => page.evaluate(({ selector, first, nop, last, stub, mnemonic }) => {
-        function segment(address: string, source: string) {
+      const sources = [first, last, farther, nearer, stub];
+      const snapshot = () => page.evaluate(({ selector, panelSelector, sources, nop, destination, mnemonic }) => {
+        function rowGeometry(address: string) {
           const row = document.querySelector(`${selector}[data-address="${address}"]`)!;
-          const group = row.querySelector<SVGGElement>(`g[data-jump-source="${source}"]`)!;
-          const [line, head] = group.querySelectorAll<SVGPathElement>("path");
           const rect = row.getBoundingClientRect();
-          const point = (path: SVGPathElement, fraction: number) => {
-            const p = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(path.getScreenCTM()!);
+          const text = address === nop || address === destination ? "nop" : mnemonic;
+          const label = Array.from(row.children).find(el => el.textContent === text)!;
+          return { top: rect.top, center: rect.top + rect.height / 2, bottom: rect.bottom, mnemonicX: label.getBoundingClientRect().left };
+        }
+        const rows = Object.fromEntries([...sources, nop, destination].map(a => [a, rowGeometry(a)]));
+        const routes = Object.fromEntries(sources.map(source => {
+          const groups = document.querySelectorAll<SVGGElement>(`${panelSelector} g[data-jump-source="${source}"]`);
+          if (groups.length !== 1) throw new Error(`Expected one visible route for ${source}, found ${groups.length}`);
+          const [line, head] = groups[0].querySelectorAll<SVGPathElement>("path");
+          const point = (path: SVGPathElement, distance: number) => {
+            const p = path.getPointAtLength(distance).matrixTransform(path.getScreenCTM()!);
             return { x: p.x, y: p.y };
           };
-          const label = Array.from(row.children).find(el => el.textContent === (address === nop ? "nop" : mnemonic))!;
-          return {
-            style: { width: parseFloat(getComputedStyle(line).strokeWidth), opacity: +getComputedStyle(group).opacity, color: getComputedStyle(line).stroke },
-            geom: {
-              start: point(line, 0), end: point(line, 1), head: head ? [0, 0.5, 1].map(f => point(head, f)) : null,
-              center: rect.top + rect.height / 2, top: rect.top, bottom: rect.bottom, mnemonicX: label.getBoundingClientRect().left,
-            },
-          };
-        }
-        return [[first, nop, last].map(a => segment(a, first)), [last, nop, first].map(a => segment(a, last)), [segment(stub, stub)]];
-      }, { selector: ASM_ROW, first, nop, last, stub, mnemonic });
+          const length = line.getTotalLength();
+          const start = point(line, 0);
+          const end = point(line, length);
+          const stemX = point(line, length / 2).x;
+          // Walk the actual source-to-target path to each crossing of the nop,
+          // not just its bounding box (two disconnected elbows can share one).
+          const crossing = sources.slice(0, 2).includes(source)
+            ? [rows[nop].top, rows[nop].center, rows[nop].bottom].map(y =>
+              point(line, Math.abs(start.x - stemX) + Math.abs(start.y - y)))
+            : [];
+          return [source, {
+            geom: { start, end, stemX, crossing, head: [0, 0.5, 1].map(f => point(head, head.getTotalLength() * f)) },
+            style: { width: parseFloat(getComputedStyle(line).strokeWidth), opacity: +getComputedStyle(groups[0]).opacity, color: getComputedStyle(line).stroke },
+          }] as const;
+        }));
+        return { rows, routes };
+      }, { selector: ASM_ROW, panelSelector: ASM_PANEL, sources, nop, destination, mnemonic });
+      const poll = { intervals: [50, 100] };
       async function checkGeometry() {
-        const routes = await snapshot();
-        for (const i of [0, 1]) {
-          const [source, stem, target] = routes[i].map(s => s.geom);
-          expect(source.start.y).toBeCloseTo(source.center - 3);
-          expect(source.start.x).toBeGreaterThan(stem.start.x);
-          expect(source.end).toEqual(i === 0 ? stem.start : stem.end);
-          expect(stem.start.x).toBeCloseTo(stem.end.x);
-          expect(stem.start.y).toBeCloseTo(stem.top);
-          expect(stem.end.y).toBeCloseTo(stem.bottom);
-          expect(target.start).toEqual(i === 0 ? stem.end : stem.start);
-          expect(target.end.y).toBeCloseTo(target.center);
-          expect(target.head![1].x).toBeCloseTo(target.end.x);
-          expect(target.head![1].y).toBeCloseTo(target.end.y);
-          expect(target.head![0].x).toBeLessThan(target.end.x);
-          expect(target.head![2].x).toBeLessThan(target.end.x);
-          expect(target.mnemonicX - target.end.x).toBeGreaterThanOrEqual(0);
-          expect(target.mnemonicX - target.end.x).toBeLessThanOrEqual(4);
+        const { rows, routes } = await snapshot();
+        const heading = (await panel.getByText("Mnemonic", { exact: true }).boundingBox())!;
+        for (const [source, target] of [[first, last], [last, first], [farther, destination], [nearer, destination]]) {
+          const { start, end, head } = routes[source].geom;
+          expect(start.y).toBeCloseTo(rows[source].center - 3);
+          expect(end.y).toBeCloseTo(rows[target].center);
+          expect(head[1].x).toBeCloseTo(end.x);
+          expect(head[1].y).toBeCloseTo(end.y);
+          expect(head[0].x).toBeLessThan(end.x);
+          expect(head[2].x).toBeLessThan(end.x);
+          expect(heading.x).toBeCloseTo(rows[target].mnemonicX);
+          expect(heading.x - end.x).toBeGreaterThanOrEqual(0);
+          expect(heading.x - end.x).toBeLessThanOrEqual(4);
         }
-        expect(routes[0][1].geom.start.x).not.toBe(routes[1][1].geom.start.x);
-        const { head, end, top, bottom } = routes[2][0].geom;
-        expect(head![1].x).toBeCloseTo(end.x);
-        expect(head![1].y).toBeCloseTo(end.y);
-        for (const wing of [head![0], head![2]]) {
-          expect(wing.y).toBeGreaterThan(top);
+        for (const source of [first, last]) {
+          const { crossing, start } = routes[source].geom;
+          expect(crossing[0].x).toBeLessThan(start.x);
+          for (const [i, y] of [rows[nop].top, rows[nop].center, rows[nop].bottom].entries()) {
+            expect(crossing[i].x).toBeCloseTo(crossing[0].x);
+            expect(crossing[i].y).toBeCloseTo(y);
+          }
+        }
+        expect(routes[first].geom.crossing[1].x).not.toBeCloseTo(routes[last].geom.crossing[1].x);
+        const { head, start, end } = routes[stub].geom;
+        expect(start.y).toBeCloseTo(rows[stub].center - 3);
+        expect(end.x).toBeLessThan(start.x);
+        expect(end.y).toBeGreaterThan(start.y);
+        expect(end.y).toBeLessThan(rows[stub].bottom);
+        expect(head[1].x).toBeCloseTo(end.x);
+        expect(head[1].y).toBeCloseTo(end.y);
+        for (const wing of [head[0], head[2]]) {
+          expect(wing.y).toBeGreaterThan(rows[stub].top);
           expect(wing.y).toBeLessThan(end.y);
         }
-        expect(end.y).toBeLessThan(bottom);
-        return routes;
       }
-      await expect(checkGeometry).toPass({ intervals: [50, 100] });
-      const resting = await snapshot();
-      for (const route of resting) for (const { style } of route) {
-        expect(style.width).toBe(1.25);
-        expect(style.opacity).toBe(0.8);
+      await expect(checkGeometry).toPass(poll);
+      const resting = (await snapshot()).routes;
+      for (const source of sources) {
+        expect(resting[source].style.width).toBeGreaterThan(0);
+        expect(resting[source].style.opacity).toBeGreaterThan(0);
       }
       await page.screenshot("e2e/results/jump-routes-rest.png");
-      for (const active of [0, 1, -1]) {
-        const address = active === 0 ? first : active === 1 ? last : nop;
-        await moveTo(row(address).getByText(active < 0 ? "nop" : mnemonic, { exact: true }));
+      async function expectEmphasis(active: string | null) {
         await expect(async () => {
-          const current = await snapshot();
-          current.forEach((route, i) => route.forEach(({ geom, style }, j) => {
-            expect(geom).toEqual(resting[i][j].geom);
-            const base = resting[i][j].style;
-            if (i === active) {
+          const { routes } = await snapshot();
+          for (const source of sources) {
+            const { geom, style } = routes[source];
+            const base = resting[source].style;
+            expect(geom).toEqual(resting[source].geom);
+            expect(style.color).toBe(base.color);
+            if (source === active) {
               expect(style.width).toBeGreaterThan(base.width);
-              expect(style.opacity).toBeGreaterThan(base.opacity);
-              expect(style.color).toBe(base.color);
+              expect(style.opacity).toBe(1);
+            } else if (active) {
+              expect(style.opacity).toBeGreaterThan(0);
+              expect(style.opacity).toBeLessThan(base.opacity);
             } else {
               expect(style).toEqual(base);
             }
-          }));
-        }).toPass({ intervals: [50, 100] });
-        await expect(row(first)).toHaveAttribute("data-highlight", "selected");
-        if (active === 0) await expect(row(last)).toHaveAttribute("data-highlight", "hover-target");
-        else await expect(page.locator(`${ASM_ROW}[data-highlight="hover-target"]`)).toHaveCount(0);
-        if (active === 0) await page.screenshot("e2e/results/jump-routes-hover.png");
+          }
+        }).toPass(poll);
       }
+      for (const [address, active] of [[first, first], [last, last], [destination, nearer], [nop, null]] as const) {
+        await moveTo(row(address).getByText(address === nop || address === destination ? "nop" : mnemonic, { exact: true }));
+        await expectEmphasis(active);
+        await expect(row(first)).toHaveAttribute("data-highlight", "selected");
+        if (active === first) {
+          await expect(row(last)).toHaveAttribute("data-highlight", "hover-target");
+          await page.screenshot("e2e/results/jump-routes-hover.png");
+        } else if (active === null) {
+          await expect(page.locator(`${ASM_ROW}[data-highlight="hover-target"]`)).toHaveCount(0);
+        }
+      }
+      for (const source of [last, first]) {
+        const point = resting[source].geom.crossing[1];
+        await page.mouse.move(point.x, point.y);
+        await expectEmphasis(source);
+      }
+      const stem = resting[first].geom.crossing[1];
+      await page.mouse.click(stem.x, stem.y);
+      await expect(row(last)).toHaveAttribute("data-highlight", "selected");
+      const tip = (await snapshot()).routes[first].geom.end;
+      // This row also has an outgoing jump back to first. Prove we're picking
+      // the incoming arrow explicitly, not getting the right address by chance.
+      await page.mouse.move(tip.x, tip.y);
+      await expect(async () => {
+        const { routes } = await snapshot();
+        expect(routes[first].style.width).toBeGreaterThan(routes[last].style.width);
+      }).toPass(poll);
+      await page.mouse.click(tip.x, tip.y);
+      await expect(row(first)).toHaveAttribute("data-highlight", "selected");
+      // Follow the farther stem onto the shared head: reverse navigation
+      // must keep that route, not silently switch to the nearest source.
+      const shared = (await snapshot()).routes[farther].geom;
+      await page.mouse.move(shared.stemX, shared.end.y - 5);
+      await expect(async () => {
+        expect((await snapshot()).routes[farther].style.opacity).toBe(1);
+      }).toPass(poll);
+      await page.mouse.move(shared.end.x, shared.end.y);
+      await page.mouse.click(shared.end.x, shared.end.y);
+      await expect(row(farther)).toHaveAttribute("data-highlight", "selected");
       await forward.click();
       await expect(page.locator(`${SELECTED_ROW}[data-address="${last}"]`)).toBeVisible();
       await toggleBytes();
       await expect(bytes).toHaveCount(0);
-      await expect(async () => {
-        const routes = await checkGeometry();
-        const heading = await panel.getByText("Mnemonic", { exact: true }).boundingBox();
-        expect(heading!.x).toBeCloseTo(routes[0][2].geom.mnemonicX);
-      }).toPass({ intervals: [50, 100] });
+      await expect(checkGeometry).toPass(poll);
     } finally {
       await cleanupSession(page, sessionId);
       await restoreDefaultSettings(page);

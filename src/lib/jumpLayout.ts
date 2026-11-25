@@ -13,7 +13,8 @@ export interface JumpRoute {
 
 export interface JumpLayout {
   lanes: JumpRoute[][];
-  bySourceVA: Map<string, JumpRoute>;
+  /** Default route for a row-body hover: outgoing, otherwise nearest incoming. */
+  byEndpointRow: Map<number, JumpRoute>;
 }
 
 function parseVA(text: string | null): bigint | null {
@@ -57,7 +58,7 @@ export function buildJumpLayout(rows: readonly AsmRow[]): JumpLayout {
   routes.sort((a, b) => a.first - b.first || a.last - b.last || a.sourceRow - b.sourceRow);
   const byEnd = [...routes].sort((a, b) => a.last - b.last);
   const lanes: JumpRoute[][] = [];
-  const bySourceVA = new Map<string, JumpRoute>();
+  const byEndpointRow = new Map<number, JumpRoute>();
   const free: number[] = [];
   let nextEnd = 0;
   for (const route of routes) {
@@ -68,22 +69,30 @@ export function buildJumpLayout(rows: readonly AsmRow[]): JumpLayout {
     route.lane = free.pop() ?? lanes.length;
     if (route.lane === lanes.length) lanes.push([]);
     lanes[route.lane].push(route);
-    bySourceVA.set(route.sourceVA, route);
+    byEndpointRow.set(route.sourceRow, route);
+    if (route.targetRow !== null) {
+      const incoming = byEndpointRow.get(route.targetRow);
+      // An outgoing route has distance zero, so an incoming route never displaces it.
+      if (!incoming || route.last - route.first < Math.abs(incoming.sourceRow - route.targetRow)) {
+        byEndpointRow.set(route.targetRow, route);
+      }
+    }
   }
-  return { lanes, bySourceVA };
+  return { lanes, byEndpointRow };
 }
 
-/** Each lane is disjoint and start-sorted, so only one route can cover a row. */
-export function routesAtRow(layout: JumpLayout, index: number): JumpRoute[] {
+/** Each lane is disjoint and ordered by both endpoints. Seek to its first
+ * visible end, then walk only routes that intersect the mounted row range. */
+export function routesInRange(layout: JumpLayout, first: number, last: number): JumpRoute[] {
   const visible: JumpRoute[] = [];
   for (const lane of layout.lanes) {
     let lo = 0, hi = lane.length;
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
-      if (lane[mid].first <= index) lo = mid + 1;
+      if (lane[mid].last < first) lo = mid + 1;
       else hi = mid;
     }
-    if (lo > 0 && lane[lo - 1].last >= index) visible.push(lane[lo - 1]);
+    for (let i = lo; i < lane.length && lane[i].first <= last; i++) visible.push(lane[i]);
   }
   return visible;
 }
