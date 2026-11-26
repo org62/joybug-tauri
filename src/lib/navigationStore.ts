@@ -15,17 +15,25 @@ type Listener = () => void;
  * navigation request this is a snapshot: mounting a dock tab does not consume it. */
 export class DisassemblyGraphTarget {
   private listeners = new Set<Listener>();
-  private snapshot: { address: bigint | null; sequence: number };
+  private snapshot: { address: bigint | null; sequence: number; origin: "follow" | "listing" | "reveal"; alignToTop?: boolean };
 
   constructor(address: bigint | null = null) {
-    this.snapshot = { address, sequence: 0 };
+    this.snapshot = { address, sequence: 0, origin: "follow" };
   }
 
-  select = (address: bigint) => {
-    // Selecting the same listing row again reveals it after a graph-local pan.
-    this.snapshot = { address, sequence: this.snapshot.sequence + 1 };
+  private publish(address: bigint, origin: "follow" | "listing" | "reveal", alignToTop = false) {
+    // Repeated selections and Go to PC are fresh reveals after a local pan.
+    this.snapshot = { address, sequence: this.snapshot.sequence + 1, origin, alignToTop };
     this.listeners.forEach(listener => listener());
-  };
+  }
+
+  select = (address: bigint) => this.publish(address, "listing");
+  selectFromGraph = (hex: string) => this.revealInListing(BigInt(hex));
+  revealInListing = (address: bigint, alignToTop = false) => this.publish(address, "reveal", alignToTop);
+  followPc = (address: bigint) => this.publish(address, "follow");
+
+  /** A graph pick or history replay survives the dock remount that reveals it. */
+  getListingReveal = () => this.snapshot.origin === "reveal" ? this.snapshot : null;
 
   subscribe = (listener: Listener) => {
     this.listeners.add(listener);

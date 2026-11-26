@@ -20,11 +20,24 @@ pub async fn function_graph(
     let session = super::get_session_arc(&session_id, &session_states)?;
     super::run_blocking(move || {
         let arch = super::get_session_arch(&session);
-        let snapshot = super::with_oob_snapshot_client(
-            &session, &session_id, &app_handle.state::<super::OobPool>(),
-            |client, pid| client.function_graph_snapshot(pid, address),
-        )?.map_err(|e| crate::error::Error::TargetOperation(e.to_string()))?;
-        super::graph::decode(arch, snapshot)
+        let pool = app_handle.state::<super::OobPool>();
+        let (pid, snapshot) = super::with_oob_snapshot_client(
+            &session, &session_id, &pool,
+            |client, pid| (pid, client.function_graph_snapshot(pid, address)),
+        )?;
+        let snapshot = snapshot.map_err(|e| crate::error::Error::TargetOperation(e.to_string()))?;
+        let symbolize = app_handle.state::<crate::settings::SettingsState>().inner()
+            .lock().unwrap().disasm_options().symbolizes();
+        super::graph::decode(arch, snapshot, symbolize, |graph, operands| {
+            if !symbolize { return Ok((None, Vec::new())); }
+            let names = super::with_oob_snapshot_client(&session, &session_id, &pool, |client, current_pid| {
+                if current_pid != pid {
+                    return Err(crate::error::Error::InvalidSessionState("Process changed during graph decode".into()));
+                }
+                super::graph::LiveNames::resolve(client, pid, graph.start, &operands)
+            })??;
+            Ok(names.apply(graph, operands))
+        })
     }).await
 }
 

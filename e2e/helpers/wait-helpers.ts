@@ -1,5 +1,5 @@
 import { expect, type Page } from "./test-fixtures";
-import { invoke } from "./session-helpers";
+import { contextPc, invoke } from "./session-helpers";
 import { ASM_PANEL, ASM_ROW_ONLY } from "./selectors";
 import { installEventCapture, waitForCapturedEvent } from "./event-helpers";
 import { INITIAL_BP_MODULE, IS_WINDOWS } from "./launch-commands";
@@ -240,13 +240,14 @@ export async function continueSession(
   }, sessionId);
 }
 
-/** Current PC (current_event.address) as reported by the backend. */
+/** Selected thread's resume register, which can differ from the exception site. */
 export async function getPcAddress(
   page: Page,
   sessionId: string,
 ): Promise<number | null> {
   const s = await invoke(page, "get_debug_session", { sessionId });
-  return s?.current_event?.address ?? null;
+  const pc = s?.status === "Paused" && contextPc(s.current_event?.context);
+  return pc ? Number(pc) : null;
 }
 
 /**
@@ -262,9 +263,7 @@ export async function stepAndWaitForNewPc(
   await invoke(page, cmd, { sessionId });
   let pc: number | null = null;
   await expect(async () => {
-    const s = await invoke(page, "get_debug_session", { sessionId });
-    const addr = s?.current_event?.address ?? null;
-    expect(s?.status).toBe("Paused");
+    const addr = await getPcAddress(page, sessionId);
     expect(addr).not.toBeNull();
     expect(addr).not.toBe(before);
     pc = addr;

@@ -76,7 +76,7 @@ test.describe("WOW64 (32-bit) target", () => {
       await expect(page.getByText("RAX", { exact: true })).toHaveCount(0);
 
       // --- Step into: eip moves, stays 32-bit --------------------------------
-      const pc0 = Number(session.current_event.address);
+      const pc0 = Number(contextPc(ctx));
       const pc1 = await stepAndWaitForNewPc(page, sessionId, "step_in_debug_session");
       expect(pc1).not.toBe(pc0);
       expect(pc1).toBeLessThan(0x1_0000_0000);

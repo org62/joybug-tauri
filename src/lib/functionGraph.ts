@@ -2,6 +2,7 @@ export interface GraphInstruction {
   address: string;
   mnemonic: string;
   op_str: string;
+  is_flow: boolean;
 }
 
 export interface GraphBlock {
@@ -13,12 +14,14 @@ export interface GraphBlock {
 export interface GraphEdge {
   source: string;
   target: string;
-  kind: "taken" | "fallthrough" | "jump";
+  kind: "taken" | "fallthrough" | "jump" | "resume";
 }
 
 export interface FunctionGraph {
   status: "ok";
   start: string;
+  name: string | null;
+  symbol_modules: string[];
   end: string | null;
   partial: string | null;
   blocks: GraphBlock[];

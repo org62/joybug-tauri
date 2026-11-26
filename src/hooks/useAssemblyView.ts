@@ -11,10 +11,9 @@ import {
 import { formatTauriError, isBenignSessionError } from '@/lib/sessionHelpers';
 import { useNavigationChannel } from '@/hooks/useNavigationChannel';
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
-import { disassemblyNavigation, type NavigationChannel } from '@/lib/navigationStore';
+import { disassemblyNavigation, type DisassemblyGraphTarget, type NavigationChannel } from '@/lib/navigationStore';
 import { NavHistoryStore } from '@/lib/navHistory';
 import { perfAsmLoadEnd, perfAsmLoadStart, type AsmLoadReason } from "@/lib/perf";
-import { hasUsableSymbols, type SymbolStatusKind } from '@/contexts/SessionContext';
 
 // Instruction interface matching backend SerializableInstruction
 export interface Instruction {
@@ -61,17 +60,6 @@ export function buildAsmRows(insns: Instruction[]): AsmRow[] {
   return rows;
 }
 
-/** A module's symbol state, as far as a listing cares. */
-export interface AsmSymbolStatus {
-  base_address: string;
-  status: SymbolStatusKind;
-}
-
-/** The modules with usable symbols (a PDB or export names), by base address. */
-function usableSymbolsByBase(statuses: AsmSymbolStatus[] | undefined): Map<string, SymbolStatusKind> {
-  return new Map((statuses ?? []).filter((s) => hasUsableSymbols(s.status)).map((s) => [s.base_address, s.status]));
-}
-
 /** A module's address range, for deciding whether its symbols matter to a listing. */
 export interface AsmModuleRange {
   base_address: string;
@@ -83,16 +71,16 @@ export interface AsmModuleRange {
  * `[lo, hi)` has symbols: a row inside it (its label, its `module!name`), or a
  * branch target / memory operand pointing into it.
  */
-function listingTouchesRange(insns: Instruction[], lo: number, hi: number): boolean {
+function listingTouchesRange(insns: Instruction[], lo: bigint, hi: bigint): boolean {
   if (insns.length === 0) return false;
   const inRange = (hex: string | null | undefined) => {
     if (!hex) return false;
-    const n = Number(hex);
+    const n = BigInt(hex);
     return n >= lo && n < hi;
   };
   // Rows are in address order: the listing's span is its first and last row.
-  const first = Number(insns[0].address);
-  const last = Number(insns[insns.length - 1].address);
+  const first = BigInt(insns[0].address);
+  const last = BigInt(insns[insns.length - 1].address);
   if (first < hi && last >= lo) return true;
   return insns.some((i) => inRange(i.jump_target) || inRange(i.mem_ref));
 }
@@ -175,7 +163,6 @@ function persistSettings(partial: Partial<AssemblyViewSettings>) {
 export interface AssemblyViewState {
   instructions: Instruction[];
   currentAddress: bigint | null;
-  pcAddress: bigint | null;
   functionStart: bigint | null;
   functionEnd: bigint | null;
   functionName: string | null;
@@ -191,7 +178,7 @@ export interface AssemblyViewState {
    *  while PC-follow owns the view. A fresh object is allocated on every
    *  navigation (even to the same address), so its identity change re-fires the
    *  view's scroll/selection effect. */
-  jumpTarget: { address: bigint; alignToTop?: boolean } | null;
+  jumpTarget: { address: bigint; alignToTop?: boolean; viewportOnly?: boolean } | null;
   /** Bumps only on a full replace (goto / PC-follow / function load), never on a
    *  scroll extension. The view gates its PC-follow/jump auto-scroll on this so
    *  prepend/append don't re-fire it. */
@@ -255,22 +242,21 @@ export type AsmDisassembleFn = (kind: 'anchor' | 'forward' | 'backward', va: big
 
 export interface UseAssemblyViewOptions {
   sessionId: string | undefined;
-  isPaused?: boolean;
   /** False when no target can serve requests (session stopped/exited). Blocks
    * new disassembly requests so the view doesn't spin against a dead session.
    * Request-avoidance only — the correctness guarantee is the backend emitting
    * a terminal (success or error) event for every request it does receive.
    * Defaults to true; irrelevant in file mode. */
   canLoad?: boolean;
-  pcAddress?: number; // Current PC from debug event
+  pcAddress: bigint | null; // Exact selected-thread register, or a file emulation origin
+  followAddress: bigint | null; // Event site on its thread; register PC otherwise
   registers?: RegisterContext;
   resolveSymbol?: SymbolResolver;
   /** Changes when a module's symbols finish loading in the background; triggers
    * a refresh so raw addresses upgrade to symbol names. */
   symbolsRefreshKey?: string;
-  /** Session mode: the per-module symbol states behind `symbolsRefreshKey`,
-   * which say whose symbols landed. */
-  symbolStatuses?: AsmSymbolStatus[];
+  /** Same usable-symbol identity map the graph uses for its dependencies. */
+  symbolStates?: ReadonlyMap<string, string>;
   /** The process's modules. With them a symbol load refreshes the listing
    * only when the module that got symbols has something to do with it. */
   modules?: AsmModuleRange[];
@@ -280,8 +266,8 @@ export interface UseAssemblyViewOptions {
   initialAddress?: bigint;
   /** Current visible instruction, owned by the file's workspace. */
   scrollAnchor?: React.MutableRefObject<bigint | null>;
-  /** Deliberate listing navigation, not PC-follow, scroll or mount restoration. */
-  onSelectAddress: (address: bigint) => void;
+  graphTarget: DisassemblyGraphTarget;
+  panelRef: React.RefObject<HTMLElement>;
   navigation?: NavigationChannel<string>;
   historyRestore?: NavigationChannel<bigint>;
   /** Unified back/forward history for this view's dock scope. The hook pushes
@@ -331,7 +317,8 @@ function isAddressInView(instructions: Instruction[], addr: bigint): boolean {
 }
 
 export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewState & AssemblyViewActions {
-  const { sessionId, isPaused, canLoad = true, pcAddress: pcAddressProp, registers = {}, resolveSymbol, symbolsRefreshKey, symbolStatuses, modules, disassemble, initialAddress, scrollAnchor, onSelectAddress, navigation = disassemblyNavigation, navHistory, historyRestore } = options;
+  const { sessionId, canLoad = true, pcAddress, followAddress, registers = {}, resolveSymbol, symbolsRefreshKey, symbolStates, modules, disassemble, initialAddress, scrollAnchor, graphTarget, panelRef, navigation = disassemblyNavigation, navHistory, historyRestore } = options;
+  const onSelectAddress = graphTarget.select;
   const initialScrollAnchor = useRef(scrollAnchor?.current ?? null);
 
   // State
@@ -347,8 +334,8 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // Where the last user navigation landed. A fresh object per call (even to the
   // same address) makes the view's scroll/selection effect re-fire on identity.
   const [jumpTarget, setJumpTarget] = useState<AssemblyViewState['jumpTarget']>(null);
-  const setUserJumpTarget = useCallback((address: bigint, alignToTop = false) => {
-    setJumpTarget({ address, alignToTop });
+  const setUserJumpTarget = useCallback((address: bigint) => {
+    setJumpTarget({ address });
     onSelectAddress(address);
   }, [onSelectAddress]);
 
@@ -364,10 +351,8 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   const [annotationSeq, setAnnotationSeq] = useState(0);
   const [followSeq, setFollowSeq] = useState(0);
 
-  // Raw pause-transition counter. The debounced `displayStatus` swallows runs
-  // shorter than its 250ms window (e.g. a breakpoint in a loop re-hitting the
-  // same address), so `isPaused`/`pcAddress` props can stay identical across a
-  // real resume→hit cycle. useLiveRefresh watches the raw `session-updated`
+  // React can batch a brief resume and re-hit of the same address, leaving
+  // the PC prop unchanged. useLiveRefresh watches the raw `session-updated`
   // stream and reports every non-Paused→Paused transition; each one must
   // re-assert PC-follow even when the PC value didn't change. isLive=false:
   // only the pause listener is wanted, not the polling interval.
@@ -402,8 +387,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // new anchor's rows.
   const pendingAppendTarget = useRef<bigint | null>(null);
   const pendingBackwardTarget = useRef<bigint | null>(null);
-  // Track the last PC we auto-navigated to, to detect when PC actually changes (stepping)
-  const lastAutoPcAddress = useRef<bigint | null>(null);
+  const lastAutoAnchor = useRef<bigint | null>(null);
   // Track if user manually navigated away from PC
   const userNavigatedAway = useRef<boolean>(false);
   // Patch revision the current disassembly already reflects. The backend
@@ -413,12 +397,6 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // revision only on view-affecting changes (apply/undo/enable, module
   // reapply, image-byte restore), so we re-decode exactly then.
   const lastPatchRevision = useRef<number | null>(null);
-
-  // Derived PC address — only truthful while paused (or in file mode, where
-  // isPaused is undefined): while running/stopped the last event's address is
-  // stale, so every consumer (row highlight, goToPC, refresh/prepend anchors)
-  // sees null instead of a dead address.
-  const pcAddress = isPaused === false || pcAddressProp == null ? null : BigInt(pcAddressProp);
 
   // Live mirror of `canLoad` for async continuations: a request issued while a
   // process existed can reject after it exited (the Stopped transition), and
@@ -474,15 +452,11 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   const canGoBack = navHistory.canGoBack;
   const canGoForward = navHistory.canGoForward;
 
-  // Keep the store's live disassembly address in sync so tab switches away
-  // from this view can snapshot the departed location. While following PC
-  // (the user hasn't navigated away), the PC row is the user's position —
-  // more precise than the view's anchor address.
+  // The user's actual destination (including a Go to PC that differs from
+  // the event site) is the departure point for a later dock navigation.
   useEffect(() => {
-    if (disassemble) return;
-    navHistory.currentDisasmAddress =
-      !userNavigatedAway.current && pcAddress !== null ? pcAddress : currentAddress;
-  }, [navHistory, currentAddress, pcAddress, disassemble]);
+    if (!disassemble) navHistory.currentDisasmAddress = currentAddress;
+  }, [navHistory, currentAddress, disassemble]);
 
   // Why the next function load is requested, for the telemetry (`ui.asm.load.<reason>`).
   // Set by a caller right before it triggers a load; anything unset is a
@@ -625,7 +599,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
 
   // Go to address with history management
   const goToAddressDirect = useCallback((address: bigint, opts?: GoToOptions) => {
-    if (disassemble && !mounted.current) return;
+    if (!mounted.current) return;
     const isAutoNavigation = opts?.auto ?? false;
     // Mark that user navigated away from PC (unless this is auto-navigation)
     if (!isAutoNavigation) {
@@ -649,7 +623,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     }
 
     loadDisassembly(address);
-  }, [navHistory, loadDisassembly, scrollAnchor, disassemble, setUserJumpTarget]);
+  }, [navHistory, loadDisassembly, scrollAnchor, setUserJumpTarget]);
 
   // Follow a jump/call target from a source row. Records the departed row so
   // "back" retraces every follow — including in-view targets, which only
@@ -786,71 +760,58 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: departed });
     }
     userNavigatedAway.current = false;
-    setJumpTarget(null);
-    onSelectAddress(pcAddress);
+    setJumpTarget(pcAddress === followAddress ? null : { address: pcAddress, viewportOnly: true });
+    graphTarget.followPc(pcAddress);
     navHistory.currentDisasmAddress = pcAddress;
     if (isAddressInView(instructionsRef.current, pcAddress)) {
       moveWithinListing(pcAddress);
     } else {
       loadDisassembly(pcAddress);
     }
-  }, [pcAddress, navHistory, loadDisassembly, moveWithinListing, onSelectAddress]);
+  }, [pcAddress, followAddress, navHistory, loadDisassembly, moveWithinListing, graphTarget]);
 
-  // Re-request the current view when background symbol loading completes so raw
-  // addresses upgrade to symbol names. The ref starts at the mount value, so no
-  // refresh fires until the key actually changes.
-  //
-  // Only for a module the listing has something to do with — one that holds
-  // rows on screen or is the target of a branch or memory operand in them. A
-  // process loads dozens of modules, each landing its symbols on its own; a
-  // listing that reloaded for every one of them flickered once per module.
-  // And in place (`refreshAnnotations`), not as a reload.
+  // An opened image has one symbol table; update its loaded rows in place.
   const prevSymbolsKey = useRef(symbolsRefreshKey);
-  // The modules with symbols as of the last key change, to tell which ones
-  // the change was about.
-  const prevSymbolStatuses = useRef(usableSymbolsByBase(symbolStatuses));
-  const symbolStatusesRef = useRef(symbolStatuses);
-  symbolStatusesRef.current = symbolStatuses;
-  const modulesRef = useRef(modules);
-  modulesRef.current = modules;
   useEffect(() => {
-    if (symbolsRefreshKey === prevSymbolsKey.current) return;
+    if (!disassemble || symbolsRefreshKey === prevSymbolsKey.current) return;
     prevSymbolsKey.current = symbolsRefreshKey;
-    const before = prevSymbolStatuses.current;
-    const now = usableSymbolsByBase(symbolStatusesRef.current);
-    prevSymbolStatuses.current = now;
-    if (disassemble) {
-      const current = instructionsRef.current;
-      if (requestInFlight.current || !current.length) {
-        invalidateListing("symbols_loaded");
-        return;
-      }
-      const first = parseAddress(current[0].address);
-      if (first === null) return;
-      const listing = listingRequest.current;
-      const request = ++annotationRequestSeq.current;
-      void disassemble('forward', first, current.length).then((rows) => {
-        if (!mounted.current || listing !== listingRequest.current || request !== annotationRequestSeq.current) return;
-        if (!applyAnnotations(rows)) invalidateListing("symbols_loaded");
-      }).catch((err) => {
-        if (mounted.current && request === annotationRequestSeq.current) {
-          toastError(`Failed to refresh symbols in the listing: ${formatTauriError(err)}`);
-        }
-      });
+    const current = instructionsRef.current;
+    if (requestInFlight.current || !current.length) {
+      invalidateListing("symbols_loaded");
       return;
     }
-    // The modules whose symbols just became usable, or upgraded from export
-    // names: their state differs from the one at the last change.
-    const relevant = [...now].some(([baseAddress, status]) => {
-      if (before.get(baseAddress) === status) return false;
-      const base = parseAddress(baseAddress);
-      const module = base === null ? undefined : modulesRef.current?.find((m) => parseAddress(m.base_address) === base);
-      // A module we cannot place: refresh rather than risk stale names.
-      if (base === null || !module) return true;
-      return listingTouchesRange(instructionsRef.current, Number(base), Number(base) + module.size);
+    const first = parseAddress(current[0].address);
+    if (first === null) return;
+    const listing = listingRequest.current;
+    const request = ++annotationRequestSeq.current;
+    void disassemble('forward', first, current.length).then((rows) => {
+      if (!mounted.current || listing !== listingRequest.current || request !== annotationRequestSeq.current) return;
+      if (!applyAnnotations(rows)) invalidateListing("symbols_loaded");
+    }).catch((err) => {
+      if (mounted.current && request === annotationRequestSeq.current) {
+        toastError(`Failed to refresh symbols in the listing: ${formatTauriError(err)}`);
+      }
     });
-    if (relevant) refreshAnnotations();
-  }, [symbolsRefreshKey, disassemble, invalidateListing, refreshAnnotations, applyAnnotations]);
+  }, [symbolsRefreshKey, disassemble, invalidateListing, applyAnnotations]);
+
+  // A table may be replaced or disappear, not just arrive. Wait for pending
+  // listing bytes so relevance includes the operands of the delivered rows.
+  const previousSymbols = useRef(symbolStates);
+  useEffect(() => {
+    const before = previousSymbols.current;
+    if (requestInFlight.current || before === symbolStates || !symbolStates) return;
+    previousSymbols.current = symbolStates;
+    const changed = new Set([...(before?.keys() ?? []), ...symbolStates.keys()]);
+    for (const key of changed) {
+      if (before?.get(key) === symbolStates.get(key)) continue;
+      const base = BigInt(key);
+      const module = modules?.find(m => BigInt(m.base_address) === base);
+      if (!module || listingTouchesRange(instructionsRef.current, base, base + BigInt(module.size))) {
+        refreshAnnotations();
+        break;
+      }
+    }
+  }, [symbolStates, modules, loadGeneration, refreshAnnotations]);
 
   // The diagnostic disassembly switches (Settings -> Diagnostics) changed what
   // a listing contains: re-request the current one.
@@ -995,7 +956,10 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // PC-following effect so it runs first on mount and sets userNavigatedAway.
   // record: false — the cross-window jump records the departed location at the
   // dock level (tab switch, or an explicit push when no switch occurs).
+  const listingReveal = useSyncExternalStore(graphTarget.subscribe, graphTarget.getListingReveal);
+  const handledReveal = useRef<typeof listingReveal>(null);
   useNavigationChannel(navigation, (addr) => {
+    handledReveal.current = graphTarget.getListingReveal();
     const fileAddress = disassemble ? parseAddress(addr) : null;
     if (fileAddress !== null) goToAddressDirect(fileAddress, { record: false });
     else void goToAddress(addr, { record: false });
@@ -1006,104 +970,79 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // history push — restoring is replay, not a new navigation. An address
   // already on screen (in-view follow entries) just scrolls, no reload.
   useNavigationChannel(historyRestore ?? navHistory.disasmRestore, (addr) => {
-    userNavigatedAway.current = true;
-    setUserJumpTarget(addr, !!historyRestore);
-    if (!historyRestore) navHistory.currentDisasmAddress = addr;
-    if (isAddressInView(instructionsRef.current, addr)) moveWithinListing(addr);
-    else loadDisassembly(addr);
+    // Transfer the one-shot request to this process/document. A dock remount
+    // during activation must not turn an explicit replay back into PC-follow.
+    graphTarget.revealInListing(addr, !!historyRestore);
   });
 
-  // Auto-load when PC changes (stepping) or a new pause event lands (breakpoint
-  // hit — including a re-hit of the SAME address, and a hit after the user
-  // navigated the view while the target ran). Either way the RIP row must end
-  // up loaded and visible.
+  // Passive exact selection: never activate the dock, push history, or
+  // re-publish the selection. Only the newest scoped reveal is actionable.
   useEffect(() => {
-    if (pcAddress === null || !sessionId || !canLoad) return;
+    const panel = panelRef.current;
+    if (!panel || !listingReveal || listingReveal.address === null || handledReveal.current === listingReveal) return;
+    const { address, alignToTop } = listingReveal;
+    const reveal = () => {
+      if (graphTarget.getListingReveal() !== listingReveal || handledReveal.current === listingReveal || !mounted.current) return;
+      handledReveal.current = listingReveal;
+      userNavigatedAway.current = true;
+      setJumpTarget({ address, alignToTop });
+      if (isAddressInView(instructionsRef.current, address)) moveWithinListing(address);
+      else void loadDisassembly(address);
+    };
+    if (panel.clientWidth && panel.clientHeight) { reveal(); return; }
+    const observer = new ResizeObserver(() => {
+      if (!panel.clientWidth || !panel.clientHeight) return;
+      observer.disconnect();
+      reveal();
+    });
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [listingReveal, graphTarget, panelRef, moveWithinListing, loadDisassembly]);
 
-    // Detect if PC actually changed (i.e., user stepped)
-    const pcActuallyChanged = lastAutoPcAddress.current === null || pcAddress !== lastAutoPcAddress.current;
+  // Follow each new stop without confusing its reported instruction with the
+  // register used by Go to PC. At a target-owned trap these differ.
+  useEffect(() => {
+    if (followAddress === null || !sessionId || !canLoad) return;
+    const previous = lastAutoAnchor.current;
+    lastAutoAnchor.current = followAddress;
     // Consume the raw pause tick only past the guards above, so a tick arriving
     // while the session briefly can't load isn't swallowed.
     const newPause = pauseTick !== lastPauseTick.current;
     lastPauseTick.current = pauseTick;
 
-    // Initial load - no address set yet
-    // Skip if user already navigated (e.g., pending symbol navigation consumed in same render)
-    if (currentAddress === null && !userNavigatedAway.current) {
-      lastAutoPcAddress.current = pcAddress;
+    // The pending navigation that mounted this tab wins over its initial
+    // pause. A real step supersedes the pick by replacing its scoped store.
+    if (graphTarget.getListingReveal()) return;
+    const initial = currentAddress === null && !userNavigatedAway.current;
+    const stepped = previous !== null && previous !== followAddress;
+    if (!initial && !stepped && !newPause) return;
+    if (stepped) {
+      const departed = userNavigatedAway.current ? navHistory.currentDisasmAddress ?? previous : previous;
+      if (departed !== followAddress) navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: departed });
+    }
+    userNavigatedAway.current = false;
+    setJumpTarget(null);
+    if (!initial) setFollowSeq(s => s + 1); // Re-center even on a same-address re-hit.
+    if (isAddressInView(instructionsRef.current, followAddress)) {
+      moveWithinListing(followAddress);
+    } else {
       loadReason.current = "pc_follow";
-      goToAddressDirect(pcAddress, { auto: true });
-      return;
+      void loadDisassembly(followAddress);
     }
-
-    if (pcActuallyChanged || newPause) {
-      // A changed PC with a previous PC on record is a step/hit while this view
-      // was live. A changed PC with NO previous record is the first sighting on
-      // mount — follow only if a fresh pause event says so, otherwise a pending
-      // user navigation (e.g. a symbol click that mounted this tab) wins.
-      const isRealStep = lastAutoPcAddress.current !== null && pcActuallyChanged;
-      const prevPc = lastAutoPcAddress.current;
-      lastAutoPcAddress.current = pcAddress;
-
-      if (isRealStep || newPause) {
-        if (isRealStep) {
-          // A step is a user action: record the departed location so back
-          // retraces the step trail like any other navigation. If the user had
-          // navigated away, the departed location is where they were looking
-          // (store snapshot); otherwise it's the previous PC row.
-          const departed = userNavigatedAway.current
-            ? navHistory.currentDisasmAddress ?? prevPc
-            : prevPc;
-          if (departed !== null && departed !== pcAddress) {
-            navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: departed });
-          }
-        }
-
-        userNavigatedAway.current = false;
-        // Clear any previous jump target so PC scroll effect can work
-        setJumpTarget(null);
-        // Re-fire the view's PC auto-scroll even when nothing below re-decodes
-        // (same-address re-hit, PC already in the loaded window).
-        setFollowSeq((s) => s + 1);
-
-        // Reload only when the PC has stepped OUT of the loaded window — not
-        // merely out of the current function's bounds. Code without `.pdata`
-        // unwind info (stripped/packed/JIT/game binaries — very common) resolves
-        // no function bounds, so a bounds-based check treats EVERY step as
-        // "left the function" and re-decodes + re-centers the whole view on each
-        // step: the stepping flicker. The loaded window already spans a large
-        // range around the PC, so an in-window step just moves the highlight and
-        // the scroll effect keeps it centered — no re-decode, no flicker.
-        const pcLoaded = isAddressInView(instructionsRef.current, pcAddress);
-
-        if (!pcLoaded) {
-          // PC left the decoded window — load a fresh view around it, with
-          // adjacent-code context so it's never an isolated view.
-          loadReason.current = "pc_follow";
-          goToAddressDirect(pcAddress, { auto: true });
-        } else {
-          moveWithinListing(pcAddress);
-        }
-        // PC already in the window: the scroll effect centers it — no re-decode.
-      }
-      // First time seeing PC (mount) — skip if user already navigated (e.g., symbol click)
-    }
-    // If PC didn't change and no new pause landed, user can freely navigate
-    // without being pulled back
-  }, [pcAddress, pauseTick, sessionId, canLoad, currentAddress, goToAddressDirect, navHistory, moveWithinListing]);
+  }, [followAddress, pauseTick, sessionId, canLoad, currentAddress, graphTarget, loadDisassembly, navHistory, moveWithinListing]);
 
   // File mode: disassemble the initial offset once on mount.
   useEffect(() => {
-    if (!disassemble) return;
+    if (!disassemble || graphTarget.getListingReveal()) return;
     if (lastRequestedAddress.current !== null) return;
     if (initialScrollAnchor.current !== null) {
       const address = initialScrollAnchor.current;
-      setJumpTarget({ address, alignToTop: true });
+      setJumpTarget({ address, alignToTop: true, viewportOnly: true });
       void loadDisassembly(address);
       return;
     }
     goToAddressDirect(initialAddress ?? 0n, { auto: true });
-  }, [disassemble, initialAddress, goToAddressDirect, loadDisassembly]);
+  }, [disassemble, initialAddress, goToAddressDirect, loadDisassembly, graphTarget]);
 
   // Clear state when the session ends or its process goes away (session mode
   // only). Keyed on `canLoad`, not `isPaused`: a running target is still a
@@ -1122,7 +1061,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       setFunctionName(null);
       setError(null);
       setIsLoading(false);
-      lastAutoPcAddress.current = null;
+      lastAutoAnchor.current = null;
       lastRequestedAddress.current = null;
       requestInFlight.current = false;
       userNavigatedAway.current = false;
@@ -1136,7 +1075,6 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     // State
     instructions,
     currentAddress,
-    pcAddress,
     functionStart,
     functionEnd,
     functionName,

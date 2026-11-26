@@ -1,7 +1,7 @@
 import { writeFileSync } from "fs";
 import path from "path";
 import { test, expect } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, goToWindow } from "../helpers/session-helpers";
+import { createAndStartSession, cleanupSession, goToWindow, invoke } from "../helpers/session-helpers";
 import {
   waitForPaused,
   waitForDisassemblyLoaded,
@@ -110,26 +110,14 @@ async function getPatches(
   }, sessionId);
 }
 
-/**
- * Helper: get the current instruction address (RIP) from session state.
- */
-async function getCurrentAddress(
+/** Patch the stopped instruction (the loader's INT3 on Windows), not its resume PC. */
+async function getStopAddress(
   page: import("../helpers/test-fixtures").Page,
   sessionId: string,
 ): Promise<string> {
-  const address = await page.evaluate(async (id: string) => {
-    const s = await (window as any).__TAURI_INTERNALS__.invoke(
-      "get_debug_session",
-      { sessionId: id },
-    );
-    return s?.current_event?.address ?? null;
-  }, sessionId);
-
-  if (address === null) {
-    throw new Error("No current address available (session not paused?)");
-  }
-
-  return `0x${address.toString(16).toUpperCase()}`;
+  const { stop_address } = await invoke(page, "get_debug_session", { sessionId });
+  if (stop_address == null) throw new Error("Expected a paused instruction stop site");
+  return stop_address;
 }
 
 /**
@@ -175,8 +163,7 @@ test.describe("Assembly Patching", () => {
       const sessionId = await createAndStartSession(page, "Patch Create");
       await waitForPaused(page, sessionId);
 
-      // Get current RIP address
-      const address = await getCurrentAddress(page, sessionId);
+      const address = await getStopAddress(page, sessionId);
 
       // Verify no patches initially
       let patches = await getPatches(page, sessionId);
@@ -217,7 +204,7 @@ test.describe("Assembly Patching", () => {
       const sessionId = await createAndStartSession(page, "Patch Undo");
       await waitForPaused(page, sessionId);
 
-      const address = await getCurrentAddress(page, sessionId);
+      const address = await getStopAddress(page, sessionId);
 
       // Create a patch
       await assemblePatch(page, sessionId, address, "nop");
@@ -257,21 +244,8 @@ test.describe("Assembly Patching", () => {
       const sessionId = await createAndStartSession(page, "Patch Batch Undo");
       await waitForPaused(page, sessionId);
 
-      // Get disassembly to find two different instruction addresses
-      const addresses = await page.evaluate(async (id: string) => {
-        const s = await (window as any).__TAURI_INTERNALS__.invoke(
-          "get_debug_session",
-          { sessionId: id },
-        );
-        const addr = s?.current_event?.address;
-        if (!addr) return null;
-        // Use two consecutive addresses separated enough to not overlap
-        // NOP is 1 byte on x64, so addr and addr+1 should work
-        return [addr, addr + 1];
-      }, sessionId);
-
-      expect(addresses).not.toBeNull();
-      const [addr1, addr2] = addresses!;
+      // Two adjacent bytes at the stop site.
+      const addr1 = Number(await getStopAddress(page, sessionId)), addr2 = addr1 + 1;
       const hex1 = `0x${addr1.toString(16).toUpperCase()}`;
       const hex2 = `0x${addr2.toString(16).toUpperCase()}`;
 
@@ -316,7 +290,7 @@ test.describe("Assembly Patching", () => {
       const sessionId = await createAndStartSession(page, "Patch Toggle");
       await waitForPaused(page, sessionId);
 
-      const address = await getCurrentAddress(page, sessionId);
+      const address = await getStopAddress(page, sessionId);
 
       // Create a patch
       await assemblePatch(page, sessionId, address, "nop");
@@ -364,7 +338,7 @@ test.describe("Assembly Patching", () => {
       const sessionId = await createAndStartSession(page, "Patch Duplicate");
       await waitForPaused(page, sessionId);
 
-      const address = await getCurrentAddress(page, sessionId);
+      const address = await getStopAddress(page, sessionId);
 
       // Create first patch
       await assemblePatch(page, sessionId, address, "nop");
@@ -401,7 +375,7 @@ test.describe("Assembly Patching", () => {
       // Wait for disassembly to load
       await waitForDisassemblyLoaded(page);
 
-      const address = await getCurrentAddress(page, sessionId);
+      const address = await getStopAddress(page, sessionId);
 
       // Create a patch
       await assemblePatch(page, sessionId, address, "nop");
@@ -410,12 +384,7 @@ test.describe("Assembly Patching", () => {
         expect(p.length).toBe(1);
       }).toPass({ timeout: 5_000 });
 
-      // The disassembly should refresh. Check for the purple highlight class.
-      // The patched row gets "bg-purple-100 dark:bg-purple-900/30"
-      // But the current PC row (yellow) takes priority, so the highlight
-      // may not be visible at the PC address. We verify via backend instead.
-      // Check that the is_patched flag is set on the instruction by looking at
-      // the patches-updated event having been processed.
+      // Stop-site and PC highlights outrank the patch background.
       const patches = await getPatches(page, sessionId);
       expect(patches[0].is_applied).toBe(true);
 
@@ -435,7 +404,7 @@ test.describe("Assembly Patching", () => {
       const sessionId = await createAndStartSession(page, "Patch Tab");
       await waitForPaused(page, sessionId);
 
-      const address = await getCurrentAddress(page, sessionId);
+      const address = await getStopAddress(page, sessionId);
 
       // Create a patch
       await assemblePatch(page, sessionId, address, "nop");
@@ -530,7 +499,7 @@ test.describe("Assembly Patching", () => {
       const sessionId = await createAndStartSession(page, "Patch Persist");
       await waitForPaused(page, sessionId);
 
-      const address = await getCurrentAddress(page, sessionId);
+      const address = await getStopAddress(page, sessionId);
 
       // Create a patch
       await assemblePatch(page, sessionId, address, "nop");

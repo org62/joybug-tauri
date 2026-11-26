@@ -108,9 +108,9 @@ test.describe("Telemetry", () => {
         const before = await getPcAddress(page, sessionId);
         await page.locator('button[title^="Step In"]').click();
         await expect(async () => {
-          const s = await invoke(page, "get_debug_session", { sessionId });
-          expect(s?.status).toBe("Paused");
-          expect(s?.current_event?.address).not.toBe(before);
+          const after = await getPcAddress(page, sessionId);
+          expect(after).not.toBeNull();
+          expect(after).not.toBe(before);
         }).toPass({ timeout: 15_000, intervals: [50, 100] });
 
         // The worker flushes every 2 s and the frontend every second: poll

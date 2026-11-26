@@ -271,7 +271,15 @@ pub async fn pe_function_graph(
     let files = pe_files.inner().clone();
     run_blocking(move || with_file(&files, &path, |file| {
         let snapshot = file.function_graph_snapshot(va).map_err(Error::InvalidParameter)?;
-        super::graph::decode(file.arch(), snapshot)
+        super::graph::decode(file.arch(), snapshot, file.has_symbols(), |graph, operands| {
+            let exact_name = |va| file.resolve_va(va)?.exact_name();
+            operands.symbolize(graph, &exact_name);
+            let name = exact_name(graph.start).or_else(|| {
+                crate::session::pe_anchors::anchors_from_info(file.module_name(), file.base(), file.info())
+                    .into_iter().find(|anchor| anchor.start == graph.start).map(|anchor| anchor.label)
+            });
+            Ok((name, Vec::new()))
+        })
     })).await
 }
 

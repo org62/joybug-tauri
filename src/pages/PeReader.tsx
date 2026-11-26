@@ -160,7 +160,7 @@ const PeDisasmTab: React.FC = () => {
       invoke<QuickEmulationResult>("pe_emulate", { path, va, maxInstructions, mode, requestId });
   }, [path, emuOrigin]);
   const emulation: QuickEmulationState = useQuickEmulation(
-    document?.scope, emuOrigin !== null, emuOrigin !== null ? Number(emuOrigin) : undefined,
+    document?.scope, emuOrigin !== null, emuOrigin ?? undefined,
     true, { runner, idleHint: "Right-click an instruction and choose “Emulate from Here”" },
   );
   if (!document || !disassemble || !mapping) return <NoFilePlaceholder />;
@@ -169,7 +169,7 @@ const PeDisasmTab: React.FC = () => {
     <AssemblyView
       disassemble={disassemble}
       pseudocodeScope={pseudocodeScope}
-      onSelectAddress={document.graphTarget.select}
+      graphTarget={document.graphTarget}
       initialAddress={initialAddress}
       symbolsRefreshKey={symbolsRefreshKey}
       resolveSymbol={resolveSymbol}
@@ -189,29 +189,28 @@ const PeDisasmTab: React.FC = () => {
       }}
       // Process-less emulation: the chosen origin plays the role of the PC —
       // the footer, lightning row highlighting and ghost-PC all key off it.
-      // (File mode leaves `isPaused` unset: the PC derives from `address` alone.)
-      address={emulating ? Number(emuOrigin) : undefined}
+      pcAddress={emuOrigin}
       emulation={emulating ? emulation : undefined}
     />
   );
 };
 
 const PeGraphTab: React.FC = () => {
-  const { document, initialAddress, mapping, mode } = usePeReader();
+  const { document, initialAddress, mapping, mode, symbolsRefreshKey } = usePeReader();
   if (!document || !mapping) return <NoFilePlaceholder />;
-  return <ImageGraph document={document} initialAddress={initialAddress} mapping={mapping} mode={mode} />;
+  return <ImageGraph document={document} initialAddress={initialAddress} mapping={mapping} mode={mode} symbolsRefreshKey={symbolsRefreshKey} />;
 };
 
-function ImageGraph({ document, initialAddress, mapping, mode }: {
-  document: ImageDocument; initialAddress: bigint; mapping: PeMapping; mode: AddrMode;
+function ImageGraph({ document, initialAddress, mapping, mode, symbolsRefreshKey }: {
+  document: ImageDocument; initialAddress: bigint; mapping: PeMapping; mode: AddrMode; symbolsRefreshKey: string;
 }) {
   const { graphTarget, draft, path } = document;
-  const { address, sequence } = useSyncExternalStore(graphTarget.subscribe, graphTarget.getSnapshot);
+  const { address, sequence, origin } = useSyncExternalStore(graphTarget.subscribe, graphTarget.getSnapshot);
   const revision = useSyncExternalStore(draft.subscribe, draft.getWriteRevision);
   const load = useCallback((va: string) => invoke<FunctionGraphResult>("pe_function_graph", { path, va }), [path]);
   const formatAddress = useCallback((va: string) => formatVa(mapping, BigInt(va), mode), [mapping, mode]);
-  return <DisassemblyGraphView scope={document.scope} target={`0x${(address ?? initialAddress).toString(16)}`} targetSequence={sequence} pc={null}
-    revision={revision} load={load} formatAddress={formatAddress} />;
+  return <DisassemblyGraphView scope={document.scope} target={`0x${(address ?? initialAddress).toString(16)}`} targetSequence={sequence} targetSelected={origin !== "follow"} pc={null}
+    revision={revision} annotationRevision={symbolsRefreshKey} onSelectInstruction={graphTarget.selectFromGraph} load={load} formatAddress={formatAddress} />;
 }
 
 const PePseudocodeTab: React.FC = () => {

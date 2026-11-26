@@ -1,5 +1,5 @@
 import { test, expect } from "../helpers/test-fixtures";
-import { findSessionById, invoke } from "../helpers/session-helpers";
+import { contextPc, findSessionById, invoke } from "../helpers/session-helpers";
 import { IS_WINDOWS } from "../helpers/launch-commands";
 
 /**
@@ -51,7 +51,7 @@ test.describe("Linux platform", () => {
     const modules: { name: string; base_address: string; size: number }[] =
       await invoke(page, "get_session_modules", { sessionId });
     expect(modules.some((m) => /ld-linux/.test(m.name))).toBe(true);
-    const pc = BigInt(paused.current_event.address);
+    const pc = BigInt(contextPc(paused.current_event.context)!);
     const exe = modules.find((m) => BigInt(m.base_address) <= pc && pc < BigInt(m.base_address) + BigInt(m.size));
     expect(exe?.name, "PC should be inside the main module").toMatch(/true$/);
 

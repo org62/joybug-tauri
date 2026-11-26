@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
 import { AssemblyView } from '@/components/AssemblyView';
-import { contextToRegisters, isProcessAvailable } from '@/lib/sessionHelpers';
+import { contextToRegisters } from '@/lib/sessionHelpers';
 import { appNavHistory } from '@/lib/navHistory';
 import { useQuickEmulation } from '@/hooks/useQuickEmulation';
 import { useSymbolResolver } from '@/hooks/useSymbolResolver';
@@ -11,10 +11,7 @@ export const ContextAssemblyView = () => {
   const sessionData = useSessionContext();
   const currentEvent = sessionData?.session?.current_event;
 
-  // Use displayStatus (debounced) to prevent flicker during stepping
-  const displayStatus = sessionData?.displayStatus;
-  // Always pass last known address so disassembly stays visible while running
-  const address = currentEvent?.address;
+  const pcAddress = sessionData.pauseLocation?.pc ?? null;
 
   const registers = useMemo(() => {
     return contextToRegisters(currentEvent?.context);
@@ -32,7 +29,7 @@ export const ContextAssemblyView = () => {
   // work reached over the guest's TCP link, and auto-firing them on every step
   // stalled stepping by ~8s each. The user can still trigger a probe by hand.
   const isSandbox = !!sessionData?.session?.sandbox;
-  const emulation = useQuickEmulation(sessionId, isPaused, address, !isSandbox);
+  const emulation = useQuickEmulation(sessionId, isPaused, pcAddress ?? undefined, !isSandbox);
 
   const { breakpoints, toggleBreakpoint, setHardwareBreakpoint } = sessionData.breakpointState;
   const { assemblePatch, restoreImageBytes } = sessionData.patchState;
@@ -42,12 +39,13 @@ export const ContextAssemblyView = () => {
 
   return (
     <AssemblyView
+      key={sessionData.graphScope ?? "no-process"}
       sessionId={sessionId}
       pseudocodeScope={`session:${sessionId}:${processId}`}
-      onSelectAddress={sessionData.graphTarget.select}
-      isPaused={isPaused}
-      canLoad={isProcessAvailable(displayStatus)}
-      address={address}
+      graphTarget={sessionData.graphTarget}
+      canLoad={sessionData.graphScope !== null}
+      pcAddress={pcAddress}
+      stopAddress={sessionData.pauseLocation?.stop}
       registers={registers}
       resolveSymbol={resolveSymbol}
       breakpointAddresses={breakpointAddresses}
@@ -58,8 +56,7 @@ export const ContextAssemblyView = () => {
       onAssemblePatch={assemblePatch}
       onRestoreImageBytes={restoreImageBytes}
       onAddBookmark={(addr, asmText) => addBookmark({ kind: 'code', address: addr, asmText })}
-      symbolsRefreshKey={sessionData.symbolsRefreshKey}
-      symbolStatuses={sessionData.symbolStatuses}
+      symbolStates={sessionData.symbolStates}
       modules={sessionData.modules}
       onNavigateToSource={sessionData.onNavigateToSource}
       onNavigateToMemory={sessionData.onNavigateToMemory}

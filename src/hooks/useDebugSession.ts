@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { save as saveFileDialog } from '@tauri-apps/plugin-dialog';
 import { toast } from 'sonner';
-import { DebugSession, Module, ModuleSymbolStatus, PdbLoadResult, Thread, Symbol, hasUsableSymbols } from '@/contexts/SessionContext';
+import { DebugSession, Module, ModuleSymbolStatus, PdbLoadResult, type PauseLocation, Thread, Symbol, hasUsableSymbols } from '@/contexts/SessionContext';
 import { isProcessAvailable, isPausedSession, isTargetLive, canStopSession, formatTauriError, reportSessionError, sessionDisplayName, dumpMenuLabels } from '@/lib/sessionHelpers';
 import { useDisplayStatus } from '@/hooks/useDisplayStatus';
 import { usePlatform } from '@/hooks/usePlatform';
@@ -43,7 +43,8 @@ function sameThreads(a: Thread[], b: Thread[]): boolean {
 // Their state is carried separately (`lineTablesReadyKey`, `lineTablesLoading`).
 function sameSymbolStatuses(a: ModuleSymbolStatus[], b: ModuleSymbolStatus[]): boolean {
   return a.length === b.length && a.every((s, i) =>
-    s.base_address === b[i].base_address && s.status === b[i].status && s.symbol_count === b[i].symbol_count);
+    s.base_address === b[i].base_address && s.status === b[i].status && s.symbol_count === b[i].symbol_count &&
+    s.pdb_path === b[i].pdb_path);
 }
 
 export function useDebugSession(sessionId: string | undefined) {
@@ -61,7 +62,7 @@ export function useDebugSession(sessionId: string | undefined) {
     sessionId,
     processId: undefined as number | undefined,
     generation: 0,
-    lastPausedPc: null as bigint | null,
+    lastPause: null as PauseLocation | null,
     threadRequest: 0,
     sessionRevision: 0,
     status: undefined as DebugSession["status"] | undefined,
@@ -71,7 +72,7 @@ export function useDebugSession(sessionId: string | undefined) {
       sessionId,
       processId: undefined,
       generation: targetRef.current.generation + 1,
-      lastPausedPc: null,
+      lastPause: null,
       threadRequest: 0,
       sessionRevision: targetRef.current.sessionRevision + 1,
       status: undefined,
@@ -197,14 +198,16 @@ export function useDebugSession(sessionId: string | undefined) {
   // landing is deliberately not part of it: only the source view waits for
   // that (`lineTablesReadyKey`), and folding it in here would reload every
   // disassembly and hex view for nothing.
-  const symbolsRefreshKey = useMemo(
-    () => symbolStatuses
-      .filter((s) => hasUsableSymbols(s.status))
-      .map((s) => `${s.base_address}:${s.status}`)
-      .sort()
-      .join(','),
-    [symbolStatuses],
-  );
+  const symbolStates = useMemo(() => {
+    const states = new Map<string, string>();
+    for (const s of symbolStatuses) {
+      if (hasUsableSymbols(s.status)) {
+        states.set(`0x${BigInt(s.base_address).toString(16)}`, `${s.status}:${s.symbol_count ?? 0}:${s.pdb_path ?? ""}`);
+      }
+    }
+    return states;
+  }, [symbolStatuses]);
+  const symbolsRefreshKey = useMemo(() => JSON.stringify([...symbolStates].sort(([a], [b]) => a.localeCompare(b))), [symbolStates]);
 
   const searchSymbols = useCallback(async (pattern: string, limit?: number): Promise<Symbol[]> => {
     if (!sessionId) return [];
@@ -279,7 +282,7 @@ export function useDebugSession(sessionId: string | undefined) {
       target.generation++;
       target.threadRequest++;
       target.processId = processId;
-      target.lastPausedPc = null;
+      target.lastPause = null;
       setThreads([]);
     } else if (target.status !== newSession.status) {
       // Counts include the debug freeze on Windows. Neither that count nor a
@@ -293,11 +296,16 @@ export function useDebugSession(sessionId: string | undefined) {
       })));
     }
     target.status = newSession.status;
-    // The event's numeric address is not a lossless 64-bit PC. Use the
-    // selected thread's exact register, retaining it across resume events.
-    const context = isPausedSession(newSession.status) ? newSession.current_event?.context : null;
-    if (context) {
-      target.lastPausedPc = BigInt(context.arch === "X64" ? context.rip : context.arch === "X86" ? context.eip : context.pc);
+    // Keep both exact addresses across resume; the graph retains its function
+    // without claiming either instruction is still current while running.
+    if (isPausedSession(newSession.status)) {
+      const event = newSession.current_event;
+      const context = event?.context;
+      const eventThread = event && (newSession.selected_thread_id == null || newSession.selected_thread_id === event.thread_id);
+      target.lastPause = {
+        pc: context ? BigInt(context.arch === "X64" ? context.rip : context.arch === "X86" ? context.eip : context.pc) : null,
+        stop: eventThread && newSession.stop_address != null ? BigInt(newSession.stop_address) : null,
+      };
     }
     // Before React sees it: the pause must be on record when the views commit.
     perfSessionUpdate(newSession);
@@ -332,7 +340,7 @@ export function useDebugSession(sessionId: string | undefined) {
           targetRef.current.generation++;
           targetRef.current.threadRequest++;
           targetRef.current.processId = undefined;
-          targetRef.current.lastPausedPc = null;
+          targetRef.current.lastPause = null;
           setThreads([]);
           setSession(null);
           setIsLoading(false);
@@ -592,7 +600,7 @@ export function useDebugSession(sessionId: string | undefined) {
     targetRef.current.generation++;
     targetRef.current.threadRequest++;
     targetRef.current.processId = undefined;
-    targetRef.current.lastPausedPc = null;
+    targetRef.current.lastPause = null;
     setThreads([]);
     const generation = targetRef.current.generation;
     try {
@@ -696,13 +704,14 @@ export function useDebugSession(sessionId: string | undefined) {
   return {
     session,
     processGeneration: targetRef.current.generation,
-    lastPausedPc: targetRef.current.lastPausedPc,
+    lastPause: targetRef.current.lastPause,
     displayStatus,
     isLoading,
     busyAction,
     modules,
     threads,
     symbolStatuses,
+    symbolStates,
     symbolsRefreshKey,
     lineTablesReadyKey,
     loadModules,

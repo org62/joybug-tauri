@@ -11,6 +11,7 @@ import {
   configureMinimalStopSettings,
   restoreDefaultSettings,
   enableImagePatchLens,
+  getPcAddress,
 } from "../helpers/wait-helpers";
 import {
   installEventCapture,
@@ -18,15 +19,6 @@ import {
   FN_DISASM_EVENT,
 } from "../helpers/event-helpers";
 import { ASM_PANEL, ASM_ROW } from "../helpers/selectors";
-import type { Page } from "../helpers/test-fixtures";
-
-/** Current RIP as a number, from session state. */
-async function getRip(page: Page, sessionId: string): Promise<number> {
-  const s = await invoke(page, "get_debug_session", { sessionId });
-  const addr = s?.current_event?.address;
-  if (addr == null) throw new Error("No current address (not paused?)");
-  return addr;
-}
 
 test.describe("Image patch detection", () => {
   test("in-memory code differing from the on-disk image is flagged, hoverable, and restorable", async ({
@@ -41,7 +33,7 @@ test.describe("Image patch detection", () => {
       await installEventCapture(page, [FN_DISASM_EVENT]);
       await enableImagePatchLens(page);
 
-      const rip = await getRip(page, sessionId);
+      const rip = (await getPcAddress(page, sessionId))!;
       const ripHex = `0X${rip.toString(16).toUpperCase()}`;
 
       // Disassemble the current function and pick the instruction right after
@@ -84,9 +76,10 @@ test.describe("Image patch detection", () => {
       // The raw write has no tracked patch event. Refresh the view explicitly;
       // test probes above return independent responses and cannot replace it.
       await page.locator(`${ASM_PANEL} button[title="Refresh"]`).click();
-      const patchedRow = page.locator(`${ASM_ROW}[data-address="${targetAddrHex}"][data-highlight="patched"]`);
-      // DOM: the edited row, not another nearby difference, is highlighted.
-      await expect(patchedRow).toBeVisible({ timeout: 10_000 });
+      const patchedRow = page.locator(`${ASM_ROW}[data-address="${targetAddrHex}"][data-patched]`);
+      // Assert the resting tint separately: a branch-target hover takes
+      // precedence over it without removing the patch or its context menu.
+      await expect(patchedRow).toHaveAttribute("data-highlight", "patched", { timeout: 10_000 });
 
       // Hover shows the original instruction in a tooltip. Scope the locator to
       // the patch tooltip by its heading: operands render via TruncatedSymbol,
@@ -116,8 +109,7 @@ test.describe("Image patch detection", () => {
         expect(t?.mnemonic).toBe(originalMnemonic);
       }).toPass({ timeout: 10_000 });
 
-      // And the patched highlight is gone from the DOM.
-      await expect(page.locator(`${ASM_ROW}[data-highlight="patched"]`)).toHaveCount(0, { timeout: 5_000 });
+      await expect(patchedRow).toHaveCount(0, { timeout: 5_000 });
 
       await cleanupSession(page, sessionId);
     } finally {
@@ -141,7 +133,7 @@ test.describe("Image patch detection", () => {
 
       // Same setup as above: flip one byte of a non-PC instruction so the
       // in-memory code diverges from the on-disk image.
-      const rip = await getRip(page, sessionId);
+      const rip = (await getPcAddress(page, sessionId))!;
       const ripHex = `0X${rip.toString(16).toUpperCase()}`;
       const insts = await disassembleFunction(page, sessionId, rip);
       const ripIdx = insts.findIndex((i) => i.address.toUpperCase() === ripHex);

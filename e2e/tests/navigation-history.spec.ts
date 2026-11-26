@@ -5,6 +5,7 @@ import {
   cleanupSession,
   goToWindow,
   runPaletteCommand,
+  invoke,
   rowAddress,
 } from "../helpers/session-helpers";
 import {
@@ -15,7 +16,7 @@ import {
   stepAndWaitForNewPc,
   getPcAddress,
 } from "../helpers/wait-helpers";
-import { ASM_PANEL, PC_ROW, SELECTED_ROW } from "../helpers/selectors";
+import { ASM_PANEL, ASM_ROW, PC_ROW, SELECTED_ROW } from "../helpers/selectors";
 import { IS_WINDOWS } from "../helpers/launch-commands";
 
 // Unified back/forward navigation history: one app-wide chronological stack
@@ -29,12 +30,15 @@ async function resetNavHistory(page: Page): Promise<void> {
   await page.evaluate(() => window.dispatchEvent(new Event("joybug:reset-nav-history")));
 }
 
-/** The initial listing follows the paused PC; an explicit history replay selects its target. */
-async function expectInitialPc(page: Page, sessionId: string): Promise<bigint> {
+/** History records where the listing opened, not where the CPU will resume. */
+async function expectInitialLocation(page: Page, sessionId: string): Promise<bigint> {
   const pc = await getPcAddress(page, sessionId);
   if (pc === null) throw new Error("Expected a paused PC");
   await expect(page.locator(`${PC_ROW}[data-address="${rowAddress(pc)}"]`)).toBeVisible({ timeout: 10_000 });
-  return BigInt(pc);
+  const { stop_address } = await invoke(page, "get_debug_session", { sessionId });
+  if (stop_address == null) return BigInt(pc);
+  await expect(page.locator(`${ASM_ROW}[data-stop][data-address="${rowAddress(BigInt(stop_address))}"]`)).toBeVisible();
+  return BigInt(stop_address);
 }
 
 function expectSelectedAddress(page: Page, address: bigint) {
@@ -86,7 +90,7 @@ test.describe("Unified navigation history", () => {
       await page.keyboard.press("Alt+ArrowLeft");
       await waitForDisassemblyLoaded(page, ASM_PANEL);
 
-      const original = await expectInitialPc(page, sessionId);
+      const original = await expectInitialLocation(page, sessionId);
 
       // Navigate somewhere else within the module (different function).
       const jumped = original + 0x2000n;
@@ -198,7 +202,7 @@ test.describe("Unified navigation history", () => {
       await waitForPaused(page, sessionId);
       await waitForDisassemblyLoaded(page, ASM_PANEL);
       await resetNavHistory(page);
-      const original = await expectInitialPc(page, sessionId);
+      const original = await expectInitialLocation(page, sessionId);
       const jumped = original + 0x2000n;
 
       // Leave Disassembly for Source (records the departed disasm location).
@@ -250,7 +254,7 @@ test.describe("Unified navigation history", () => {
       await resetNavHistory(page);
       await navigateTo(page, `/session/${sessionId}`);
       await waitForDisassemblyLoaded(page, ASM_PANEL);
-      const original = await expectInitialPc(page, sessionId);
+      const original = await expectInitialLocation(page, sessionId);
 
       const jumped = original + 0x2000n;
       await gotoAddress(page, rowAddress(jumped));
@@ -304,7 +308,7 @@ test.describe("Unified navigation history", () => {
       await waitForPaused(page, sessionId);
       await waitForDisassemblyLoaded(page, ASM_PANEL);
       await resetNavHistory(page);
-      const original = await expectInitialPc(page, sessionId);
+      const original = await expectInitialLocation(page, sessionId);
       const entries = () => page.evaluate(() => window.history.length);
       const atStart = await entries();
 

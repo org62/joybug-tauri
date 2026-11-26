@@ -11,9 +11,10 @@ import { Switch } from "./ui/switch";
 import { Label } from "./ui/label";
 import { Cpu, ArrowLeft, ArrowRight, RefreshCw, ChevronRight, Circle, CircleDot, Wrench, Copy, Bookmark, FileCode, HardDrive, LocateFixed, Zap, Undo2, Ellipsis, Crosshair, Play } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
-import { pseudocodeNavigation, sourceNavigation, type NavigationChannel } from "@/lib/navigationStore";
-import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS } from "@/lib/utils";
-import { useAssemblyView, buildAsmRows, Instruction, AsmDisassembleFn, type AsmRow, type AsmModuleRange, type AsmSymbolStatus } from "@/hooks/useAssemblyView";
+import { pseudocodeNavigation, sourceNavigation, type DisassemblyGraphTarget, type NavigationChannel } from "@/lib/navigationStore";
+import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS, STOP_ROW_HIGHLIGHT_CLASS, INSTRUCTION_SELECTION_CLASS } from "@/lib/utils";
+import { InstructionLocationMarker } from "./InstructionLocationMarker";
+import { useAssemblyView, buildAsmRows, Instruction, AsmDisassembleFn, type AsmRow, type AsmModuleRange } from "@/hooks/useAssemblyView";
 import { buildJumpLayout, type JumpRoute } from "@/lib/jumpLayout";
 import { JumpOverlay, JUMP_GUTTER_WIDTH } from "./JumpOverlay";
 import { NavHistoryStore } from "@/lib/navHistory";
@@ -66,12 +67,11 @@ interface AssemblyViewProps {
   sessionId?: string;
   /** Identity of the session or opened image receiving passive pseudocode sync. */
   pseudocodeScope: string;
-  /** Publish a deliberate listing selection without navigating another pane. */
-  onSelectAddress: (address: bigint) => void;
-  isPaused?: boolean;
+  graphTarget: DisassemblyGraphTarget;
   /** False when no target can serve disassembly requests (session stopped). */
   canLoad?: boolean;
-  address?: number;
+  pcAddress: bigint | null;
+  stopAddress?: bigint | null;
   registers?: RegisterContext;
   resolveSymbol?: SymbolResolver;
   breakpointAddresses?: Set<string>;
@@ -88,8 +88,7 @@ interface AssemblyViewProps {
   onRestoreImageBytes?: (address: string) => void;
   onAddBookmark?: (address: string, asmText: string) => void;
   symbolsRefreshKey?: string;
-  /** Session mode: the per-module symbol states behind `symbolsRefreshKey`. */
-  symbolStatuses?: AsmSymbolStatus[];
+  symbolStates?: ReadonlyMap<string, string>;
   /** The process's modules, so a symbol load refreshes the listing only when
    *  its module matters to it. */
   modules?: AsmModuleRange[];
@@ -122,7 +121,7 @@ interface AssemblyViewProps {
   scrollAnchor?: React.MutableRefObject<bigint | null>;
 }
 
-export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPaused, canLoad, address, registers, resolveSymbol, breakpointAddresses, emulation, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStatuses, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
+export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad, pcAddress, stopAddress, registers, resolveSymbol, breakpointAddresses, emulation, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStates, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
   const [addressInput, setAddressInput] = useState("");
   // Inline assembly input state
   const [assembleTarget, setAssembleTarget] = useState<{ address: string; defaultText: string } | null>(null);
@@ -147,10 +146,10 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
   // hosts only): per-address deltas and where it stopped. Coverage is simply
   // "this address has a trace", so there is no separate executed set.
   const lightning = emulation?.lightning ?? null;
+  const followAddress = stopAddress ?? pcAddress;
 
   const {
     instructions,
-    pcAddress,
     isLoading,
     error,
     showBytes,
@@ -174,13 +173,13 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
     loadMoreBelow,
   } = useAssemblyView({
     sessionId,
-    isPaused,
     canLoad,
-    pcAddress: address,
+    pcAddress,
+    followAddress,
     registers,
     resolveSymbol,
     symbolsRefreshKey,
-    symbolStatuses,
+    symbolStates,
     modules,
     disassemble,
     initialAddress,
@@ -188,7 +187,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
     navigation,
     historyRestore,
     scrollAnchor,
-    onSelectAddress,
+    graphTarget,
+    panelRef: containerRef,
   });
 
   // Display rows: instructions plus a label row above each exact-symbol hit.
@@ -281,15 +281,16 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
     return () => window.removeEventListener("mouseup", endDrag);
   }, []);
 
-  // Session hosts: drop the selection when the session resumes/ends so a stale
-  // range doesn't resurface at the next pause. File mode (PE viewer) has no
-  // pause lifecycle. Bail out when already empty so single-stepping doesn't
-  // force a render per resume.
+  // A new pause location or process/document supersedes a deliberate pick.
+  // Resuming at the same PC clears execution markers, not the user's selection.
   useEffect(() => {
-    if (!disassemble && !isPaused) {
-      setSelection((prev) => (prev.addrs.size || prev.anchor ? EMPTY_SELECTION : prev));
+    const { address, origin } = graphTarget.getSnapshot();
+    if (address === null || origin === "follow") setSelection(EMPTY_SELECTION);
+    else {
+      const key = `0X${address.toString(16).toUpperCase()}`;
+      setSelection({ addrs: new Set([key]), anchor: key });
     }
-  }, [disassemble, isPaused]);
+  }, [graphTarget]);
 
   const handleJumpTargetClick = useCallback((jumpTarget: string, sourceAddress: string) => {
     try {
@@ -308,10 +309,10 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
   // Operand clicks still publish the source to Source/Pseudocode, but the
   // graph follows the branch destination through the listing's navigation.
   const handleRowClick = useCallback((addr: string, followsOperand = false) => {
-    if (!followsOperand) onSelectAddress(BigInt(addr));
+    if (!followsOperand) graphTarget.select(BigInt(addr));
     if (!disassemble) sourceNavigation.request(addr);
     pseudocodeNavigation.request({ scope: pseudocodeScope, address: addr });
-  }, [pseudocodeScope, disassemble, onSelectAddress]);
+  }, [pseudocodeScope, disassemble, graphTarget]);
 
   // Right-click keeps an existing multi-selection (so the menu can act on it)
   // but collapses to the clicked row when it lands outside the selection —
@@ -371,7 +372,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
   useLayoutEffect(() => { loadingForScroll.current = isLoading; }, [isLoading]);
   const centerSequence = useRef(0);
   const gestureRequest = useRef<number | null>(null);
-  const anchor = jumpTarget?.address ?? pcAddress ?? initialAddress ?? null;
+  const anchor = jumpTarget?.address ?? followAddress ?? initialAddress ?? null;
   const alignToTop = jumpTarget?.alignToTop;
 
   const recordVisibleAnchor = useCallback((el: HTMLElement) => {
@@ -437,6 +438,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
   const handleGoToPC = useCallback(() => {
     goToPC();
     gestureRequest.current = null;
+    setSelection(EMPTY_SELECTION);
     if (pcAddress !== null) scrollToInstruction({ address: pcAddress });
   }, [goToPC, pcAddress, scrollToInstruction]);
 
@@ -469,13 +471,14 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
   useRecenterOnReveal(virtualizerRef, hasRows, centerTargetRef, scrollToInstruction);
 
   // Selection marks the exact navigation target, not the file's entry or PC.
-  // Re-assert it when the replacement that fulfills the navigation arrives.
+  // Key selection on the intent, not load completion: clicking B while a
+  // refresh of an earlier goto A is in flight must not re-select A.
   useEffect(() => {
-    if (jumpTarget !== null && !jumpTarget.alignToTop) {
+    if (jumpTarget !== null && !jumpTarget.viewportOnly) {
       const key = `0X${jumpTarget.address.toString(16).toUpperCase()}`;
       setSelection({ addrs: new Set([key]), anchor: key });
     }
-  }, [jumpTarget, loadGeneration]);
+  }, [jumpTarget]);
 
   // After a prepend, content grew by `count` rows above the viewport. Bump the
   // scroll element's offset by the same amount, synchronously (pre-paint), so the
@@ -672,6 +675,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
     const row = instructions.find((i) => i.address.toUpperCase() === contextMenu.data.address.toUpperCase());
     return row?.jump_target ?? row?.mem_ref ?? null;
   })();
+  const pcKey = pcAddress !== null ? `0X${pcAddress.toString(16).toUpperCase()}` : null;
+  const stopKey = stopAddress == null ? null : `0X${stopAddress.toString(16).toUpperCase()}`;
 
   return (
     <DockPanel ref={containerRef} tabIndex={-1} data-testid="assembly-panel">
@@ -899,9 +904,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
             }
             const inst = row.insn;
             const instAddrUpper = inst.address.toUpperCase();
-            // pcAddress is already nulled while running/stopped (stale event
-            // address) by useAssemblyView, so a plain null check suffices.
-            const isPC = pcAddress !== null && instAddrUpper === `0X${pcAddress.toString(16).toUpperCase()}`;
+            const isPC = instAddrUpper === pcKey;
             const isHoverTarget = instAddrUpper === hoveredJump?.targetVA;
             const hasBreakpoint = breakpointAddresses?.has(instAddrUpper) ?? false;
             const isGhostPC = lightning !== null && lightning.finalPc === instAddrUpper;
@@ -911,6 +914,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, onSelectAddress, isPa
               <InstructionRow
                 instruction={inst}
                 isPC={isPC}
+                isStop={instAddrUpper === stopKey}
+                emulationOrigin={!!disassemble && isPC}
                 isGhostPC={isGhostPC}
                 rowTrace={rowTrace}
                 isSelected={selection.addrs.has(instAddrUpper)}
@@ -1178,6 +1183,8 @@ interface InstructionRowProps {
   onRouteHover: (route: JumpRoute | null) => void;
   instruction: Instruction;
   isPC: boolean;
+  isStop: boolean;
+  emulationOrigin: boolean;
   /** Where the lightning emulation stopped — the instruction that runs next. */
   isGhostPC: boolean;
   /** What the lightning emulation did at this address, if it ran here; also
@@ -1209,18 +1216,15 @@ const COLUMN_GRIP_CLASS = "w-1 shrink-0 self-stretch cursor-col-resize hover:bg-
 
 // Row background per highlight state. Precedence is the order of the ladder in
 // InstructionRow — a new state slots in as one line there plus one entry here.
-type RowHighlight = "selected" | "hover-target" | "pc" | "ghost-pc" | "patched" | "executed";
+type RowHighlight = "selected" | "hover-target" | "pc" | "stop" | "ghost-pc" | "patched" | "executed";
 // Tints are a *light* hue at *low* alpha rather than a dark hue at medium alpha:
 // over the near-black dark background, dark-hue fills (yellow-900/40 and friends)
 // desaturate into mud, while a light hue at ~10% stays chromatic and clean.
 const ROW_HIGHLIGHT_BG: Record<RowHighlight, string> = {
-  // Neutral (foreground-tint) rather than --accent: the accent gray is nearly
-  // the page background in light mode, so any alpha of it is invisible there.
-  // Neutral also keeps selection distinct from the chromatic states below. The
-  // hairline inset ring gives the row a crisp edge without adding fill weight.
-  selected: "bg-foreground/10 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--ring)_50%,transparent)]",
+  selected: INSTRUCTION_SELECTION_CLASS,
   "hover-target": "bg-syn-link/10",
   pc: PC_ROW_HIGHLIGHT_CLASS,
+  stop: STOP_ROW_HIGHLIGHT_CLASS,
   // Half the PC tint: "execution would be here after the lightning run" —
   // same hue so it reads as a PC, half the weight so it never competes with it.
   "ghost-pc": "bg-syn-state/[0.06] shadow-[inset_2px_0_0_color-mix(in_oklab,var(--syn-state)_50%,transparent)]",
@@ -1230,7 +1234,7 @@ const ROW_HIGHLIGHT_BG: Record<RowHighlight, string> = {
   executed: "bg-syn-covered/[0.07]",
 };
 
-const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhostPC, rowTrace, isSelected, isHoverTarget, rowRoute, onRouteHover, hasBreakpoint, isPatched, showBytes, columnWidths, onClick, onMouseDown, onMouseEnter, onJumpTargetClick, onJumpTargetHover, onMemRefClick, onContextMenu, addressFormatter, onTraceHover, onTraceMove, onTraceLeave }: InstructionRowProps) {
+const InstructionRow = memo(function InstructionRow({ instruction, isPC, isStop, emulationOrigin, isGhostPC, rowTrace, isSelected, isHoverTarget, rowRoute, onRouteHover, hasBreakpoint, isPatched, showBytes, columnWidths, onClick, onMouseDown, onMouseEnter, onJumpTargetClick, onJumpTargetHover, onMemRefClick, onContextMenu, addressFormatter, onTraceHover, onTraceMove, onTraceLeave }: InstructionRowProps) {
   // The first column always shows the address, reformatted per the PE viewer's
   // address mode (VA/RVA/file). Symbols render as label rows above, not here.
   const addressText =
@@ -1286,6 +1290,7 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
     isSelected ? "selected"
     : isHoverTarget ? "hover-target"
     : isPC ? "pc"
+    : isStop ? "stop"
     : isGhostPC ? "ghost-pc"
     : isPatched ? "patched"
     : rowTrace ? "executed"
@@ -1296,11 +1301,14 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
       data-testid="asm-row"
       data-address={instruction.address}
       data-highlight={highlight}
+      data-selected={isSelected ? "" : undefined}
+      data-pc={isPC && !emulationOrigin ? "" : undefined}
+      data-stop={isStop ? "" : undefined}
       data-patched={isPatched ? "" : undefined}
       data-invalid={is_invalid ? "" : undefined}
       className={cn(
-        "relative flex items-center font-mono text-data hover:bg-muted/30 px-2 cursor-default",
-        highlight && ROW_HIGHLIGHT_BG[highlight]
+        "relative flex items-center font-mono text-data px-2 cursor-default",
+        highlight ? ROW_HIGHLIGHT_BG[highlight] : "hover:bg-muted/30"
       )}
       // lineHeight is pinned to the row height rather than left to the font's own
       // metrics: several columns use `truncate` (overflow-hidden), so a line box
@@ -1331,9 +1339,10 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isGhost
         <span aria-hidden className="absolute inset-y-0 left-0 w-[2px] bg-syn-patched" />
       )}
 
-      {/* PC indicator */}
-      <span className="w-4 shrink-0 text-syn-state">
-        {isPC && <ChevronRight className="h-3 w-3" />}
+      {/* A file emulation starts at a chosen row, never at a live CPU PC. */}
+      <span className="w-4 shrink-0 flex items-center text-syn-state">
+        {emulationOrigin ? <span title="Emulation origin"><ChevronRight className="size-3" /></span>
+          : <InstructionLocationMarker pc={isPC} stop={isStop} />}
       </span>
 
       {/* Breakpoint indicator */}

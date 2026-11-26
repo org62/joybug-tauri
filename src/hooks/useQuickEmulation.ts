@@ -105,7 +105,7 @@ type Probe = "lightning" | "syscall" | "module" | "trace";
 export function useQuickEmulation(
   sessionId: string | undefined,
   isPaused: boolean | undefined,
-  pcAddress?: number,
+  pcAddress?: bigint,
   // Whether the always-on probes may auto-fire on each pause/step. Off for
   // sandbox (and other high-latency remote) sessions, where emulation is
   // server-side work reached over a slow TCP link — auto-firing it stalled every

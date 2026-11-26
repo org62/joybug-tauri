@@ -14,7 +14,6 @@ import {
   configureMinimalStopSettings,
   restoreDefaultSettings,
   continueSession,
-  getPcAddress,
   setArmedBreakpoint,
 } from "../helpers/wait-helpers";
 import { ASM_PANEL } from "../helpers/selectors";
@@ -90,10 +89,10 @@ test.describe("Session stopped", () => {
       sessionId = await createAndStartSession(page, "Stopped Edits");
       await waitForPaused(page, sessionId);
 
-      const pcNum = await getPcAddress(page, sessionId);
-      const pc = `0x${pcNum!.toString(16).toUpperCase()}`;
-      await setArmedBreakpoint(page, sessionId, pc);
-      await invoke(page, "add_bookmark", { sessionId, kind: "value", address: pc, valueType: "U32", name: "bm" });
+      // Arm the reported stop site, not the next instruction to execute.
+      const { stop_address } = await session(page, sessionId);
+      await setArmedBreakpoint(page, sessionId, stop_address);
+      await invoke(page, "add_bookmark", { sessionId, kind: "value", address: stop_address, valueType: "U32", name: "bm" });
       await expect(async () => {
         expect((await session(page, sessionId!)).bookmarks).toHaveLength(1);
       }).toPass({ timeout: 10_000, intervals: [50, 100] });
@@ -180,8 +179,8 @@ test.describe("Session stopped", () => {
         // Exercise the terminal-status path without depending on an installed/missing DLL.
         sessionId = await createAndStartSession(page, "Loader Status", exitCmd(-1_073_741_515));
         await waitForPaused(page, sessionId);
-        const pc = await getPcAddress(page, sessionId);
-        await setArmedBreakpoint(page, sessionId, `0x${pc!.toString(16)}`);
+        const { stop_address } = await session(page, sessionId);
+        await setArmedBreakpoint(page, sessionId, stop_address);
         const breakpointId = (await session(page, sessionId)).breakpoints[0].id;
         await continueSession(page, sessionId);
 

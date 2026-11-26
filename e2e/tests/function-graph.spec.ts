@@ -3,16 +3,24 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, expect, navigateTo, type Page } from "../helpers/test-fixtures";
 import { cleanupSession, clickWindowsMenuItem, closeWindow, contextPc, createAndStartSession, fixtureExe, goToWindow, invoke, resetDockLayout } from "../helpers/session-helpers";
-import { configureMinimalStopSettings, continueSession, getPcAddress, restoreDefaultSettings, setArmedBreakpoint, stepAndWaitForNewPc, waitForModuleSymbols, waitForPauseOn, waitForStatus, waitForStopped, waitForSymbolVa } from "../helpers/wait-helpers";
+import { configureMinimalStopSettings, continueSession, restoreDefaultSettings, setArmedBreakpoint, stepAndWaitForNewPc, waitForModuleSymbols, waitForPauseOn, waitForStatus, waitForStopped, waitForSymbolVa } from "../helpers/wait-helpers";
 import { IS_WINDOWS } from "../helpers/launch-commands";
 import { activeFile, closeActiveFile, gotoVa, openPe, pick } from "../helpers/pe-helpers";
-import { ASM_PANEL, ASM_ROW, HEX_ADDRESS, hexPanelFor } from "../helpers/selectors";
-import { activateGraphEdge, checkOverviewReplacement, dockTab, exerciseCamera, GRAPH, POLL, splitGraph } from "../helpers/graph-viewport";
+import { ASM_LABEL_ROW, ASM_PANEL, ASM_ROW, HEX_ADDRESS, hexPanelFor } from "../helpers/selectors";
+import { activateGraphEdge, checkOverviewReplacement, dockTab, dragEmptyCanvas, exerciseCamera, GRAPH, POLL, splitGraph } from "../helpers/graph-viewport";
 import { withHeldLayout } from "../helpers/graph-layout-gate";
+import { assemblyViewport } from "../helpers/assembly-viewport";
 
 const va = (address: string | bigint | number) => `0x${BigInt(address).toString(16)}`;
 const block = (page: Page, address: string) => page.locator(`[data-graph-block="${va(address)}"]`);
 const pcRows = '[data-graph-row][data-pc="true"]';
+const graphRow = (page: Page, address: string) => page.locator(`[data-graph-row="${address}"]`);
+const listingRow = (page: Page, address: string) => page.locator(`${ASM_ROW}[data-address="${address}" i]`);
+
+async function pausedLocation(page: Page, sessionId: string) {
+  const { current_event, stop_address } = await invoke(page, "get_debug_session", { sessionId });
+  return { stop: stop_address == null ? null : va(stop_address), pc: va(contextPc(current_event.context)!) };
+}
 
 async function fileSymbol(page: Page, file: string, name: string) {
   let address = "";
@@ -29,22 +37,33 @@ async function fileSymbol(page: Page, file: string, name: string) {
 async function computeTopology(page: Page, entry: string) {
   await expect(block(page, entry)).toBeVisible(POLL);
   await expect(page.locator("[data-graph-partial]")).toHaveCount(0);
+  await expect(page.getByText("Instruction selection is shared with Disassembly.", { exact: true })).toBeVisible();
   const topology = await page.evaluate(() => ({
-    blocks: [...document.querySelectorAll<HTMLElement>("[data-graph-block]")].map(b => ({ start: b.dataset.graphBlock!, title: b.querySelector("header")!.textContent!,
+    blocks: [...document.querySelectorAll<HTMLElement>("[data-graph-block]")].map(b => ({ start: b.dataset.graphBlock!,
+      top: b.offsetTop, bottom: b.offsetTop + b.offsetHeight,
+      heading: b.querySelector("header")!.textContent!, full: b.querySelector("header")!.title,
       rows: [...b.querySelectorAll<HTMLElement>("[data-graph-row]")].map(row => ({ address: row.dataset.graphRow!, text: row.innerText })) })),
     edges: [...document.querySelectorAll<SVGPathElement>("[data-graph-edge]")].map(e => ({
       source: e.dataset.source!, target: e.dataset.target!, kind: e.dataset.graphEdge!, name: e.getAttribute("aria-label") })),
   }));
   const starts = topology.blocks.map(b => b.start);
+  const entryBottom = topology.blocks.find(b => b.start === entry)!.bottom;
   const addresses = topology.blocks.flatMap(b => b.rows.map(r => r.address));
   expect(new Set(addresses).size).toBe(addresses.length);
-  for (const b of topology.blocks) expect(b.rows[0].address).toBe(b.start);
+  for (const b of topology.blocks) {
+    expect(b.rows[0].address).toBe(b.start);
+    expect(b.full).toBe(b.start);
+    if (b.start !== entry) {
+      expect(b.top).toBeGreaterThanOrEqual(entryBottom);
+      expect(b.heading).toBe(`Block +0x${(BigInt(b.start) - BigInt(entry)).toString(16)}`);
+    }
+  }
   for (const edge of topology.edges) {
     expect(starts).toContain(edge.source);
     expect(starts).toContain(edge.target);
     expect(edge.name).toContain(edge.kind);
-    expect(edge.name).toContain(topology.blocks.find(b => b.start === edge.source)!.title);
-    expect(edge.name).toContain(topology.blocks.find(b => b.start === edge.target)!.title);
+    expect(edge.name?.toLowerCase()).toContain(edge.source);
+    expect(edge.name?.toLowerCase()).toContain(edge.target);
   }
   const conditional = topology.edges.find(e => e.kind === "taken" && topology.edges.some(other =>
     other.source === e.source && other.kind === "fallthrough" && other.target !== e.target));
@@ -59,29 +78,71 @@ async function computeTopology(page: Page, entry: string) {
     ret: returns[0].rows[returns[0].rows.length - 1].address };
 }
 
+/** Check what the two views actually display, not just the IPC symbol payload. */
+async function compareSymbols(page: Page, entry: string) {
+  await gotoVa(page, entry);
+  const label = page.locator(ASM_LABEL_ROW).filter({ hasText: /\bcompute\b/ }).first();
+  await expect(label).toBeVisible(POLL);
+  const entrySymbol = (await label.locator("[data-full-text]").getAttribute("data-full-text"))!;
+  await expect(block(page, entry).locator("header")).toContainText(entrySymbol, POLL);
+  const call = page.locator("[data-graph-row]").filter({ hasText: /\babove_threshold\b/ });
+  await expect(call).toHaveCount(1, POLL);
+  const callAddress = (await call.getAttribute("data-graph-row"))!;
+  await gotoVa(page, callAddress);
+  // A virtualized refresh can replace the row between a WebDriver element
+  // lookup and a second text command. Sample both panes in the same DOM turn.
+  await expect(async () => {
+    const { operand, graph } = await page.evaluate(({ rows, va }) => ({
+      operand: document.querySelector<HTMLElement>(`${rows}[data-address="${va}" i] [title^="Jump to "]`)?.innerText.trim(),
+      graph: document.querySelector<HTMLElement>(`[data-graph-row="${va}"]`)?.innerText,
+    }), { rows: ASM_ROW, va: callAddress });
+    expect(operand).toContain("above_threshold");
+    expect(graph).toContain(operand);
+  }).toPass(POLL);
+}
+
 async function followListing(page: Page, branch: { next: string; source: string; branch: string }, entry: string, marker: string) {
   // Adjacent instructions in distinct blocks: Go To selects the successor;
   // a plain row click on its predecessor must independently select the source.
   const firstNode = (await block(page, entry).element()).elementId;
+  await compareSymbols(page, entry);
   await gotoVa(page, branch.next);
+  const next = graphRow(page, branch.next), branchRow = graphRow(page, branch.branch);
+  await expect(next).toHaveAttribute("data-selected", "true", POLL);
   await expect(block(page, branch.next)).toHaveAttribute("data-selected", "true", POLL);
-  const predecessor = page.locator(`${ASM_ROW}[data-address="${branch.branch}" i]`);
-  const branchText = await page.locator(`[data-graph-row="${branch.branch}"]`).innerText();
-  const mnemonic = predecessor.getByText(branchText.trim().split(/\s+/)[1], { exact: true });
+  const predecessor = listingRow(page, branch.branch);
+  const mnemonic = predecessor.locator("span.text-syn-flow");
   await mnemonic.click();
   await expect(block(page, branch.source)).toHaveAttribute("data-selected", "true", POLL);
+  await expect(branchRow).toHaveAttribute("data-selected", "true", POLL);
+  await expect(predecessor).toHaveAttribute("data-highlight", "selected", POLL);
 
-  // Move only Graph's selection, then click the *same* still-selected
-  // listing instruction again. This is a new navigation even at the same VA.
-  await page.locator(`[data-graph-row="${branch.next}"]`).click();
-  await expect(block(page, branch.next)).toHaveAttribute("data-selected", "true");
-  await expect(predecessor).toHaveAttribute("data-highlight", "selected");
+  // Row selection crosses the split; keyboard focus stays where the user clicked.
+  await next.click();
+  await expect(next).toHaveAttribute("data-selected", "true", POLL);
+  await expect(listingRow(page, branch.next)).toHaveAttribute("data-highlight", "selected", POLL);
+  await expect(async () => {
+    const visible = (await assemblyViewport(page))?.rows;
+    expect(visible?.find(r => r.address === BigInt(branch.next))?.highlight).toBe("selected");
+  }).toPass(POLL);
+  const selectedPaint = await next.evaluate(el => getComputedStyle(el).backgroundColor);
+  expect(selectedPaint).not.toBe("rgba(0, 0, 0, 0)");
+  expect(await listingRow(page, branch.next).evaluate(el => getComputedStyle(el).backgroundColor)).toBe(selectedPaint);
   const graph = page.getByRole("region", { name: "Function control-flow graph" });
-  await graph.focus();
-  expect(await graph.evaluate(el => el === document.activeElement)).toBe(true);
+  expect(await graph.evaluate(el => el.contains(document.activeElement))).toBe(true);
+  // Edges move only the graph. Re-click the SAME listing row (its selection
+  // never changed) to bring the graph back; VA equality alone is not a new intent.
+  const alternate = page.locator(`[data-graph-edge="taken"][data-source="${branch.source}"]`);
+  await alternate.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(`[data-graph-row="${branch.next}"][data-selected]`)).toHaveCount(0);
+  const listedNext = listingRow(page, branch.next);
+  await expect(listedNext).toHaveAttribute("data-highlight", "selected");
+  await listedNext.locator("[data-full-text]").click();
+  await expect(next).toHaveAttribute("data-selected", "true", POLL);
   await mnemonic.click();
   await expect(block(page, branch.source)).toHaveAttribute("data-selected", "true", POLL);
-  const branchRow = page.locator(`[data-graph-row="${branch.branch}"]`);
+  await expect(branchRow).toHaveAttribute("data-selected", "true", POLL);
   await expect(async () => {
     const position = await branchRow.evaluate(el => {
       const viewport = el.closest('[data-slot="scroll-area-viewport"]')!.getBoundingClientRect();
@@ -101,6 +162,7 @@ async function followListing(page: Page, branch: { next: string; source: string;
   await expect(dockTab(page, "Disassembly")).toHaveClass(/dock-tab-active/);
   await page.locator(`${ASM_ROW}[data-address="${marker}" i]`).click();
   await expect(block(page, marker)).toHaveAttribute("data-selected", "true", POLL);
+  await expect(graphRow(page, marker)).toHaveAttribute("data-selected", "true", POLL);
   // A render in the other split must not steal the listing's keyboard focus.
   expect(await page.locator(ASM_PANEL).evaluate(el => el === document.activeElement)).toBe(true);
 }
@@ -123,7 +185,13 @@ test.describe("Disassembly Graph", () => {
     await configureMinimalStopSettings(page);
     const sessionId = await createAndStartSession(page, "Function graph", `"${fixtureExe("hello_c")}" graph`);
     try {
-      await waitForPauseOn(page, sessionId, "InitialBreakpoint");
+      const initial = await waitForPauseOn(page, sessionId, "InitialBreakpoint");
+      const initialLocation = await pausedLocation(page, sessionId);
+      expect(initialLocation.stop).toBe(va(initial.address));
+      await expect(listingRow(page, initialLocation.pc)).toHaveAttribute("data-pc", "", POLL);
+      if (initialLocation.pc !== initialLocation.stop) {
+        await expect(listingRow(page, initialLocation.stop!)).toHaveAttribute("data-highlight", "stop", POLL);
+      }
       await waitForModuleSymbols(page, sessionId, "hello_c", { minSymbolCount: 1 });
       const entry = va(await waitForSymbolVa(page, sessionId, "hello_c", "compute"));
       const marker = va(await waitForSymbolVa(page, sessionId, "hello_c", "hello_c_marker"));
@@ -131,33 +199,58 @@ test.describe("Disassembly Graph", () => {
       await continueSession(page, sessionId);
       const event = await waitForPauseOn(page, sessionId, "Breakpoint");
       expect(va(event.address)).toBe(entry);
+      const paused = await pausedLocation(page, sessionId);
       await clickWindowsMenuItem(page, "Code", GRAPH);
       const branch = await computeTopology(page, entry);
-      await expect(page.locator(pcRows)).toHaveAttribute("data-graph-row", entry);
+      await expect(page.locator(pcRows)).toHaveAttribute("data-graph-row", paused.pc);
       await splitGraph(page);
       await followListing(page, branch, entry, marker);
+      // Consume a real graph pick in the mounted listing, then unmount it.
+      // The PC is in compute; reopening at the PC cannot restore this row.
+      const pick = page.locator("[data-graph-row]").nth(1);
+      const picked = (await pick.getAttribute("data-graph-row"))!;
+      await pick.click();
+      await expect(listingRow(page, picked)).toHaveAttribute("data-highlight", "selected", POLL);
+      await closeWindow(page, "Disassembly");
+      await goToWindow(page, "Disassembly");
+      await expect(async () => {
+        const visible = (await assemblyViewport(page))?.rows;
+        expect(visible?.find(r => r.address === BigInt(picked))?.highlight).toBe("selected");
+      }).toPass(POLL);
+      if (!await page.locator("[data-graph-overview]").isVisible()) {
+        await dockTab(page, GRAPH).click();
+        await splitGraph(page);
+      }
+      expect(await pausedLocation(page, sessionId)).toEqual(paused);
       // Stepping from the unchanged live PC supersedes the explicit marker
       // target. Only this deliberate debugger command may change the PC.
-      const stepped = va(await stepAndWaitForNewPc(page, sessionId, "step_in_debug_session"));
+      await stepAndWaitForNewPc(page, sessionId, "step_in_debug_session");
+      const stepLocation = await pausedLocation(page, sessionId), stepped = stepLocation.pc;
       await expect(page.locator(pcRows)).toHaveAttribute("data-graph-row", stepped, POLL);
       await expect(block(page, entry)).toBeVisible(POLL);
       await exerciseCamera(page, "live");
       await checkOverviewReplacement(page, stepped, marker);
-      // Ctrl+W acts on the dock's last clicked panel, not just DOM focus.
-      // A grip press must transfer ownership away from the listing.
-      await page.locator(`${ASM_PANEL} input`).first().click();
-      await page.getByRole("button", { name: "Move graph overview" }).click();
-      await page.keyboard.press("Control+w");
-      await expect(dockTab(page, GRAPH)).toHaveCount(0);
-      await expect(dockTab(page, "Disassembly")).toHaveClass(/dock-tab-active/);
-      await goToWindow(page, GRAPH);
-      await expect(block(page, entry)).toBeVisible(POLL);
+      // rc-dock's active panel, not DOM focus, owns Ctrl+W. Both a grip
+      // press and a captured drag on EMPTY canvas must transfer ownership.
+      for (const gesture of ["grip", "canvas"]) {
+        await page.locator(`${ASM_PANEL} input`).first().click();
+        if (gesture === "grip") await page.getByRole("button", { name: "Move graph overview" }).click();
+        else await dragEmptyCanvas(page);
+        await page.keyboard.press("Control+w");
+        await expect(dockTab(page, GRAPH)).toHaveCount(0);
+        await expect(dockTab(page, "Disassembly")).toHaveClass(/dock-tab-active/);
+        await goToWindow(page, GRAPH);
+        await expect(block(page, entry)).toBeVisible(POLL);
+        if (gesture === "grip" && !await page.locator(ASM_PANEL).isVisible()) await splitGraph(page);
+      }
       await closeWindow(page, "Disassembly");
       await activateGraphEdge(page);
-      expect(va((await getPcAddress(page, sessionId))!)).toBe(stepped);
+      await expect(dockTab(page, "Disassembly")).toHaveCount(0);
+      expect(await pausedLocation(page, sessionId)).toEqual(stepLocation);
       await continueSession(page, sessionId);
       await waitForStatus(page, sessionId, "Running");
       await expect(page.locator(pcRows)).toHaveCount(0, POLL);
+      await expect(page.locator('[data-graph-row][data-stop="true"]')).toHaveCount(0);
       await expect(block(page, entry)).toBeVisible();
       let fresh = "";
       await withHeldLayout(page, entry, async () => {
@@ -166,9 +259,16 @@ test.describe("Disassembly Graph", () => {
         await expect(page.getByText("Disassembly Graph unavailable", { exact: true })).toBeVisible(POLL);
         await expect(page.locator("[data-graph-block], [data-graph-overview]")).toHaveCount(0, POLL);
         await invoke(page, "start_debug_session", { sessionId });
-        await waitForPauseOn(page, sessionId, "InitialBreakpoint");
-        const state = await invoke(page, "get_debug_session", { sessionId });
-        fresh = va(contextPc(state.current_event.context) ?? state.current_event.address);
+        const restarted = await waitForPauseOn(page, sessionId, "InitialBreakpoint");
+        const { stop, pc } = await pausedLocation(page, sessionId);
+        expect(stop).toBe(va(restarted.address));
+        fresh = pc;
+        // A program's own INT3 can report a stop site one instruction behind
+        // the resume PC. Both rows matter, but only the latter is current PC.
+        if (stop && stop !== pc) {
+          await expect(graphRow(page, stop)).toHaveAttribute("data-stop", "true", POLL);
+          await expect(page.locator(`[data-graph-row="${stop}"][data-pc]`)).toHaveCount(0);
+        }
         await expect(page.locator(pcRows)).toHaveAttribute("data-graph-row", fresh, POLL);
       });
       await expect(page.locator(pcRows)).toHaveAttribute("data-graph-row", fresh, POLL);
@@ -199,6 +299,7 @@ test.describe("Disassembly Graph", () => {
       await checkOverviewReplacement(page, entry, marker);
       await closeWindow(page, "Disassembly");
       await activateGraphEdge(page);
+      await expect(dockTab(page, "Disassembly")).toHaveCount(0);
 
       // Open a second document at a disjoint VA range, then switch back.
       // Neither cached rc-dock content nor a late layout may change ownership.

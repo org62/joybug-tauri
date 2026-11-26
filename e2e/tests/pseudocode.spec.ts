@@ -11,6 +11,7 @@ import {
   continueSession,
   setArmedBreakpoint,
   stepAndWaitForNewPc,
+  getPcAddress,
 } from "../helpers/wait-helpers";
 import { FN_DISASM_EVENT, installEventCapture, listFunction } from "../helpers/event-helpers";
 import {
@@ -121,7 +122,7 @@ test.describe("Pseudocode", () => {
       // in memory is no longer what the file holds, the view says so.
       const differs = page.getByTestId("pseudocode-memory-differs");
       await expect(differs).toHaveCount(0);
-      const pc = (await invoke(page, "get_debug_session", { sessionId })).current_event.address as number;
+      const pc = (await getPcAddress(page, sessionId))!;
       const listing = await listFunction(page, sessionId, pc);
       const last = listing.instructions[listing.instructions.length - 1];
       await invoke(page, "request_memory_write", {

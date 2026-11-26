@@ -3,6 +3,15 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Make a route traceable through a shared destination. Keep the wide hit area
+   invisible: pointer and keyboard focus emphasize the painted line, not the hit box. */
+.graph-edges:has(g:hover, :focus-visible) > g:not(:hover):not(:focus-within) {
+  opacity: 0.4;
+}
+.graph-edges > g:is(:hover, :has(:focus-visible)) .graph-edge-line {
+  stroke-width: 3;
+}
+
 .logo.vite:hover {
   filter: drop-shadow(0 0 2em #747bff);
 }

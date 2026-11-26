@@ -86,6 +86,8 @@ export interface DebugSession {
   etw: EtwConfig | null;
   status: SessionStatus;
   current_event: DebugEventInfo | null;
+  /** Reported code address of the stop; not necessarily an instruction boundary or the resume PC. */
+  stop_address: string | null;
   /** Thread the user switched to while paused (null = event thread). */
   selected_thread_id?: number | null;
   /** The process's initial thread — the one that runs the image entry point.
@@ -143,6 +145,13 @@ export interface DebugEventInfo {
   exception_first_chance?: boolean;
   /** Present on `Exception` events. */
   exception?: ExceptionDetail;
+}
+
+/** The event site belongs to the thread that stopped. Switching threads keeps
+ * the new thread's resume register but drops the other thread's stop marker. */
+export interface PauseLocation {
+  pc: bigint | null;
+  stop: bigint | null;
 }
 
 export interface Module {
@@ -242,10 +251,12 @@ export interface SessionContextData {
   /** Null until this process can serve graph requests; never reused on restart. */
   graphScope: string | null;
   graphTarget: DisassemblyGraphTarget;
-  graphPc: bigint | null;
+  pauseLocation: PauseLocation | null;
   modules: Module[];
   threads: Thread[];
   symbolStatuses: ModuleSymbolStatus[];
+  /** Usable symbol table identity by canonical module base (status, count, debug file). */
+  symbolStates: ReadonlyMap<string, string>;
   /** Identity of the set of modules with loaded symbols; changes when background
    * symbol loading completes so views can refresh symbol-derived data. */
   symbolsRefreshKey: string;

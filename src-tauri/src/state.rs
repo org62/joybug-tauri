@@ -311,6 +311,10 @@ pub struct DebugSessionUI {
     pub etw: Option<EtwConfig>,
     pub status: SessionStatusUI,
     pub current_event: Option<DebugEventInfo>,
+    /// Reported code address of the event, not the selected thread's resume PC.
+    /// Windows' raw ExceptionAddress can be an interior byte (x86 `CD 03`);
+    /// never infer a different row, or use a watchpoint's data address here.
+    pub stop_address: Option<String>,
     /// Thread the user explicitly switched to (WinDbg `~Ns`); `None` = the
     /// event thread. Reset on every new debug event.
     pub selected_thread_id: Option<u32>,
@@ -849,6 +853,25 @@ impl SessionStateUI {
             sandbox: self.sandbox.clone(),
             etw: self.etw.clone(),
             status: self.status.clone(),
+            stop_address: match (&self.status, self.current_event.as_ref()) {
+                (SessionStatusUI::Paused, Some(event)) => {
+                    use joybug_core::protocol_io::DebugEvent;
+                    match event {
+                        DebugEvent::Breakpoint { address, .. }
+                        | DebugEvent::InitialBreakpoint { address, .. }
+                        | DebugEvent::SingleShotBreakpoint { address, .. }
+                        | DebugEvent::Exception { address, .. }
+                        | DebugEvent::StepComplete { address, .. }
+                        | DebugEvent::HardwareBreakpoint {
+                            address,
+                            bp_type: joybug_core::protocol::HardwareBreakpointType::Execute,
+                            ..
+                        } => Some(format!("0x{address:x}")),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
             current_event: self.current_event.as_ref().map(|event| {
                 let mut info = crate::events::debug_event_to_info(event);
                 info.context = self.current_context.clone();

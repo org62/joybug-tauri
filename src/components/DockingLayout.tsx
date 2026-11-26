@@ -35,8 +35,9 @@ const DockingLayoutComponent = React.forwardRef<DockingLayoutRef, DockingLayoutP
     const { resolvedTheme } = useTheme();
     const docking = useDocking({ ...config, onTabsChanged });
 
-    // Track focused panel via mousedown on the dock container
-    const handleMouseDown = React.useCallback((e: React.MouseEvent) => {
+    // Capture the physical press before a pane claims it for a drag. Cancelling
+    // pointerdown suppresses mousedown, but must not leave Ctrl+W on the old pane.
+    const handlePointerDown = React.useCallback((e: React.PointerEvent) => {
       docking.setFocusedPanelByElement(e.target as HTMLElement);
     }, [docking.setFocusedPanelByElement]);
 
@@ -112,7 +113,7 @@ const DockingLayoutComponent = React.forwardRef<DockingLayoutRef, DockingLayoutP
     );
 
     return (
-      <div className={className} style={style} onMouseDown={handleMouseDown}>
+      <div className={className} style={style} onPointerDownCapture={handlePointerDown}>
         {children}
         <DockLayout
           key={resolvedTheme}

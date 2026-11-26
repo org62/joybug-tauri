@@ -5,6 +5,7 @@ import {
   invoke,
   debuggeeArch,
   pcRegister,
+  fixtureExe,
   rowAddress,
 } from "../helpers/session-helpers";
 import {
@@ -16,10 +17,12 @@ import {
   continueSession,
   pauseMidFunction,
   getPcAddress,
+  waitForSymbolVa,
 } from "../helpers/wait-helpers";
 import {
   installEventCapture,
   getCapturedEvents,
+  waitForCapturedEvent,
 } from "../helpers/event-helpers";
 import { ASM_PANEL, ASM_ROW, PC_ROW, SELECTED_ROW, ASM_LABEL_ROW, ASM_INVALID_ROW } from "../helpers/selectors";
 import { INITIAL_BP_MODULE } from "../helpers/launch-commands";
@@ -137,7 +140,7 @@ test.describe("Disassembly View", () => {
     try {
       const sessionId = await createAndStartSession(page, "Disasm Stale");
       await waitForPaused(page, sessionId);
-      // The assertion below needs the PC away from the function head.
+      // The replacement needs a real instruction before its stop-site anchor.
       await pauseMidFunction(page, sessionId);
       await waitForDisassemblyLoaded(page, ASM_PANEL);
 
@@ -154,17 +157,19 @@ test.describe("Disassembly View", () => {
       const pcRow = page.locator(`${PC_ROW}[data-address="${pcVa}"]`);
       await expect(pcRow).toBeVisible();
 
-      // Get a full replacement through the view so its pending request is real.
-      // Identify the predecessor in the replacement itself: the orphaned
-      // forward chunk starts at the PC and cannot contain that instruction.
+      // Refresh the default listing at its stop site. The register PC can
+      // already be one instruction past this address (a program-owned INT3).
+      const { stop_address } = await invoke(page, "get_debug_session", { sessionId });
+      if (stop_address == null) throw new Error("Expected an instruction stop site");
+      const anchor = Number(BigInt(stop_address)), anchorVa = rowAddress(anchor);
       await page.locator(`${ASM_PANEL} button[title="Refresh"]`).click();
       let predecessor = "";
       await expect(async () => {
         const events = await getCapturedEvents(page, "function-disassembly-updated");
-        const listing = events.find((e) => e.session_id === sessionId && e.address === pc);
-        const pcIndex = listing?.instructions.findIndex((i: { address: string }) => i.address === pcVa) ?? -1;
-        expect(pcIndex).toBeGreaterThan(0);
-        predecessor = listing.instructions[pcIndex - 1].address;
+        const listing = events.find((e) => e.session_id === sessionId && e.address === anchor);
+        const index = listing?.instructions.findIndex((i: { address: string }) => i.address === anchorVa) ?? -1;
+        expect(index).toBeGreaterThan(0);
+        predecessor = listing.instructions[index - 1].address;
       }).toPass({ timeout: 10_000, intervals: [50, 100] });
       const predecessorRow = page.locator(`${ASM_ROW}[data-address="${predecessor}"]`);
       await expect(predecessorRow).toBeVisible();
@@ -173,20 +178,21 @@ test.describe("Disassembly View", () => {
       // automatic forward seed at the same address.
       await invoke(page, "plugin:event|emit", {
         event: "disassembly-updated",
-        payload: { session_id: sessionId, address: pc, instructions: [
-          { address: pcVa, bytes: "90", mnemonic: "stalechunk", op_str: "", is_jump: false, is_call: false, is_ret: false, jump_target: null },
+        payload: { session_id: sessionId, address: anchor, instructions: [
+          { address: anchorVa, bytes: "90", mnemonic: "stalechunk", op_str: "", is_jump: false, is_call: false, is_ret: false, jump_target: null },
         ] },
       });
 
       await expect(async () => {
         const events = await getCapturedEvents(page, "disassembly-updated");
         expect(events.some((e) =>
-          e.session_id === sessionId && e.address === pc && !e.request_id &&
-          e.instructions[0]?.address === pcVa && e.instructions[0]?.mnemonic === "stalechunk",
+          e.session_id === sessionId && e.address === anchor && !e.request_id &&
+          e.instructions[0]?.address === anchorVa && e.instructions[0]?.mnemonic === "stalechunk",
         )).toBe(true);
       }).toPass({ timeout: 10_000, intervals: [50, 100] });
 
-      // Neither the PC nor its predecessor should have been displaced.
+      // Preserve both the register PC marker and the predecessor that the
+      // same-address orphan could not have supplied.
       await expect(pcRow).toBeVisible();
       await expect(predecessorRow).toBeVisible();
       await expect(page.getByText("stalechunk")).toHaveCount(0);
@@ -368,32 +374,34 @@ test.describe("Disassembly View", () => {
 
   test("persistent jump routes support row hover, lane picking and two-way navigation", async ({ tauriPage: page }) => {
     await configureMinimalStopSettings(page);
-    const sessionId = await createAndStartSession(page, "Disasm Jump Hover");
+    const sessionId = await createAndStartSession(page, "Disasm Jump Hover", `"${fixtureExe("echo_c")}"`);
     try {
       await waitForPaused(page, sessionId);
       await waitForDisassemblyLoaded(page, ASM_PANEL);
-      const pc = (await getPcAddress(page, sessionId))!;
+      const base = Number(BigInt(await waitForSymbolVa(page, sessionId, "echo_c", "e2e_text_padding")) + 0x80n);
       const arm = await debuggeeArch(page, sessionId) === "Arm64";
-      // Never executed. A reciprocal pair spans a nop. Two more branches share
-      // a normal destination; the two off-list stubs point in opposite directions.
-      await invoke(page, "request_memory_write", {
-        sessionId, address: pc, data: arm
-          ? [
-            0x02, 0, 0, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17,
-            0x03, 0, 0, 0x14, 0x02, 0, 0, 0x14, 0, 0, 0x04, 0x14, 0x1f, 0x20, 0x03, 0xd5,
-            0, 0, 0xfc, 0x17, 0xff, 0xff, 0xff, 0x17,
-          ]
-          : [0xeb, 1, 0x90, 0xeb, 0xfb, 0xeb, 7, 0xeb, 5, 0xe9, 0, 0, 0x10, 0, 0x90, 0xe9, 0, 0, 0xf0, 0xff, 0xeb, 0xf9],
-      });
-      const first = rowAddress(pc);
-      const nop = rowAddress(pc + (arm ? 4 : 2));
-      const last = rowAddress(pc + (arm ? 8 : 3));
-      const farther = rowAddress(pc + (arm ? 12 : 5));
-      const nearer = rowAddress(pc + (arm ? 16 : 7));
-      const stub = rowAddress(pc + (arm ? 20 : 9));
-      const destination = rowAddress(pc + (arm ? 24 : 14));
-      const upStub = rowAddress(pc + (arm ? 28 : 15));
-      const intoStub = rowAddress(pc + (arm ? 32 : 20));
+      // Isolated in fixture-owned nop padding: no instructions outside this
+      // diagram can branch to its nominally unreferenced nop. Never executed.
+      const data = arm ? [
+        0x02, 0, 0, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xfe, 0xff, 0xff, 0x17,
+        0x03, 0, 0, 0x14, 0x02, 0, 0, 0x14, 0, 0, 0x04, 0x14, 0x1f, 0x20, 0x03, 0xd5,
+        0, 0, 0xfc, 0x17, 0xff, 0xff, 0xff, 0x17,
+      ] : [0xeb, 1, 0x90, 0xeb, 0xfb, 0xeb, 7, 0xeb, 5, 0xe9, 0, 0, 0x10, 0, 0x90, 0xe9, 0, 0, 0xf0, 0xff, 0xeb, 0xf9];
+      await installEventCapture(page, ["memory-write-result"]);
+      await invoke(page, "request_memory_write", { sessionId, address: base, data });
+      const written = await waitForCapturedEvent(page, "memory-write-result",
+        e => e.session_id === sessionId && e.address === base);
+      expect(written.success).toBe(true);
+      expect(written.bytes_written).toBe(data.length);
+      const first = rowAddress(base);
+      const nop = rowAddress(base + (arm ? 4 : 2));
+      const last = rowAddress(base + (arm ? 8 : 3));
+      const farther = rowAddress(base + (arm ? 12 : 5));
+      const nearer = rowAddress(base + (arm ? 16 : 7));
+      const stub = rowAddress(base + (arm ? 20 : 9));
+      const destination = rowAddress(base + (arm ? 24 : 14));
+      const upStub = rowAddress(base + (arm ? 28 : 15));
+      const intoStub = rowAddress(base + (arm ? 32 : 20));
       const input = page.locator(`${ASM_PANEL} input`).first();
       await input.fill(first);
       await input.press("Enter");
@@ -403,7 +411,7 @@ test.describe("Disassembly View", () => {
       await expect(forward).toBeVisible();
       await expect(backward).toBeVisible();
       await expect(row(nop)).toContainText("nop");
-      await expectAssemblyContext(page, BigInt(pc), { highlight: "selected" });
+      await expectAssemblyContext(page, BigInt(base), { highlight: "selected" });
 
       const panel = page.locator(ASM_PANEL);
       const bytes = panel.getByText("Bytes", { exact: true });
@@ -651,9 +659,7 @@ test.describe("Disassembly View", () => {
       const expectLandedAt = (address: string) =>
         expect(landedRow).toHaveAttribute("data-address", address, { timeout: 10_000 });
 
-      // Establish the baseline through the goto box too, rather than off the
-      // PC-highlighted row: the highlight tracks the debug event's address,
-      // which need not be the row the `pc` register expression resolves to.
+      // Establish the baseline with the same Go To command that evaluates the expressions.
       await goto(pc);
       const atPc = await rowAddress(landedRow);
 

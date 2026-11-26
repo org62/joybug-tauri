@@ -22,6 +22,7 @@ export interface SceneEdge extends GraphEdge {
   path: string;
   head: ElkPoint;
   tail: ElkPoint;
+  label?: { text: string; x: number; y: number };
 }
 
 export interface GraphScene {
@@ -86,15 +87,18 @@ export async function layoutGraph(
   if (!ctx) throw new Error("Cannot measure graph instructions");
   ctx.font = font;
   const advance = ctx.measureText("0").width;
+  const entry = BigInt(graph.start);
   const blocks = new Map<string, SceneBlock>();
   // The backend emits basic blocks in canonical decode order (ascending VA).
   for (const block of graph.blocks) {
-    const title = format(block.start);
+    const offset = BigInt(block.start) - entry;
+    const title = offset === 0n ? `Entry · ${graph.name ?? format(block.start)}` : `Block +0x${offset.toString(16)}`;
     let textWidth = ctx.measureText(title).width;
     const addresses = block.instructions.map(({ address, mnemonic, op_str }) => {
-      const label = format(address);
-      // Capstone emits ASCII, and the row uses the measured monospace face.
-      textWidth = Math.max(textWidth, (label.length + 2 + mnemonic.length + 1 + op_str.length) * advance);
+      const label = format(address).replace(/^0x0+(?=[\da-f])/i, "0x");
+      // Most operands are ASCII in a monospace face. Measure the exception, not every row.
+      const operandWidth = /[^\x20-\x7e]/.test(op_str) ? ctx.measureText(op_str).width : op_str.length * advance;
+      textWidth = Math.max(textWidth, (label.length + 2 + mnemonic.length + 1) * advance + operandWidth);
       return label;
     });
     for (const exit of block.exits) textWidth = Math.max(textWidth, ctx.measureText(exit).width);
@@ -109,9 +113,22 @@ export async function layoutGraph(
       "elk.algorithm": "layered", "elk.direction": "DOWN", "elk.edgeRouting": "ORTHOGONAL",
       "elk.padding": "[top=24,left=24,bottom=24,right=24]",
       "elk.layered.spacing.nodeNodeBetweenLayers": "44", "elk.spacing.nodeNode": "32",
+      "elk.separateConnectedComponents": "false",
     },
-    children: Array.from(blocks, ([id, { width, height }]) => ({ id, width, height })),
-    edges: graph.edges.map(({ source, target }, index) => ({ id: String(index), sources: [source], targets: [target] })),
+    children: Array.from(blocks, ([id, { width, height }]) => ({
+      id, width, height,
+      ...(id === graph.start && { layoutOptions: { "elk.layered.layering.layerConstraint": "FIRST_SEPARATE" } }),
+    })),
+    edges: graph.edges.map(({ source, target, kind }, index) => {
+      // Reserve space at the branch, rather than painting over an arbitrary bend.
+      const text = kind === "taken" ? "taken" : kind === "fallthrough" ? "fall through"
+        : kind === "resume" ? "resume if handled" : "";
+      return {
+        id: String(index), sources: [source], targets: [target],
+        labels: text ? [{ text, width: Math.ceil(ctx.measureText(text).width), height: DATA_ROW_HEIGHT,
+          layoutOptions: { "elk.edgeLabels.placement": "TAIL" } }] : [],
+      };
+    }),
   };
   const result = await worker.layout(diagram);
   if (!result.width || !result.height) throw new Error("Graph layout has no extent");
@@ -121,12 +138,14 @@ export async function layoutGraph(
     node.x = x;
     node.y = y;
   }
-  const edges = (result.edges ?? []).map(({ id, sections }): SceneEdge => {
+  const edges = (result.edges ?? []).map(({ id, sections, labels }): SceneEdge => {
     // A binary edge between two nodes of the same parent has one section.
     if (sections?.length !== 1) throw new Error("Graph layout has an unrouted edge");
     const { startPoint: tail, endPoint: head, bendPoints = [] } = sections[0];
     const path = `M ${tail.x} ${tail.y}` + [...bendPoints, head].map(p => ` L ${p.x} ${p.y}`).join("");
-    return { ...graph.edges[Number(id)], path, head, tail };
+    const l = labels?.[0];
+    const label = l?.text && l.x != null && l.y != null ? { text: l.text, x: l.x, y: l.y } : undefined;
+    return { ...graph.edges[Number(id)], path, head, tail, label };
   });
   return { graph, blocks, rows, edges, width: result.width, height: result.height };
 }

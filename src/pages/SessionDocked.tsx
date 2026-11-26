@@ -71,13 +71,14 @@ export default function SessionDocked() {
   const {
     session,
     processGeneration,
-    lastPausedPc,
+    lastPause,
     displayStatus,
     isLoading,
     busyAction,
     modules,
     threads,
     symbolStatuses,
+    symbolStates,
     symbolsRefreshKey,
     lineTablesReadyKey,
     loadModules,
@@ -301,14 +302,18 @@ export default function SessionDocked() {
   const isRunOnlySandbox = !!session?.sandbox && !session.sandbox.debug;
   // Memory/enumeration ops work over OOB whenever a process is available: paused,
   // running (invasive), or a non-invasive Open session. They never need a pause.
-  const canUseMemoryOps = isProcessAvailable(displayStatus) && !isRunOnlySandbox;
+  // The first snapshot on route re-entry may already be Paused while its
+  // debounced display status still says Stopped. The actual process owns
+  // scoped views and their pending navigation, not the status badge.
+  const canUseMemoryOps = isProcessAvailable(session?.status) && !isRunOnlySandbox;
   const processId = session?.current_event?.process_id;
-  const graphScope = session && session.id === sessionId && canUseMemoryOps && isProcessAvailable(session.status)
+  const graphScope = session && session.id === sessionId && canUseMemoryOps
     ? `session:${session.id}:${processGeneration}` : null;
-  const graphPc = graphScope && isPausedSession(session?.status) && session?.current_event?.context ? lastPausedPc : null;
-  // A different stop PC supersedes a deliberate listing choice. Resume, a
-  // repeated pause at the same PC, or a dock tab remount preserves that choice.
-  const graphTarget = useMemo(() => new DisassemblyGraphTarget(lastPausedPc), [graphScope, lastPausedPc]);
+  const pauseLocation = graphScope && isPausedSession(session?.status) ? lastPause : null;
+  // A partial graph decodes forward. Start at the stopping instruction so a
+  // program-owned INT3 includes the trap as well as its resume successor.
+  const pauseAnchor = lastPause?.stop ?? lastPause?.pc ?? null;
+  const graphTarget = useMemo(() => new DisassemblyGraphTarget(pauseAnchor), [graphScope, pauseAnchor]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -630,10 +635,11 @@ export default function SessionDocked() {
     processId,
     graphScope,
     graphTarget,
-    graphPc,
+    pauseLocation,
     modules,
     threads,
     symbolStatuses,
+    symbolStates,
     symbolsRefreshKey,
     lineTablesReadyKey,
     // Passed through unwrapped: views depend on these in effects, and the
@@ -655,7 +661,7 @@ export default function SessionDocked() {
     onNavigateToSource: handleNavigateToSource,
     onNavigateToType: handleNavigateToType,
     onFindAccesses: handleFindAccesses,
-  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, graphPc, modules, threads, symbolStatuses, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
+  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, pauseLocation, modules, threads, symbolStatuses, symbolStates, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
   
   // Static tab content - components will update via context.
   // Typed against the registry, so adding a tab to SESSION_TAB_DEFS without

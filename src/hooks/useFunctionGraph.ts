@@ -5,7 +5,8 @@ import { formatTauriError } from "@/lib/sessionHelpers";
 
 type Failure = { status: "failed"; reason: string };
 type GraphDisplay = { status: "ready"; scene: GraphScene } | Exclude<FunctionGraphResult, FunctionGraph> | Failure;
-type Demand = { address: string; inputs: object; load: GraphLoader; format: AddressFormatter; viewport: HTMLDivElement };
+type Demand = { address: string; inputs: object; annotationRevision?: string | number; symbolStates?: ReadonlyMap<string, string>;
+  load: GraphLoader; format: AddressFormatter; viewport: HTMLDivElement };
 type Request = Demand & { sequence: number };
 interface Source {
   request: Request;
@@ -15,14 +16,23 @@ interface Source {
 
 /** A newer address may reuse in-flight work, but never across a byte revision. Known
  * bounds also own interior/gap addresses; only exact rows will be highlighted. */
-function serves(source: Source, next: Request): boolean {
+function covers(source: Source, next: Request): boolean {
   if (next.inputs !== source.request.inputs) return false;
-  if (next.sequence === source.request.sequence || next.address === source.request.address) return true;
+  if (next.address === source.request.address) return true;
   const g = source.result;
   if (g.status !== "ok") return false;
   if (g.end == null) return source.rows.has(next.address);
   const va = BigInt(next.address);
   return va >= BigInt(g.start) && va < BigInt(g.end);
+}
+
+function serves(source: Source, next: Request): boolean {
+  if (!covers(source, next) || source.request.annotationRevision !== next.annotationRevision) return false;
+  // Entry names and operands may depend on different modules. Compare the
+  // state at request time even when a PDB landed during decoding/layout.
+  const before = source.request.symbolStates;
+  return before === next.symbolStates || source.result.status !== "ok" ||
+    !source.result.symbol_modules.some(base => before?.get(base) !== next.symbolStates?.get(base));
 }
 
 /** One view (one process/document generation), one in-flight decode/layout pipeline,
@@ -31,7 +41,7 @@ class GraphRequests {
   private sequence = 0;
   private latest: Request | null = null;
   private source: Source | null = null;
-  private layout: { format: AddressFormatter; display: GraphDisplay } | null = null;
+  private layout: { source: Source; format: AddressFormatter; display: GraphDisplay } | null = null;
   private worker: LayoutWorker | null = null;
   private busy = false;
   private disposed = false;
@@ -44,8 +54,12 @@ class GraphRequests {
   }
 
   reconcile() {
+    // Only annotations can be stale on the kept scene. An unrelated address,
+    // byte revision, or change of address formatter must not display that scene.
     const display = this.resolved();
-    this.publish(display);
+    const cached = this.layout, next = this.latest;
+    this.publish(display ?? (next && cached?.display.status === "ready" && cached.format === next.format &&
+      covers(cached.source, next) ? cached.display : null));
     if (this.latest && !display && !this.busy && this.viewportVisible()) void this.drain();
   }
 
@@ -57,7 +71,7 @@ class GraphRequests {
   private resolved(): GraphDisplay | null {
     if (!this.latest || !this.source || !serves(this.source, this.latest)) return null;
     if (this.source.result.status !== "ok") return this.source.result;
-    return this.layout?.format === this.latest.format ? this.layout.display : null;
+    return this.layout?.source === this.source && this.layout.format === this.latest.format ? this.layout.display : null;
   }
 
   private async drain() {
@@ -67,20 +81,24 @@ class GraphRequests {
         const request = this.latest;
         if (!this.source || !serves(this.source, request)) {
           let result: Source["result"];
-          try { result = await request.load(request.address); }
+          // An unbounded graph starts at the requested address. Refresh names
+          // from its original entry, not halfway through the selected block.
+          const address = this.source?.result.status === "ok" && covers(this.source, request) ? this.source.result.start : request.address;
+          const readRequest = address === request.address ? request : { ...request, address };
+          try { result = await request.load(address); }
           catch (error) { result = { status: "failed", reason: formatTauriError(error) }; }
           if (this.disposed) return;
-          const source = { request, result, rows: result.status === "ok" ? indexGraphRows(result) : new Map<string, GraphRowLocation>() };
-          if (this.latest && !serves(source, this.latest)) continue;
+          const source = { request: readRequest, result, rows: result.status === "ok" ? indexGraphRows(result) : new Map<string, GraphRowLocation>() };
+          if (this.latest && this.latest.sequence !== request.sequence && !serves(source, this.latest)) continue;
           this.source = source;
-          this.layout = null;
+          if (result.status !== "ok" || (this.layout && !covers(this.layout.source, request))) this.layout = null;
           continue; // Reconcile the newest address before starting the worker.
         }
         const source = this.source;
         if (source.result.status !== "ok") break;
+        const stillWanted = () => !!this.latest && serves(source, this.latest)
+          && this.latest.format === request.format && this.viewportVisible();
         try {
-          const stillWanted = () => !!this.latest && serves(source, this.latest)
-            && this.latest.format === request.format && this.viewportVisible();
           if (!this.worker || this.worker.closed) {
             const worker = await createLayoutWorker();
             if (this.disposed) { worker.dispose(); return; }
@@ -88,10 +106,11 @@ class GraphRequests {
             if (!stillWanted()) continue;
           }
           const scene = await layoutGraph(this.worker, source.result, source.rows, request.format, request.viewport, stillWanted);
-          if (!scene) continue;
-          this.layout = { format: request.format, display: { status: "ready", scene } };
+          if (!scene || !stillWanted()) continue;
+          this.layout = { source, format: request.format, display: { status: "ready", scene } };
         } catch (error) {
-          this.layout = { format: request.format, display: { status: "failed", reason: formatTauriError(error) } };
+          if (!stillWanted()) continue;
+          this.layout = { source, format: request.format, display: { status: "failed", reason: formatTauriError(error) } };
         }
         // Publishing below requires both the latest demand and its formatter to match.
       }
@@ -108,7 +127,8 @@ class GraphRequests {
 
 export function useFunctionGraph(
   address: string | null, revision: number | string, format: AddressFormatter, load: GraphLoader,
-  viewport: HTMLDivElement | null, visible: boolean,
+  viewport: HTMLDivElement | null, visible: boolean, symbolStates?: ReadonlyMap<string, string>,
+  annotationRevision?: string | number,
 ) {
   const [refresh, setRefresh] = useState(0);
   const inputs = useMemo(() => ({ revision, refresh }), [revision, refresh]);
@@ -123,8 +143,8 @@ export function useFunctionGraph(
   }, []);
   useLayoutEffect(() => {
     owner.current?.request(address && viewport && visible
-      ? { address, inputs, format, viewport, load: loadRef.current } : null);
-  }, [address, inputs, format, viewport, visible]);
+      ? { address, inputs, annotationRevision, symbolStates, format, viewport, load: loadRef.current } : null);
+  }, [address, inputs, annotationRevision, symbolStates, format, viewport, visible]);
   useLayoutEffect(() => {
     if (!viewport || !visible) return;
     // A zero-size scroll viewport can suspend dispatch before the outer dock's visibility
