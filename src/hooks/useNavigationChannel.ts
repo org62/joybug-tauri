@@ -22,6 +22,8 @@ export function useNavigationChannel<T = string>(
   /** On shared channels, claim only matching payloads (consumeIf) — without it
    *  the first subscriber to run would eat every payload. */
   match?: (payload: T) => boolean,
+  /** Leave the payload pending until this consumer can act on it. */
+  enabled = true,
 ) {
   const onNavigateRef = useRef(onNavigate);
   onNavigateRef.current = onNavigate;
@@ -33,10 +35,11 @@ export function useNavigationChannel<T = string>(
 
   // Consume pending address on mount or when a new request arrives
   useEffect(() => {
+    if (!enabled) return;
     const m = matchRef.current;
     const pending = m ? channel.consumeIf(m) : channel.consume();
     if (pending !== null) {
       onNavigateRef.current(pending);
     }
-  }, [channel, version]);
+  }, [channel, version, enabled]);
 }

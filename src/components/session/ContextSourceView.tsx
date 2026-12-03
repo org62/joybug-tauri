@@ -27,7 +27,7 @@ export const ContextSourceView = () => {
       address={address}
       symbolsRefreshKey={refreshKey}
       breakpointAddresses={breakpointAddresses}
-      onToggleBreakpoint={toggleBreakpoint}
+      onToggleBreakpoint={sessionData.session?.linux_guest ? undefined : toggleBreakpoint}
       onNavigateToDisassembly={sessionData.onNavigateToDisassembly}
     />
   );

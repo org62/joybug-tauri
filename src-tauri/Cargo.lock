@@ -2359,6 +2359,8 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
+ "flate2",
+ "fs4",
  "joybug-core",
  "md-5",
  "reqwest",
@@ -2372,6 +2374,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-window-state",
+ "tempfile",
  "thiserror 2.0.12",
  "tiny_http",
  "tokio",

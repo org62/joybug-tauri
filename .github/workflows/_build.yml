@@ -19,12 +19,47 @@ on:
         type: number
         required: false
         default: 14
+      test-linux-desktop:
+        description: Run the Linux desktop verification too (CI)
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  linux-guest-helper:
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Install native build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config clang libclang-dev python3-dev
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: external/joybug-core
+    - name: Build and verify Linux x64 helper
+      env:
+        # Keystone's bundled LLVM needs the distribution CMake 3, not a
+        # runner-image CMake 4 that may be earlier on PATH.
+        CMAKE: /usr/bin/cmake
+      run: bash scripts/package-linux-guest.sh "$RUNNER_TEMP/linux-guest"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: linux-guest-helper
+        path: ${{ runner.temp }}/linux-guest/
+        retention-days: 1
+        if-no-files-found: error
+
   build-and-test:
+    needs: linux-guest-helper
+    env:
+      # Cargo runs build.rs in src-tauri. On ARM64 there is no guest helper.
+      JOYBUG_LINUX_GUEST_PAYLOAD: ${{ matrix.arch == 'X64' && 'target/linux-guest/jlua.gz' || '' }}
     strategy:
       # Both arches always report; one failing arch shouldn't mask the other.
       fail-fast: false
@@ -38,6 +73,12 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
+
+    - uses: actions/download-artifact@v4
+      if: matrix.arch == 'X64'
+      with:
+        name: linux-guest-helper
+        path: src-tauri/target/linux-guest
 
     # The git tag is the only source of truth for the version. tauri.conf.json
     # carries a 0.0.0 placeholder in the repo and is stamped here, before the
@@ -129,5 +170,83 @@ jobs:
       if: ${{ !cancelled() }}
       with:
         name: e2e-results-${{ matrix.arch }}
+        path: e2e/results/
+        retention-days: 14
+
+  # Self-hosted Linux x64 job: core + app build and tests, then the E2E suite against
+  # the app's real WebKitGTK webview through tauri-driver (see the "E2E on
+  # Linux" section of CLAUDE.md). Debug build on purpose: the frontend comes
+  # from the Vite dev server, and a release build would double the job.
+  linux:
+    if: inputs.test-linux-desktop
+    needs: linux-guest-helper
+    env:
+      JOYBUG_LINUX_GUEST_PAYLOAD: target/linux-guest/jlua.gz
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Install system packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev \
+          libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+          build-essential cmake pkg-config clang libclang-dev python3-dev xvfb
+        # WebKitWebDriver: `webkit2gtk-driver` up to 24.04, `webkitgtk-webdriver` from 26.04.
+        sudo apt-get install -y --no-install-recommends webkit2gtk-driver \
+          || sudo apt-get install -y --no-install-recommends webkitgtk-webdriver
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          src-tauri
+          external/joybug-core
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: linux-guest-helper
+        path: src-tauri/target/linux-guest
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+
+    - name: Install frontend dependencies
+      run: npm ci
+
+    - name: Lint frontend
+      run: npm run lint
+
+    - name: Core tests (unit + ptrace integration)
+      run: cargo test
+      working-directory: external/joybug-core
+
+    - name: Build app (debug)
+      run: cargo build
+      working-directory: src-tauri
+
+    - name: App unit tests
+      run: cargo test --lib
+      working-directory: src-tauri
+
+    - name: Install tauri-driver
+      uses: taiki-e/cache-cargo-install-action@v2
+      with:
+        tool: tauri-driver
+
+    - name: Run E2E tests (tauri-driver, WebKitGTK)
+      run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+
+    - name: Upload E2E results
+      uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: e2e-results-linux
         path: e2e/results/
         retention-days: 14

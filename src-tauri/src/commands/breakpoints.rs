@@ -23,19 +23,9 @@ pub fn toggle_breakpoint(
     let address = super::parse_hex_u64(&address, "address")?;
     let single_shot = single_shot.unwrap_or(false);
 
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    match super::try_send_paused_command(&session_arc, UICommand::ToggleBreakpoint { address, single_shot }) {
-        Ok(()) => {
-            info!("Toggle breakpoint request sent for session {} at 0x{:X} (single_shot={})", session_id, address, single_shot);
-        }
-        Err(_) => {
-            super::with_oob_client(&session_arc, &session_id, &oob_pool, |oob, pid| {
-                process_toggle_breakpoint(oob, &Some(app_handle), pid, address, single_shot);
-            })?;
-            info!("OOB toggle breakpoint for session {} at 0x{:X} (single_shot={})", session_id, address, single_shot);
-        }
-    }
-    Ok(())
+    super::paused_or_oob(&session_id, &session_states, &oob_pool,
+        UICommand::ToggleBreakpoint { address, single_shot },
+        |oob, pid| process_toggle_breakpoint(oob, &Some(app_handle), pid, address, single_shot))
 }
 
 #[tauri::command]
@@ -53,19 +43,9 @@ pub fn set_breakpoints(
         .map(|a| super::parse_hex_u64(a, "address"))
         .collect::<Result<Vec<u64>>>()?;
 
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    match super::try_send_paused_command(&session_arc, UICommand::SetBreakpoints { addresses: addresses.clone(), group: group.clone(), single_shot }) {
-        Ok(()) => {
-            info!("Set breakpoints request sent for session {}, {} addresses", session_id, addresses.len());
-        }
-        Err(_) => {
-            super::with_oob_client(&session_arc, &session_id, &oob_pool, |oob, pid| {
-                process_set_breakpoints(oob, &Some(app_handle), pid, &addresses, group.clone(), single_shot);
-            })?;
-            info!("OOB set breakpoints for session {}, {} addresses", session_id, addresses.len());
-        }
-    }
-    Ok(())
+    super::paused_or_oob(&session_id, &session_states, &oob_pool,
+        UICommand::SetBreakpoints { addresses: addresses.clone(), group: group.clone(), single_shot },
+        |oob, pid| process_set_breakpoints(oob, &Some(app_handle), pid, &addresses, group, single_shot))
 }
 
 #[tauri::command]
@@ -78,10 +58,24 @@ pub fn add_module_breakpoint(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session = super::get_session_arc(&session_id, &session_states)?;
-    let target_os = module_breakpoints::target_windows(&session.lock().unwrap());
+    let target_os = {
+        let state = session.lock().unwrap();
+        if state.linux_guest.is_some() && !matches!(target, ModuleBreakpointTarget::Symbol { .. }) {
+            return Err(crate::error::Error::InvalidParameter("Guest breakpoints require an exact symbol name".into()));
+        }
+        module_breakpoints::target_windows(&state)
+    };
     let (module_name, target) = module_breakpoints::validate_request(&module_name, target, target_os)?;
     if !module_breakpoints::add_saved(&session, &app_handle, &module_name, &target) {
         return Ok(());
+    }
+    // Never race a live trap into a running guest. add_saved recorded the
+    // intent; the session loop reconciles it before the next resume.
+    {
+        let state = session.lock().unwrap();
+        if state.linux_guest.is_some() && !matches!(state.status, crate::state::SessionStatusUI::Paused) {
+            return Ok(());
+        }
     }
     let handle = Some(app_handle.clone());
     let command = UICommand::AddModuleBreakpoint {
@@ -193,19 +187,9 @@ pub fn set_hardware_breakpoint(
 ) -> Result<()> {
     let address = super::parse_hex_u64(&address, "address")?;
 
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    match super::try_send_paused_command(&session_arc, UICommand::SetHardwareBreakpoint { address, hw_type: hw_type.clone(), hw_size }) {
-        Ok(()) => {
-            info!("Set hardware breakpoint request sent for session {} at 0x{:X}", session_id, address);
-        }
-        Err(_) => {
-            super::with_oob_client(&session_arc, &session_id, &oob_pool, |oob, pid| {
-                process_set_hardware_breakpoint(oob, &Some(app_handle), pid, address, &hw_type, hw_size);
-            })?;
-            info!("OOB set hardware breakpoint for session {} at 0x{:X}", session_id, address);
-        }
-    }
-    Ok(())
+    super::paused_or_oob(&session_id, &session_states, &oob_pool,
+        UICommand::SetHardwareBreakpoint { address, hw_type: hw_type.clone(), hw_size },
+        |oob, pid| process_set_hardware_breakpoint(oob, &Some(app_handle), pid, address, &hw_type, hw_size))
 }
 
 #[tauri::command]

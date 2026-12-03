@@ -24,6 +24,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Radar, Search, AlertTriangle } from 'lucide-react';
+import { useTargetPlatform } from '@/contexts/SessionTarget';
 import { moduleBasename, isTargetLive } from '@/lib/sessionHelpers';
 
 interface CoverageRow extends CoverageFn {
@@ -103,6 +104,7 @@ function CustomListDialog({ open, initial, moduleLabel, onClose, onSave }: {
 
 export const ContextCodeExplorerView = () => {
   const sessionData = useSessionContext();
+  const { os } = useTargetPlatform();
   // Only rendered once a scan has results; the hook no-ops until then.
   const focusRef = usePanelFocus<HTMLInputElement>('code_explorer');
   const canUse = sessionData.canUseMemoryOps;
@@ -142,9 +144,9 @@ export const ContextCodeExplorerView = () => {
   const setSelectedModule = ce.setSelectedModule;
   useEffect(() => {
     if (ce.selectedModule || modules.length === 0) return;
-    const exe = modules.find((m) => m.name.toLowerCase().endsWith('.exe')) ?? modules[0];
+    const exe = (os === 'windows' && modules.find((m) => m.name.toLowerCase().endsWith('.exe'))) || modules[0];
     setSelectedModule(exe.name);
-  }, [modules, ce.selectedModule, setSelectedModule]);
+  }, [modules, ce.selectedModule, setSelectedModule, os]);
 
   // First-hit timestamp by execution order, so a row's delta is measured against
   // the function that actually ran before it — not against the row above it,

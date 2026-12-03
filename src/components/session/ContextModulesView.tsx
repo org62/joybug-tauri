@@ -17,10 +17,11 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useContextMenu } from '@/hooks/useContextMenu';
-import { moduleBasename, isProcessAvailable } from '@/lib/sessionHelpers';
+import { moduleBasename, isProcessAvailable, isPausedSession } from '@/lib/sessionHelpers';
 import { parseAddress } from '@/lib/hexUtils';
 import { imageTerms } from '@/lib/imageTerms';
-import { usePlatform } from '@/hooks/usePlatform';
+import { useTargetPlatform } from '@/contexts/SessionTarget';
+import { GuestPathDialog } from './GuestPathDialog';
 import { Layers, FileSymlink, RotateCcw, Loader2, Copy, Trash2 } from 'lucide-react';
 
 /** Pre-parsed quick-filter query, computed once per filter change (the list
@@ -72,7 +73,7 @@ interface PdbMismatchPrompt {
 }
 
 function SymbolStatusBadge({ status }: { status: ModuleSymbolStatus | undefined }) {
-  const terms = imageTerms(usePlatform().os);
+  const terms = imageTerms(useTargetPlatform().os);
   if (!status) return null;
   switch (status.status) {
     case 'loaded':
@@ -110,11 +111,17 @@ function SymbolStatusBadge({ status }: { status: ModuleSymbolStatus | undefined 
 }
 
 export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenModuleInfo }) => {
-  const terms = imageTerms(usePlatform().os);
+  const target = useTargetPlatform();
+  const terms = imageTerms(target.os);
   const sessionData = useSessionContext();
+  const [guestFile, setGuestFile] = useState<Module | null>(null);
+  const canChangeSymbols = !target.managed || isPausedSession(sessionData.session?.status);
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<Module>();
   const [mismatchPrompt, setMismatchPrompt] = useState<PdbMismatchPrompt | null>(null);
   const [filter, setFilter] = useState('');
+  useEffect(() => {
+    if (!canChangeSymbols) setGuestFile(null);
+  }, [canChangeSymbols]);
 
   // Load modules when component mounts or session changes
   useEffect(() => {
@@ -150,12 +157,16 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
   );
 
   const menuStatus = contextMenu ? statusByBase.get(contextMenu.data.base_address) : undefined;
+  const canChangeMenuModule = canChangeSymbols && (!target.managed ||
+    (!!contextMenu?.data.guest_scope && modules.some(m => m.guest_scope === contextMenu.data.guest_scope)));
 
   const loadPdbForModule = async (module: Module, pdbPath: string, force: boolean) => {
     try {
-      const result = await sessionData.loadModulePdb(module.base_address, pdbPath, force);
+      const result = await sessionData.loadModulePdb(module.base_address, pdbPath, force, module.guest_scope);
       if (result.loaded) {
         toast.success(`Loaded ${result.symbol_count ?? 0} symbols for ${moduleBasename(module.name)}`);
+      } else if (result.mismatch && target.managed) {
+        toast.error("The guest debug file does not match this module’s build ID.");
       } else if (result.mismatch) {
         setMismatchPrompt({ module, pdbPath, mismatch: result.mismatch });
       }
@@ -165,6 +176,10 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
   };
 
   const handleLoadPdbFromFile = async (module: Module) => {
+    if (target.managed) {
+      if (canChangeMenuModule) setGuestFile(module);
+      return;
+    }
     const selected = await open({
       multiple: false,
       directory: false,
@@ -179,7 +194,7 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
 
   const handleRetrySymbols = async (module: Module) => {
     try {
-      await sessionData.retryModuleSymbols(module.base_address);
+      await sessionData.retryModuleSymbols(module.base_address, module.guest_scope);
       toast.success(`Retrying symbol download for ${moduleBasename(module.name)}`);
     } catch (error) {
       toast.error(`Failed to retry symbol download: ${error}`);
@@ -190,7 +205,8 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
   const handleRetryAllSymbols = async () => {
     if (failedStatuses.length === 0) return;
     try {
-      await Promise.all(failedStatuses.map((s) => sessionData.retryModuleSymbols(s.base_address)));
+      const scopes = new Map(modules.map(m => [m.base_address, m.guest_scope]));
+      await Promise.all(failedStatuses.map(s => sessionData.retryModuleSymbols(s.base_address, scopes.get(s.base_address))));
       toast.success(`Retrying symbol download for ${failedStatuses.length} module${failedStatuses.length === 1 ? '' : 's'}`);
     } catch (error) {
       toast.error(`Failed to retry symbol downloads: ${error}`);
@@ -229,7 +245,7 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
           variant="outline"
           size="xs"
           title="Retry downloading symbols for every module whose download failed"
-          disabled={failedStatuses.length === 0}
+          disabled={!canChangeSymbols || failedStatuses.length === 0}
           onClick={handleRetryAllSymbols}
         >
           <RotateCcw />
@@ -316,13 +332,15 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
           <ContextMenuSeparator />
           <ContextMenuItem
             icon={<FileSymlink className="h-3.5 w-3.5" />}
+            disabled={!canChangeMenuModule}
             onClick={() => handleLoadPdbFromFile(contextMenu.data)}
           >
-            Load {terms.debugFile} from file…
+            Load {terms.debugFile} from {target.managed ? "guest file" : "file"}…
           </ContextMenuItem>
           {isPdbMissing(menuStatus?.status) && (
             <ContextMenuItem
               icon={<RotateCcw className="h-3.5 w-3.5" />}
+              disabled={!canChangeMenuModule}
               onClick={() => handleRetrySymbols(contextMenu.data)}
             >
               Retry symbol download
@@ -331,6 +349,7 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
           {menuStatus?.status === 'not_requested' && (
             <ContextMenuItem
               icon={<RotateCcw className="h-3.5 w-3.5" />}
+              disabled={!canChangeMenuModule}
               onClick={() => handleRetrySymbols(contextMenu.data)}
             >
               Download symbols
@@ -339,7 +358,8 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
           {hasUsableSymbols(menuStatus?.status) && (
             <ContextMenuItem
               icon={<Trash2 className="h-3.5 w-3.5" />}
-              onClick={() => sessionData.unloadModuleSymbols(contextMenu.data.base_address)}
+              disabled={!canChangeMenuModule}
+              onClick={() => sessionData.unloadModuleSymbols(contextMenu.data.base_address, contextMenu.data.guest_scope)}
             >
               Unload symbols
             </ContextMenuItem>
@@ -347,6 +367,12 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
         </ContextMenu>
       )}
 
+      {guestFile && canChangeSymbols && modules.some(m => m.guest_scope === guestFile.guest_scope) && (
+        <GuestPathDialog title="Load guest debug file" action="Load symbols"
+          description="Enter the path to a matching debug file inside the guest, not on the desktop."
+          onClose={() => setGuestFile(null)}
+          onSubmit={path => { setGuestFile(null); void loadPdbForModule(guestFile, path, false); }} />
+      )}
       <Dialog open={mismatchPrompt !== null} onOpenChange={(isOpen) => { if (!isOpen) setMismatchPrompt(null); }}>
         <DialogContent>
           <DialogHeader>

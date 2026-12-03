@@ -9,7 +9,7 @@ use joybug_core::protocol::ModuleBreakpointSymbolResolution as Symbol;
 use joybug_core::protocol_io::ModuleInfo;
 use tauri::AppHandle;
 
-use super::breakpoints::{apply_auto_module_breakpoints, arm_bp_of_kind, emit_breakpoints_event_from_state, module_file_fingerprint, persist_breakpoints};
+use super::breakpoints::{apply_auto_module_breakpoints, arm_bp_of_kind, emit_breakpoints_event_from_state, target_fingerprint, persist_breakpoints};
 use super::types::DebugSession;
 use crate::commands::{Cancel, CoalescedJobs};
 use crate::error::{Error, Result};
@@ -35,6 +35,7 @@ pub(crate) struct Instance {
 struct Mapping {
     instance: Instance,
     server: Option<(ModuleInfo, u64)>,
+    file_identity: Option<joybug_core::protocol::GuestFileIdentity>,
     symbol_revision: u64,
     manual_loads: usize,
     auto_pending: bool,
@@ -55,12 +56,32 @@ pub(crate) struct Mappings {
 }
 
 impl Mappings {
+    /// Guest file transfers must refer to an actual server-issued load token.
+    pub(crate) fn server_instance(&self, base: u64) -> Option<(Instance, u64)> {
+        let m = self.by_base.get(&base)?;
+        Some((m.instance, m.server.as_ref()?.1))
+    }
+    pub(crate) fn file_mapping(&self, base: u64) -> Option<(&ModuleInfo, u64, Option<joybug_core::protocol::GuestFileIdentity>)> {
+        let m = self.by_base.get(&base)?;
+        m.server.as_ref().map(|(module, token)| (module, *token, m.file_identity))
+    }
+    pub(crate) fn file_symbol_revision(&self, base: u64) -> Option<u64> {
+        self.by_base.get(&base).map(|m| m.symbol_revision)
+    }
+    pub(crate) fn set_file_identity(&mut self, instance: Instance, identity: Option<joybug_core::protocol::GuestFileIdentity>) {
+        if let Some(mapping) = self.get_mut(instance) { mapping.file_identity = identity; }
+    }
     pub(crate) fn clear(&mut self) {
         self.by_base.clear();
         self.pending_adds.clear();
         self.attach_inventory.clear();
         self.ready_auto.clear();
         self.run += 1;
+    }
+
+    pub(crate) fn clear_target(&mut self) {
+        self.clear();
+        self.windows_paths = None;
     }
 
     /// Called with the mutation gate and state lock held, before binding.
@@ -79,6 +100,7 @@ impl Mappings {
         let instance = Instance { pid, base, run: self.run, load: self.next_load };
         self.by_base.insert(base, Mapping {
             instance, server, symbol_revision: 0, manual_loads: usize::from(manual),
+            file_identity: None,
             auto_pending: false, jobs: None,
         });
         instance
@@ -98,9 +120,6 @@ impl Mappings {
         self.by_base.get_mut(&instance.base).filter(|mapping| mapping.instance == instance)
     }
 
-    fn windows(&self) -> bool {
-        self.windows_paths.unwrap_or(cfg!(windows))
-    }
 }
 
 pub(crate) fn is_current(state: &State, instance: Instance) -> bool {
@@ -114,8 +133,12 @@ pub(crate) fn server_token(state: &State, instance: Instance) -> Option<u64> {
 }
 
 pub(crate) fn target_windows(state: &SessionStateUI) -> Option<bool> {
-    state.breakpoint_modules.windows_paths
-        .or_else(|| (state.is_local_run || state.sandbox.is_some()).then_some(cfg!(windows)))
+    if state.linux_guest.is_some() {
+        Some(false)
+    } else {
+        state.breakpoint_modules.windows_paths
+            .or_else(|| (state.is_local_run || state.sandbox.is_some()).then_some(cfg!(windows)))
+    }
 }
 
 fn drive_path(path: &str) -> bool {
@@ -284,7 +307,7 @@ fn select_row(state: &SessionStateUI, bp: &BreakpointInfo) -> Selection {
             return Selection::Unique(base);
         }
     }
-    select(state.modules.iter().chain(&state.breakpoint_modules.attach_inventory), &bp.module_name, state.breakpoint_modules.windows())
+    select(state.modules.iter().chain(&state.breakpoint_modules.attach_inventory), &bp.module_name, target_windows(state).unwrap_or(cfg!(windows)))
 }
 
 fn set_reason(bp: &mut BreakpointInfo, reason: Option<&str>) -> bool {
@@ -298,7 +321,7 @@ fn set_reason(bp: &mut BreakpointInfo, reason: Option<&str>) -> bool {
 /// As a mapping departs, clear diagnostics that belonged to it. When an
 /// ambiguous selector now has one candidate, try that candidate immediately.
 pub(crate) fn unloaded_diagnostics(state: &mut SessionStateUI, path: &str) -> (bool, Option<(Instance, Vec<String>)>) {
-    let windows = state.breakpoint_modules.windows();
+    let windows = target_windows(state).unwrap_or(cfg!(windows));
     let mut changed = false;
     let mut unambiguous: Option<(Instance, Vec<String>)> = None;
     for bp in &mut state.breakpoints {
@@ -413,7 +436,7 @@ fn plan(state: &SessionStateUI, instance: Instance, options: &Options<'_>) -> Op
         return None;
     }
     let module = state.modules.iter().find(|module| module.base == instance.base)?;
-    let windows = state.breakpoint_modules.windows();
+    let windows = target_windows(state).unwrap_or(cfg!(windows));
     let mut rows = Vec::new();
     let mut names = Vec::new();
     let mut indices = HashMap::new();
@@ -485,7 +508,7 @@ fn reconcile(client: &mut DebugSession, handle: Option<&AppHandle>, instance: In
         client.resolve_module_breakpoint_symbols(pid, base, lookup.names, options.wait)
     };
     let fingerprint = if lookup.rows.iter().any(|row| matches!(row.candidate, Candidate::Rva(_))) {
-        module_file_fingerprint(&lookup.path)
+        target_fingerprint(client, base, &lookup.path)
     } else {
         None
     };
@@ -513,6 +536,9 @@ fn reconcile(client: &mut DebugSession, handle: Option<&AppHandle>, instance: In
         let result = (|| -> std::result::Result<_, String> {
             if matches!(row.candidate, Candidate::Ambiguous) {
                 return Err(AMBIGUOUS_MODULE.into());
+            }
+            if matches!(row.candidate, Candidate::Rva(_)) && fingerprint.is_none() && client.state.lock().unwrap().linux_guest.is_some() {
+                return Err("Guest module image unavailable; saved RVA not verified".into());
             }
             if was_stale {
                 return Err("Module file changed — enable again to accept the new image".into());
@@ -722,6 +748,10 @@ pub(crate) fn begin_manual_symbols(state: &State, base: u64, pid: u32) -> Option
 }
 
 pub(crate) fn finish_manual_symbols(state: &State, handle: Option<&AppHandle>, instance: Instance) {
+    finish_symbol_change(state, handle, instance, true)
+}
+
+pub(crate) fn finish_symbol_change(state: &State, handle: Option<&AppHandle>, instance: Instance, reconcile: bool) {
     let complete = {
         let gate = gate(state);
         let _guard = gate.lock().unwrap();
@@ -731,7 +761,7 @@ pub(crate) fn finish_manual_symbols(state: &State, handle: Option<&AppHandle>, i
         mapping.manual_loads -= 1;
         mapping.manual_loads == 0
     };
-    if complete {
+    if complete && reconcile {
         schedule(state, handle, instance, false);
     }
 }
@@ -765,8 +795,25 @@ mod tests {
             id: "deferred-breakpoint-test".into(), name: String::new(), server_url: String::new(),
             launch_command: String::new(), working_directory: None, environment: None,
             is_local_run: true, attach_pid: None, non_invasive: false, jit_event_handle: None,
-            sandbox: None, etw: None,
+            sandbox: None, linux_guest: None, etw: None,
         })
+    }
+
+    #[test]
+    fn managed_guest_selectors_are_posix_before_and_after_module_discovery() {
+        let mut state = session();
+        state.is_local_run = false;
+        state.linux_guest = Some(crate::state::LinuxGuest::Wsl { distribution: "Test Distribution".into() });
+        state.breakpoint_modules.windows_paths = Some(true); // prior target, not the guest
+        let path = r"/usr/lib/debug/Lib\X.so";
+        let mapped = module(path, 0x1000);
+        state.modules.push(mapped);
+        let id = insert(&mut state, r"Lib\X.so", &named("Compute")).unwrap();
+        assert!(insert(&mut state, r"lib\x.so", &named("Compute")).is_some());
+        let bp = state.breakpoints.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(select_row(&state, bp), Selection::Unique(0x1000));
+        assert_eq!(state.module_names().key(path), r"Lib\X.so");
+        assert!(crate::session::helpers::is_system_module_path(path, state.module_names().windows()));
     }
 
     #[test]

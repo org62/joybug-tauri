@@ -154,6 +154,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
     error,
     showBytes,
     compareImage,
+    imageCompareError,
     canGoBack,
     canGoForward,
     jumpTarget,
@@ -741,6 +742,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
         >
           <RefreshCw className={cn(isLoading && "animate-spin")} />
         </Button>
+        {compareImage && imageCompareError && <span className="max-w-56 truncate text-xs text-muted-foreground" title={imageCompareError}>
+          Image comparison unavailable: {imageCompareError}
+        </span>}
 
         {/* Spacer */}
         <div className="flex-1" />

@@ -1,3 +1,4 @@
+import { browser } from "@wdio/globals";
 import { test, expect, navigateTo } from "../helpers/test-fixtures";
 import {
   createAndStartSession,
@@ -24,6 +25,14 @@ test.describe("Session Lifecycle", () => {
     await expect(page.getByText("No processes yet")).toBeVisible({
       timeout: 5_000,
     });
+  });
+
+  test("a removed session route shows its empty state without an IPC error", async ({ tauriPage: page }) => {
+    await navigateTo(page, "/session/removed-session");
+    await expect(page.getByRole("heading", { name: "Session Not Found" })).toBeVisible();
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Failed to load session:" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Back to Debugger" }).click();
+    await page.waitForURL(/\/debugger$/);
   });
 
   test("create session via dialog shows card with Stopped badge", async ({
@@ -132,6 +141,82 @@ test.describe("Session Lifecycle", () => {
     ]);
 
     await cleanupSession(page, sessionId);
+  });
+
+  test("browser restart preserves every guest launch record and its own MRU history", async ({ tauriPage: page }) => {
+    await navigateTo(page, "/");
+    // No guest is probed or started. Four records share the same target and
+    // command; distinguish cwd only, environment only, and exact duplicates.
+    const saved = [
+      ["a", "/srv/Case", "ONE"], ["a", "/srv/Other", "ONE"],
+      ["a", "/srv/Case", "TWO"], ["a", "/srv/Case", "ONE"], ["b", "/srv/Case", "ONE"],
+    ].map(([digit, cwd, value], i) => ({
+      id: `previous-run-${i}`, name: "worker", launch_command: "./bin/hello",
+      server_url: "", working_directory: cwd, environment: [["CASE", value]],
+      is_local_run: false, created_at: "2024-01-01T00:00:00Z", last_used_at: `2024-01-0${i + 2}T00:00:00Z`,
+      linux_guest: { kind: "docker", context: "missing-test-context", container_id: digit.repeat(64), container_name: "worker" },
+    }));
+    await page.evaluate((rows) => localStorage.setItem("joybug-debug-sessions", JSON.stringify(rows)), saved);
+    const restoredIds = async (previousIds: string[]) => {
+      await navigateTo(page, "/debugger");
+      const cards = page.locator("[data-session-id]");
+      await expect(cards).toHaveCount(saved.length);
+      await expect(cards.first()).toContainText("bbbbbbbbbbbb");
+      let rows: typeof saved = [];
+      await expect(async () => {
+        rows = await page.evaluate(() => JSON.parse(localStorage.getItem("joybug-debug-sessions") || "[]"));
+        expect(rows.length).toBe(saved.length);
+        for (const original of saved) {
+          const row = rows.find(s => s.last_used_at === original.last_used_at);
+          expect(row).toBeTruthy();
+          expect(previousIds).not.toContain(row!.id);
+          expect(row!.working_directory).toBe(original.working_directory);
+          expect(row!.environment).toEqual(original.environment);
+          expect(row!.linux_guest).toEqual(original.linux_guest);
+        }
+      }).toPass();
+      return rows.map(row => row.id);
+    };
+    const firstRun = await restoredIds(saved.map(row => row.id));
+    await browser.reloadSession();
+    await restoredIds(firstRun);
+  });
+
+  test("editing a stopped guest record reloads only the selected target's breakpoints", async ({ tauriPage: page }) => {
+    // Save definitions, without starting a process or contacting a provider.
+    const guest = (digit: string) => ({
+      kind: "docker", context: "test-records", container_id: digit.repeat(64), container_name: "worker",
+    });
+    const record = {
+      name: "Record isolation", launchCommand: "./bin/hello", workingDirectory: "/work/Case",
+      environment: [["CASE", "Keep=This"]], serverUrl: "", isLocalRun: false,
+    };
+    const create = (digit: string) =>
+      invoke(page, "create_debug_session", { ...record, linuxGuest: guest(digit) });
+    const first = await create("a");
+    const second = await create("b");
+    try {
+      expect(first).not.toBe(second);
+      const add = (id: string, moduleName: string) => invoke(page, "add_module_breakpoint", {
+        sessionId: id, moduleName, target: { kind: "symbol", name: "compute" },
+      });
+      await add(first, "Case.so");
+      await add(second, "case.so");
+      const edit = (digit: string) => invoke(page, "update_debug_session", {
+        ...record, sessionId: first, linuxGuest: { ...guest(digit), container_name: "renamed" },
+      });
+      for (const [digit, moduleName] of [["b", "case.so"], ["a", "Case.so"]]) {
+        await edit(digit);
+        const saved = await findSessionById(page, first);
+        expect(saved.linux_guest).toEqual({ ...guest(digit), container_name: "renamed" });
+        expect(saved.working_directory).toBe(record.workingDirectory);
+        expect(saved.environment).toEqual(record.environment);
+        expect(saved.breakpoints.map((row: { module_name: string }) => row.module_name)).toEqual([moduleName]);
+      }
+    } finally {
+      await cleanupSession(page, first);
+      await cleanupSession(page, second);
+    }
   });
 
   test("environment variables reach the launched process", async ({

@@ -45,6 +45,9 @@ export const E2E_DATA_DIR = path.join(os.tmpdir(), "joybug-e2e-data");
 export const APP_ENV: Record<string, string> = {
   JOYBUG_DATA_DIR: E2E_DATA_DIR,
   JOYBUG_E2E_DATA_DIR: E2E_DATA_DIR,
+  // JOYBUG_DATA_DIR isolates Rust stores, not webview localStorage. Keep a
+  // test profile across driver restarts without opening the user's profile.
+  [IS_WINDOWS ? 'WEBVIEW2_USER_DATA_FOLDER' : 'XDG_DATA_HOME']: path.join(E2E_DATA_DIR, 'webview'),
   // A startup modal would block every test, and the update check would make
   // the suite depend on api.github.com.
   JOYBUG_NO_WELCOME: "1",

@@ -33,10 +33,13 @@ pub(super) fn process_write_minidump(
     path: String,
     kind: MinidumpKind,
 ) {
-    let session_id = session.state.lock().unwrap().id.clone();
-    // What the file is called where it is written: the server is this
-    // machine for every session that can reach this command.
-    let (noun, full, mini) = if cfg!(windows) {
+    let (session_id, guest) = {
+        let state = session.state.lock().unwrap();
+        (state.id.clone(), state.linux_guest.is_some())
+    };
+    let (noun, full, mini) = if guest {
+        ("Guest core dump", "full guest core dump", "guest core dump")
+    } else if cfg!(windows) {
         ("Minidump", "full memory dump", "minidump")
     } else {
         ("Core dump", "full core dump", "core dump")

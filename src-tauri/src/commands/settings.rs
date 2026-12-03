@@ -2,7 +2,7 @@ use crate::error::Result;
 use crate::session::UICommand;
 use crate::settings::{DebugSettings, SettingsState, save_settings_to_disk};
 use crate::state::SessionStatesMap;
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use tracing::error;
 
 /// The settings fields that drive auto breakpoints (module entry / TLS callbacks),
@@ -64,6 +64,30 @@ pub fn update_debug_settings(
         let options = new_settings.disasm_options();
         let session_ids: Vec<String> = session_states.lock().unwrap().keys().cloned().collect();
         for session_id in session_ids {
+            let Ok(session) = super::get_session_arc(&session_id, &session_states) else { continue };
+            let guest = {
+                let state = session.lock().unwrap();
+                state.linux_guest.as_ref().map(|_| state.guest_lifecycle.acquire())
+            };
+            if let Some(pin) = guest {
+                // Provisioning reads the settings at launch. For a live guest,
+                // pin the destination now; serialize writes on the live lane
+                // and read the latest options there so rapid toggles converge.
+                if let Some(pin) = pin {
+                    let app = app_handle.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _pin = pin;
+                        let _ = super::with_oob_client(&session, &session_id, &app.state::<super::OobPool>(), |client, _| {
+                            let options = app.state::<SettingsState>().lock().unwrap().disasm_options();
+                            match client.set_disasm_options(options) {
+                                Ok(_) => { let _ = app.emit("disasm-options-changed", ()); }
+                                Err(e) => error!("Failed to apply guest disassembly options: {e}"),
+                            }
+                        });
+                    });
+                }
+                continue;
+            }
             let _ = super::paused_or_oob(&session_id, &session_states, &oob_pool, UICommand::SetDisasmOptions { options }, |oob, _pid| {
                 if let Err(e) = oob.set_disasm_options(options) {
                     error!("Failed to apply disassembly options: {}", e);

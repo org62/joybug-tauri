@@ -1,8 +1,11 @@
-import { ChildProcess } from "child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import path from "node:path";
 import { test, expect, navigateTo } from "../helpers/test-fixtures";
-import { cleanupSession } from "../helpers/session-helpers";
+import { cleanupSession, invoke } from "../helpers/session-helpers";
 import { spawnTarget, isAlive, killQuietly } from "../helpers/process-helpers";
-import { ATTACH_TARGET_IMAGE } from "../helpers/launch-commands";
+import { fixtureExe } from "../helpers/launch-commands";
 import {
   waitForPaused,
   waitForStopped,
@@ -147,26 +150,37 @@ test.describe("Attach / Detach", () => {
     tauriPage: page,
   }) => {
     await configureMinimalStopSettings(page);
-    const targetA = spawnTarget();
-    const pidA = targetA.pid!;
-    let targetB: ChildProcess | undefined;
+    // Re-attach deliberately matches by basename, not path. Give both of our
+    // instances a private name so another sleeper (or system ping) cannot match.
+    // Keep it within Linux's 15-byte process-name limit.
+    const sleeper = fixtureExe("sleeper_c");
+    const dir = mkdtempSync(path.join(path.dirname(sleeper), "jb-at-"));
+    const image = path.basename(dir) + path.extname(sleeper);
+    const executable = path.join(dir, image);
+    const owned: ChildProcess[] = [];
+    const launch = async () => {
+      const child = spawn(executable, [], { stdio: "ignore", windowsHide: true });
+      await once(child, "spawn");
+      owned.push(child);
+      return child;
+    };
     let sessionId: string | undefined;
 
     try {
+      copyFileSync(sleeper, executable);
+      const targetA = await launch();
+      const pidA = targetA.pid!;
+      const record = {
+        name: `Reattach ${pidA}`,
+        serverUrl: "",
+        launchCommand: image,
+        workingDirectory: null,
+        isLocalRun: true,
+        linuxGuest: null,
+      };
       // Attach to the first instance.
-      sessionId = await page.evaluate(async ({ pid, image }: { pid: number; image: string }) => {
-        const invoke = (window as any).__TAURI_INTERNALS__.invoke;
-        const id = await invoke("create_debug_session", {
-          name: `Reattach ${pid}`,
-          serverUrl: "",
-          launchCommand: image,
-          workingDirectory: null,
-          isLocalRun: true,
-          attachPid: pid,
-        });
-        await invoke("start_debug_session", { sessionId: id });
-        return id;
-      }, { pid: pidA, image: ATTACH_TARGET_IMAGE });
+      sessionId = await invoke(page, "create_debug_session", { ...record, attachPid: pidA });
+      await invoke(page, "start_debug_session", { sessionId });
 
       await navigateTo(page, `/session/${sessionId}`);
       await waitForPaused(page, sessionId);
@@ -180,15 +194,16 @@ test.describe("Attach / Detach", () => {
       }, sessionId!);
       await waitForStopped(page, sessionId);
 
-      // Restart the target: kill the first instance, launch a new one (new PID,
-      // same image name). Wait until the old PID is really gone so it can't be
-      // resolved by mistake.
-      killQuietly(pidA);
-      await expect(() => {
-        expect(isAlive(pidA)).toBe(false);
-      }).toPass({ timeout: 10_000 });
+      const exited = once(targetA, "exit");
+      targetA.kill();
+      await exited;
 
-      targetB = spawnTarget();
+      // A recycled live PID takes priority over the image name. Pin the
+      // stopped record to an unassignable PID so no unrelated process could
+      // ever be selected, even if the OS immediately reuses A's PID.
+      await invoke(page, "update_debug_session", { ...record, sessionId, attachPid: 0xffff_ffff });
+
+      const targetB = await launch();
       const pidB = targetB.pid!;
       expect(pidB).not.toBe(pidA);
 
@@ -209,10 +224,18 @@ test.describe("Attach / Detach", () => {
       }, sessionId!);
       expect(attachPid).toBe(pidB);
     } finally {
-      if (sessionId) await cleanupSession(page, sessionId);
-      killQuietly(pidA);
-      killQuietly(targetB?.pid);
-      await restoreDefaultSettings(page);
+      try {
+        if (sessionId) await cleanupSession(page, sessionId);
+      } finally {
+        await Promise.all(owned.map(async (child) => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          const exited = once(child, "exit");
+          child.kill();
+          await exited;
+        }));
+        rmSync(dir, { recursive: true, force: true });
+        await restoreDefaultSettings(page);
+      }
     }
   });
 });

@@ -15,7 +15,7 @@ import {
 import { formatAddress, parseAddressExpression, RegisterContext, SymbolResolver } from "@/lib/hexUtils";
 import { reportSessionError } from "@/lib/sessionHelpers";
 import { plural } from "@/lib/utils";
-import { usePlatform } from "@/contexts/PlatformContext";
+import { useTargetPlatform } from "@/contexts/SessionTarget";
 import {
   PAGE_READWRITE, PAGE_SIZE, PROTECT_MODIFIERS, protectionsFor, splitProtect,
 } from "@/lib/memoryProtect";
@@ -76,7 +76,7 @@ export function MemoryProtectDialog({
   resolveSymbol,
   onApplied,
 }: MemoryProtectDialogProps) {
-  const os = usePlatform().os;
+  const os = useTargetPlatform().os;
   const protections = useMemo(() => protectionsFor(os), [os]);
   const hasModifiers = os === "windows";
 

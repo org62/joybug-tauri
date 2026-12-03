@@ -46,6 +46,7 @@ export function useStartupAttach(navigate: (path: string) => void) {
           isLocalRun: true,
           attachPid: attach.pid,
           nonInvasive: false,
+          linuxGuest: null,
           jitEventHandle: attach.event_handle,
         });
         await invoke("start_debug_session", { sessionId });

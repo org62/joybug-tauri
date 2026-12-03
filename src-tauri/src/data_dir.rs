@@ -88,6 +88,36 @@ pub fn save_json<T: Serialize + ?Sized>(file_name: &str, value: &T) {
     }
 }
 
+/// One JSON object of target-keyed lists. Serialize read/modify/write for
+/// this file: two guest sessions can save different targets concurrently.
+pub(crate) struct TargetStore {
+    file: &'static str,
+    access: std::sync::Mutex<()>,
+}
+
+impl TargetStore {
+    pub(crate) const fn new(file: &'static str) -> Self {
+        Self { file, access: std::sync::Mutex::new(()) }
+    }
+
+    pub(crate) fn load<T: DeserializeOwned>(&self, key: &str) -> Vec<T> {
+        let _access = self.access.lock().unwrap();
+        let mut map: std::collections::HashMap<String, Vec<T>> = load_json(self.file);
+        map.remove(key).unwrap_or_default()
+    }
+
+    pub(crate) fn save<T: Clone + DeserializeOwned + Serialize>(&self, key: &str, rows: &[T]) {
+        let _access = self.access.lock().unwrap();
+        let mut map: std::collections::HashMap<String, std::borrow::Cow<'_, [T]>> = load_json(self.file);
+        if rows.is_empty() {
+            map.remove(key);
+        } else {
+            map.insert(key.to_owned(), std::borrow::Cow::Borrowed(rows));
+        }
+        save_json(self.file, &map);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

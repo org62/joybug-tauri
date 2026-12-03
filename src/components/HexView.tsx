@@ -59,6 +59,7 @@ interface HexViewProps {
   // Non-session byte source (e.g. a PE file on disk). When set, the view reads
   // and writes through it instead of session memory commands.
   dataSource?: HexDataSource;
+  readOnly?: boolean;
   // Overrides how absolute addresses (baseAddress + offset) render in the gutter
   // and footer — used by the PE viewer to show VA / RVA / file-offset per mode.
   addressFormatter?: (absoluteAddress: bigint) => string;
@@ -104,7 +105,7 @@ const MAX_WHEEL_REVEAL = (DEFAULT_CHUNK_SIZE / BYTES_PER_ROW) * ROW_HEIGHT;
 // payload, so an embedded view can't swallow a "Go to Memory" meant for a Memory tab.
 const CLAIM_NOTHING = () => false;
 
-export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}, resolveSymbol, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation = memoryNavigation, scrollAnchor, flushEdit, symbolSource, extraLabels, pointerSize = 8 }: HexViewProps) {
+export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}, resolveSymbol, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, readOnly = false, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation = memoryNavigation, scrollAnchor, flushEdit, symbolSource, extraLabels, pointerSize = 8 }: HexViewProps) {
   // Stable identity: feeds the gutterLabel useCallback below.
   const fmtAddr = useMemo(
     () => addressFormatter ?? ((a: bigint) => formatAddress(a, pointerSize * 2)),
@@ -165,7 +166,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     copySelection,
     pasteBytes,
     toggleOffsetOrigin,
-  } = useHexEditor({ sessionId, memoryViewId, sessionStatus, registers, resolveSymbol, initialAddress, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey, scrollAnchor: initialScrollAnchor.current });
+  } = useHexEditor({ sessionId, memoryViewId, sessionStatus, registers, resolveSymbol, initialAddress, initialViewMode, dataSource, readOnly, symbolsRefreshKey, followAddress, followKey, scrollAnchor: initialScrollAnchor.current });
 
   const [addressInput, setAddressInput] = useState("");
   const hexViewContainerRef = useRef<HTMLDivElement>(null);
@@ -1006,14 +1007,14 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
           <ContextMenuItem
             icon={<ClipboardPaste />}
             onClick={() => pasteBytes('hex')}
-            disabled={selectionStart === null}
+            disabled={readOnly || selectionStart === null}
           >
             Paste Hex
           </ContextMenuItem>
           <ContextMenuItem
             icon={<ClipboardPaste />}
             onClick={() => pasteBytes('text')}
-            disabled={selectionStart === null}
+            disabled={readOnly || selectionStart === null}
           >
             Paste Text
           </ContextMenuItem>

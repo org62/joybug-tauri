@@ -21,11 +21,12 @@ export type DecompileOutcome =
   | { status: "failed"; message: string };
 
 /** Decompile the function containing `address` (hex). */
-export type DecompileFn = (address: string, client: { id: string; sequence: number }) => Promise<DecompileOutcome>;
+export type DecompileFn = (address: string, client: { id: string; sequence: number }, mapping?: string) => Promise<DecompileOutcome>;
 
 /** A decompiled function, indexed for the view. */
 interface PseudocodeFunction {
   name: string;
+  mapping?: string;
   start: bigint;
   /** Exclusive. */
   end: bigint;
@@ -63,6 +64,8 @@ interface UsePseudocodeOptions {
    *  compared with (its module's symbols, the patches applied): the requested
    *  function is decompiled again when it changes, even during its first load. */
   inputsKeyFor?: (address: bigint) => string;
+  /** Undefined for unscoped hosts; null means no current mapping at this address. */
+  mappingFor?: (address: bigint) => string | null;
   /** Addresses other views ask this one to show (a disassembly row click). */
   navigation: NavigationChannel<{ scope: string; address: string }>;
   pseudocodeScope: string;
@@ -79,6 +82,7 @@ interface RequestedFunction {
   address: bigint;
   how: Reveal;
   inputsKey: string;
+  mapping?: string | null;
   pending: boolean;
 }
 
@@ -94,7 +98,7 @@ const NOTHING: PseudocodeResult = { fn: null, status: "idle", error: null };
 /** An outcome as the `outcome` attribute of `ui.pseudocode.load` (the backend's codes). */
 const OUTCOME_CODE: Record<DecompileOutcome["status"], number> = { ok: 0, no_function: 1, superseded: 2, failed: 3 };
 
-function indexFunction(outcome: Extract<DecompileOutcome, { status: "ok" }>): PseudocodeFunction {
+function indexFunction(outcome: Extract<DecompileOutcome, { status: "ok" }>, mapping?: string): PseudocodeFunction {
   const lineAddresses = new Map<number, string[]>();
   const addressLines: { address: bigint; line: number }[] = [];
   for (const { line, addresses } of outcome.lines) {
@@ -103,6 +107,7 @@ function indexFunction(outcome: Extract<DecompileOutcome, { status: "ok" }>): Ps
   }
   addressLines.sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : a.line - b.line));
   return {
+    mapping,
     name: outcome.name,
     start: BigInt(outcome.start),
     end: BigInt(outcome.end),
@@ -142,8 +147,10 @@ function lineForAddress(fn: PseudocodeFunction, address: bigint): number {
  * An address inside the function on screen only moves a highlight; one outside
  * it decompiles the function it is in.
  */
-export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, inputsKeyFor, navigation, pseudocodeScope }: UsePseudocodeOptions) {
-  const [{ fn, status, error }, setResult] = useState(NOTHING);
+export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, inputsKeyFor, mappingFor, navigation, pseudocodeScope }: UsePseudocodeOptions) {
+  const [{ fn: cached, status, error }, setResult] = useState(NOTHING);
+  // Do not display (or navigate via) the old function while reloading.
+  const fn = cached && cached.mapping === mappingFor?.(cached.start) ? cached : null;
   // Loading another function than the one on screen / the same one again.
   const [busy, setBusy] = useState<"load" | "refresh" | null>(null);
   const [scrollTarget, setScrollTarget] = useState<PseudocodeScrollTarget | null>(null);
@@ -160,6 +167,8 @@ export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, i
   const requestedRef = useRef<RequestedFunction | null>(null);
   const inputsKeyForRef = useRef(inputsKeyFor);
   inputsKeyForRef.current = inputsKeyFor;
+  const mappingForRef = useRef(mappingFor);
+  mappingForRef.current = mappingFor;
   const scrollSeq = useRef(0);
 
   const reveal = useCallback((line: number, how: Reveal) => {
@@ -172,13 +181,20 @@ export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, i
       if (!decompile || !canLoad) return;
       const request = ++requestRef.current;
       const inputsKey = inputsKeyForRef.current?.(address) ?? "";
-      requestedRef.current = { address, how, inputsKey, pending: true };
+      const mapping = mappingForRef.current?.(address);
+      requestedRef.current = { address, how, inputsKey, mapping, pending: mapping !== null };
+      if (mapping === null) {
+        setBusy(null);
+        setScrollTarget(null);
+        setResult({ ...NOTHING, status: "no_function" });
+        return;
+      }
       setBusy(how === "keep" ? "refresh" : "load");
       const started = performance.now();
       const stopWatching = perfWatchWait("ui.pseudocode.waiting");
       let outcome: DecompileOutcome;
       try {
-        outcome = await decompile(formatAddress(address), { id: clientId, sequence: request });
+        outcome = await decompile(formatAddress(address), { id: clientId, sequence: request }, mapping);
       } catch (e) {
         // The process going away is the Stopped transition, not a failure.
         const message = formatTauriError(e);
@@ -186,7 +202,8 @@ export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, i
       } finally {
         stopWatching();
       }
-      const dropped = !mountedRef.current || request !== requestRef.current || inputsKey !== (inputsKeyForRef.current?.(address) ?? "");
+      const dropped = !mountedRef.current || request !== requestRef.current ||
+        mapping !== mappingForRef.current?.(address) || inputsKey !== (inputsKeyForRef.current?.(address) ?? "");
       perfRecord("ui.pseudocode.load", started, performance.now() - started, {
         outcome: OUTCOME_CODE[outcome.status],
         dropped: dropped ? 1 : 0,
@@ -204,7 +221,7 @@ export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, i
       }
       // Re-index every answer: identical text can have new bounds and mappings.
       // Keep only the text array when equal, so selection/highlighting stay put.
-      const loaded = indexFunction(outcome);
+      const loaded = indexFunction(outcome, mapping);
       const current = fnRef.current;
       if (current && current.code === loaded.code) loaded.lines = current.lines;
       fnInputsRef.current = inputsKey;
@@ -226,6 +243,7 @@ export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, i
           address,
           how,
           inputsKey: fnInputsRef.current,
+          mapping: current.mapping,
           pending: false,
         };
         reveal(lineForAddress(current, address), how);
@@ -280,7 +298,8 @@ export function usePseudocode({ decompile, canLoad, pcAddress, initialAddress, i
   // can replace that target without changing the function currently on screen.
   useEffect(() => {
     const requested = requestedRef.current;
-    if (requested && requested.inputsKey !== (inputsKeyForRef.current?.(requested.address) ?? "")) refresh();
+    if (requested && (requested.mapping !== mappingForRef.current?.(requested.address) ||
+        requested.inputsKey !== (inputsKeyForRef.current?.(requested.address) ?? ""))) refresh();
   });
 
   // No process (or no file): nothing here is valid any more.

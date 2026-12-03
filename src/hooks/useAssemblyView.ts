@@ -90,6 +90,7 @@ function sameAnnotations(a: Instruction, b: Instruction): boolean {
   return a.op_str === b.op_str
     && a.jump_target === b.jump_target
     && (a.mem_ref ?? null) === (b.mem_ref ?? null)
+    && a.is_patched === b.is_patched && a.original_bytes === b.original_bytes && a.original_disasm === b.original_disasm
     && (a.symbols ?? []).join('\n') === (b.symbols ?? []).join('\n');
 }
 
@@ -171,6 +172,7 @@ export interface AssemblyViewState {
   showBytes: boolean;
   /** Whether live code is compared against the on-disk image (patch highlight). */
   compareImage: boolean;
+  imageCompareError: string | null;
   canGoBack: boolean;
   canGoForward: boolean;
   /** Where the last user navigation landed (goto, external jump, in-view jump
@@ -813,6 +815,48 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     }
   }, [symbolStates, modules, loadGeneration, refreshAnnotations]);
 
+  // A guest copy can arrive while its initial listing is still in flight.
+  // Consume this range only after those rows have landed; a later listing
+  // outside the range must not jump or have its scroll position replaced.
+  const failedImageRanges = useRef(new Map<string, [bigint, bigint, string]>());
+  const [imageCompareError, setImageCompareError] = useState<string | null>(null);
+  const imageRanges = useRef(new Map<string, [bigint, bigint]>());
+  const [imageEpoch, setImageEpoch] = useState(0);
+  useEffect(() => {
+    if (!sessionId || disassemble) return;
+    let alive = true;
+    const listener = listen<{session_id: string; base: string; size: number; scope: string; error: string | null}>('guest-image-status', ({payload}) => {
+      if (!alive || payload.session_id !== sessionId) return;
+      const base = BigInt(payload.base);
+      const end = base + BigInt(payload.size);
+      if (payload.error) {
+        failedImageRanges.current.set(payload.scope, [base, end, payload.error]);
+      } else {
+        failedImageRanges.current.delete(payload.scope);
+        imageRanges.current.set(payload.scope, [base, end]);
+      }
+      setImageEpoch(n => n + 1);
+    });
+    const unload = listen<{session_id: string; scope: string}>('guest-module-unloaded', ({payload}) => {
+      if (!alive || payload.session_id !== sessionId) return;
+      imageRanges.current.delete(payload.scope);
+      if (failedImageRanges.current.delete(payload.scope)) setImageEpoch(n => n + 1);
+    });
+    return () => {
+      alive = false; imageRanges.current.clear(); failedImageRanges.current.clear();
+      void listener.then(stop => stop()); void unload.then(stop => stop());
+    };
+  }, [sessionId, disassemble]);
+  useEffect(() => {
+    if (requestInFlight.current) return;
+    const failed = [...failedImageRanges.current.values()].find(([lo, hi]) => listingTouchesRange(instructionsRef.current, lo, hi));
+    setImageCompareError(compareImage && failed ? failed[2] : null);
+    if (!imageRanges.current.size) return;
+    const relevant = [...imageRanges.current.values()].some(([lo, hi]) => listingTouchesRange(instructionsRef.current, lo, hi));
+    imageRanges.current.clear();
+    if (relevant && compareImage) refreshAnnotations();
+  }, [imageEpoch, loadGeneration, compareImage, refreshAnnotations]);
+
   // The diagnostic disassembly switches (Settings -> Diagnostics) changed what
   // a listing contains: re-request the current one.
   useEffect(() => {
@@ -1082,6 +1126,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     error,
     showBytes,
     compareImage,
+    imageCompareError,
     canGoBack,
     canGoForward,
     jumpTarget,

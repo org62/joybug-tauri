@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{error, info, warn};
 
-use super::helpers::{format_symbol, is_system_module_path, module_containing, module_short_name};
+use super::helpers::{format_symbol, is_system_module_path, module_containing};
 use super::module_breakpoints;
 use super::source::FileLine;
 use super::types::DebugSession;
@@ -49,10 +49,10 @@ fn schedule_source_line_refresh(session: &DebugSession, app_handle: &Option<AppH
     let (session_id, module_name) = {
         let state = session.state.lock().unwrap();
         let Some(module) = module_containing(&state.modules, address) else { return };
-        (state.id.clone(), module_short_name(&module.name))
+        (state.id.clone(), state.module_names().key(&module.name))
     };
 
-    let key = format!("source-lines:{session_id}:{}", module_name.to_lowercase());
+    let key = format!("source-lines:{session_id}:{module_name}");
     let state_arc = session.state.clone();
     handle.clone().state::<crate::commands::CoalescedJobs>().request(&key, move |_| {
         match crate::commands::create_oob_client(&state_arc) {
@@ -148,6 +148,14 @@ pub(crate) fn module_file_fingerprint(path: &str) -> Option<String> {
     Some(format!("{}:{}", meta.len(), ns))
 }
 
+pub(crate) fn target_fingerprint(session: &DebugSession, base: u64, path: &str) -> Option<String> {
+    let mapping = crate::guest_files::Mapping::for_base(&session.state.lock().unwrap(), base).ok()?;
+    match mapping {
+        Some(mapping) => mapping.cached_fingerprint(),
+        None => module_file_fingerprint(path),
+    }
+}
+
 /// Fingerprint of the on-disk file of the module containing `address`, if any.
 fn module_fingerprint_at(session: &DebugSession, address: u64) -> Option<String> {
     let path = {
@@ -157,15 +165,15 @@ fn module_fingerprint_at(session: &DebugSession, address: u64) -> Option<String>
                 let size = m.size.unwrap_or(0);
                 address >= m.base && (size == 0 || address < m.base + size)
             })
-            .map(|m| m.name.clone())
+            .map(|m| (m.base, m.name.clone()))
     };
-    path.as_deref().and_then(module_file_fingerprint)
+    path.and_then(|(base, name)| target_fingerprint(session, base, &name))
 }
 
 /// Persist breakpoints to disk for the current session's launch command
 pub(crate) fn persist_breakpoints(session_state: &Arc<Mutex<SessionStateUI>>) {
     let state = session_state.lock().unwrap();
-    crate::breakpoint_store::save_breakpoints(&state.launch_command, &state.breakpoints);
+    crate::breakpoint_store::save_breakpoints(&state.target_store_key(), &state.breakpoints);
 }
 
 /// Emit a breakpoints-updated event to the frontend
@@ -323,7 +331,7 @@ fn add_software_breakpoint(
         for m in &state.modules {
             let module_size = m.size.unwrap_or(0);
             if address >= m.base && (module_size == 0 || address < m.base + module_size) {
-                let name = module_short_name(&m.name).to_lowercase();
+                let name = state.module_names().key(&m.name);
                 found = Some((name, address - m.base, Some(m.name.clone())));
                 break;
             }
@@ -355,7 +363,7 @@ fn add_software_breakpoint(
         resolve_source_line(session, app_handle_clone, pid, address)
     };
 
-    let module_fingerprint = module_path.as_deref().and_then(module_file_fingerprint);
+    let module_fingerprint = module_path.as_deref().and_then(|path| target_fingerprint(session, address - module_offset, path));
 
     let mut state = session.state.lock().unwrap();
     state.breakpoints.push(crate::state::BreakpointInfo {
@@ -403,7 +411,9 @@ impl AutoBpToggles {
 }
 
 /// Read the settings-driven auto-breakpoint toggles. Absent app handle → all off.
-fn read_auto_settings(app_handle_clone: &Option<AppHandle>) -> AutoBpToggles {
+fn read_auto_settings(session: &DebugSession, app_handle_clone: &Option<AppHandle>) -> AutoBpToggles {
+    // Managed runs can arm named symbols only, never entry-point/TLS offsets.
+    if session.state.lock().unwrap().linux_guest.is_some() { return AutoBpToggles::default(); }
     match app_handle_clone {
         Some(handle) => {
             let s = handle.state::<crate::settings::SettingsState>();
@@ -429,7 +439,8 @@ fn module_auto_targets(
     path: &str,
     toggles: AutoBpToggles,
 ) -> Vec<(u64, &'static str, String)> {
-    let is_system = is_system_module_path(path);
+    let names = session.state.lock().unwrap().module_names();
+    let is_system = is_system_module_path(path, names.windows());
     let break_entry = if is_system { toggles.system_entry } else { toggles.user_entry };
     let break_tls = if is_system { toggles.system_tls } else { toggles.user_tls };
 
@@ -446,7 +457,7 @@ fn module_auto_targets(
         }
     };
 
-    let short = module_short_name(path);
+    let short = names.basename(path).to_owned();
     if break_entry {
         let entry_rva = info.nt_headers.OptionalHeader.AddressOfEntryPoint;
         // RVA 0 means no entry point (e.g. resource-only DLLs) — skip.
@@ -476,7 +487,7 @@ pub(crate) fn apply_auto_module_breakpoints(
     pid: u32,
     module_base: u64,
 ) -> bool {
-    let toggles = read_auto_settings(app_handle_clone);
+    let toggles = read_auto_settings(session, app_handle_clone);
     if !toggles.any() {
         return false;
     }
@@ -524,7 +535,7 @@ pub(crate) fn process_sync_auto_breakpoints(
     let gate = module_breakpoints::gate(&session.state);
     let _guard = gate.lock().unwrap();
     if !can_mutate_live(session, pid) { return; }
-    let toggles = read_auto_settings(app_handle_clone);
+    let toggles = read_auto_settings(session, app_handle_clone);
 
     // Desired address -> (group, name) across every loaded module. Empty when all
     // toggles are off — only stale removal can change anything then.
@@ -752,7 +763,7 @@ fn apply_enable_breakpoint(
         }
         let address = if bp.address == 0 && enabled {
             let state = session.state.lock().unwrap();
-            super::helpers::find_module_by_name(&state.modules, &bp.module_name)
+            super::helpers::find_module_by_name(&state, &bp.module_name)
                 .and_then(|m| m.base.checked_add(bp.module_offset))
                 .unwrap_or(0)
         } else {
@@ -895,7 +906,7 @@ pub(crate) fn refresh_breakpoint_source_lines_for_module(
     let targets: Vec<(String, u64)> = {
         let state = session.state.lock().unwrap();
         state.breakpoints.iter()
-            .filter(|bp| bp.is_active && bp.address != 0 && bp.module_name.eq_ignore_ascii_case(module_name))
+            .filter(|bp| bp.is_active && bp.address != 0 && state.module_names().equal(&bp.module_name, module_name))
             .map(|bp| (bp.id.clone(), bp.address))
             .collect()
     };
@@ -948,10 +959,11 @@ pub(crate) fn reapply_breakpoints_for_module(
 ) -> bool {
     let (breakpoints_to_apply, module_path) = {
         let state = session.state.lock().unwrap();
+        if state.linux_guest.is_some() { return false; } // Raw-address rows never bind in a managed run.
         let rows = state.breakpoints.iter()
             .filter(|bp| bp.module_target.is_none() && !bp.is_active
                 && (bp.address == 0 || bp.address.checked_sub(bp.module_offset) == Some(module_base))
-                && bp.module_name.eq_ignore_ascii_case(module_name))
+                && state.module_names().equal(&bp.module_name, module_name))
             .cloned()
             .collect::<Vec<_>>();
         if rows.is_empty() {
@@ -960,13 +972,22 @@ pub(crate) fn reapply_breakpoints_for_module(
         let path = state.modules.iter().find(|m| m.base == module_base).map(|m| m.name.clone());
         (rows, path)
     };
-    let current_fp = module_path.as_deref().and_then(module_file_fingerprint);
+    let current_fp = module_path.as_deref().and_then(|path| target_fingerprint(session, module_base, path));
+    let guest = session.state.lock().unwrap().linux_guest.is_some();
 
     let mut invalidated: usize = 0;
     let mut changed = false;
     let mut fingerprints_changed = false;
     for snap in breakpoints_to_apply {
         let Some(addr) = module_base.checked_add(snap.module_offset).filter(|addr| *addr != 0) else { continue };
+        if guest && current_fp.is_none() {
+            if let Some(bp) = session.state.lock().unwrap().breakpoints.iter_mut().find(|bp| bp.id == snap.id) {
+                let reason = "Guest module image unavailable; saved RVA not verified";
+                changed |= bp.binding_error.as_deref() != Some(reason);
+                bp.binding_error = Some(reason.into());
+            }
+            continue;
+        }
         // Only a definite mismatch invalidates; an unknown side (legacy entry,
         // uninspectable file) keeps today's trust-the-RVA behavior.
         let stale = matches!((&snap.module_fingerprint, &current_fp), (Some(s), Some(c)) if s != c);
@@ -1142,7 +1163,7 @@ fn arm_hardware_at(
         for m in &state.modules {
             let module_size = m.size.unwrap_or(0);
             if address >= m.base && (module_size == 0 || address < m.base + module_size) {
-                let name = module_short_name(&m.name).to_lowercase();
+                let name = state.module_names().key(&m.name);
                 found = Some((name, address - m.base));
                 break;
             }

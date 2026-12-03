@@ -7,6 +7,33 @@ use std::sync::{Arc, Mutex};
 pub use joybug_core::pe_image::OriginalModuleImage;
 
 use crate::state::SessionStateUI;
+use crate::guest_files::Mapping;
+use tauri::Emitter;
+
+fn image_status(app: Option<&tauri::AppHandle>, session: &str, mapping: &Mapping, size: u64, error: Option<&str>) {
+    if let Some(app) = app {
+        let _ = app.emit("guest-image-status", serde_json::json!({
+            "session_id":session,"base":format!("{:#x}",mapping.base),"size":size,"scope":mapping.scope(),"error":error
+        }));
+    }
+}
+
+pub(crate) fn build_guest_image(state: &Arc<Mutex<SessionStateUI>>, mapping: &Mapping) -> Result<Arc<OriginalModuleImage>, String> {
+    {
+        let s = state.lock().unwrap();
+        if !mapping.current(&s) { return Err("Guest module mapping retired".into()); }
+        if let Some(image) = s.original_images.get(&mapping.base) { return Ok(image.clone()); }
+    }
+    let file = mapping.module(state)?;
+    // The resolver never modifies a published copy. Every refresh creates a
+    // new generated path; the image holds this copy through its last reader.
+    let image = unsafe { OriginalModuleImage::map_immutable_elf(file.path(), mapping.base, file.clone()) }
+        .map_err(|e| format!("Cannot map {}: {e}", mapping.name))?;
+    if image.unavailable { return Err(format!("Cannot parse guest image {}", mapping.name)); }
+    let mut s = state.lock().unwrap();
+    if !mapping.current(&s) { return Err("Guest module unloaded while building image".into()); }
+    Ok(s.original_images.entry(mapping.base).or_insert_with(|| Arc::new(image)).clone())
+}
 
 /// Ensure the module containing `address` has an image entry (building it
 /// off-lock on first touch) and return a snapshot of all cached entries for
@@ -23,18 +50,44 @@ use crate::state::SessionStateUI;
 pub fn ensure_and_snapshot_images(
     state_arc: &Arc<Mutex<SessionStateUI>>,
     address: u64,
+    app: Option<&tauri::AppHandle>,
 ) -> Vec<Arc<OriginalModuleImage>> {
-    // Find the module covering `address` that isn't cached yet.
-    let missing: Option<(u64, String)> = {
-        let state = state_arc.lock().unwrap();
-        state
+    let missing = {
+        let s = state_arc.lock().unwrap();
+        if s.linux_guest.is_some() {
+            if let Some(module) = s.modules.iter().find(|m| m.contains(address)) {
+                if !s.original_images.contains_key(&module.base) {
+                    if let Ok(Some(mapping)) = Mapping::for_base(&s, module.base) {
+                        let size = module.size.unwrap_or(0) as u64;
+                        match mapping.begin_image() {
+                            Ok(true) => {
+                                let state = state_arc.clone();
+                                let handle = app.cloned();
+                                std::thread::spawn(move || {
+                                    let error = build_guest_image(&state, &mapping).err();
+                                    let s = state.lock().unwrap();
+                                    if mapping.current(&s) {
+                                        mapping.finish_image(error.as_deref());
+                                        image_status(handle.as_ref(), &s.id, &mapping, size, error.as_deref());
+                                    }
+                                });
+                            }
+                            Ok(false) => {}
+                            Err(error) => image_status(app, &s.id, &mapping, size, Some(&error)),
+                        }
+                    }
+                }
+            }
+            return s.original_images.values().cloned().collect();
+        }
+        s
             .modules
             .iter()
             .find(|m| {
                 let size = m.size.unwrap_or(0);
                 address >= m.base
                     && (size == 0 || address < m.base + size)
-                    && !state.original_images.contains_key(&m.base)
+                    && !s.original_images.contains_key(&m.base)
             })
             .map(|m| (m.base, m.name.clone()))
     };
@@ -43,7 +96,7 @@ pub fn ensure_and_snapshot_images(
     let built = missing.map(|(base, name)| (base, Arc::new(OriginalModuleImage::build(&name, base))));
 
     let mut state = state_arc.lock().unwrap();
-    if let Some((base, image)) = built {
+    if let Some((base, image)) = built.filter(|_| state.linux_guest.is_none()) {
         state.original_images.entry(base).or_insert(image);
     }
     state.original_images.values().cloned().collect()
@@ -61,15 +114,28 @@ pub fn ensure_and_snapshot_images(
 pub fn ensure_all_and_snapshot_images(
     state_arc: &Arc<Mutex<SessionStateUI>>,
     modules: &[(u64, String)],
-) -> Vec<Arc<OriginalModuleImage>> {
+) -> Result<Vec<Arc<OriginalModuleImage>>, String> {
+    let state = state_arc.lock().unwrap();
+    if state.linux_guest.is_some() {
+        // Capture every token in one snapshot before waiting for any transfer.
+        let mut mappings = Vec::with_capacity(modules.len());
+        for (base, name) in modules {
+            if name == "[vdso]" || name == "linux-vdso.so.1" { continue; }
+            let mapping = Mapping::for_base(&state, *base)?.ok_or("Guest run ended")?;
+            if mapping.name != *name { return Err("Guest mapping replaced during scan".into()); }
+            mappings.push(mapping);
+        }
+        drop(state);
+        return mappings.iter().map(|m| build_guest_image(state_arc, m)).collect();
+    }
     let missing: Vec<(u64, String)> = {
-        let state = state_arc.lock().unwrap();
         modules
             .iter()
             .filter(|(base, _)| !state.original_images.contains_key(base))
             .cloned()
             .collect()
     };
+    drop(state);
 
     let built: Vec<_> = missing
         .into_iter()
@@ -77,8 +143,9 @@ pub fn ensure_all_and_snapshot_images(
         .collect();
 
     let mut state = state_arc.lock().unwrap();
+    if state.linux_guest.is_some() { return Err("Target changed during image comparison".into()); }
     for (base, image) in built {
         state.original_images.entry(base).or_insert(image);
     }
-    state.original_images.values().cloned().collect()
+    Ok(state.original_images.values().cloned().collect())
 }

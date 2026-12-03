@@ -114,7 +114,7 @@ export const ContextRegisterView = () => {
   }, [sessionId]);
 
   // Only allow editing when paused
-  const onRegisterEdit = displayStatus === "Paused" ? handleRequestEdit : undefined;
+  const onRegisterEdit = displayStatus === "Paused" && !sessionData.session?.linux_guest ? handleRequestEdit : undefined;
 
   if (context) {
     return (

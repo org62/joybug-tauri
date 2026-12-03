@@ -48,6 +48,12 @@ export function isPausedSession(status: SessionStatus | string | undefined | nul
   return status === 'Paused';
 }
 
+/** Managed trap edits use the paused tracer, or only the saved record when
+ * stopped. Adding a named intent and renaming/regrouping are metadata only. */
+export function canEditManagedBreakpointBindings(status: SessionStatus): boolean {
+  return isPausedSession(status) || status === 'Stopped';
+}
+
 /**
  * True while the target executes live and values drift between reads: running
  * (invasive), or a non-invasive Open session. Used to gate polling loops.

@@ -7,15 +7,13 @@ import { parseAddress } from "@/lib/hexUtils";
 import { perfInvoke } from "@/lib/perf";
 
 export const ContextPseudocodeView = () => {
-  const { session, isPaused, canUseMemoryOps, modules, symbolStatuses, breakpointState, patchState, onNavigateToDisassembly } = useSessionContext();
+  const { session, graphScope, isPaused, canUseMemoryOps, modules, symbolStatuses, breakpointState, patchState, onNavigateToDisassembly } = useSessionContext();
   const sessionId = session?.id;
   const address = session?.current_event?.address;
-  const processId = session?.current_event?.process_id ?? session?.attach_pid ?? 0;
-  const pseudocodeScope = `session:${sessionId}:${processId}`;
 
   const decompile = useMemo<DecompileFn | null>(() => {
     if (!sessionId) return null;
-    return (target, client) => perfInvoke<DecompileOutcome>("decompile", "decompile_function", { sessionId, address: target, client }, sessionId);
+    return (target, client, guestScope) => perfInvoke<DecompileOutcome>("decompile", "decompile_function", { sessionId, address: target, client, guestScope }, sessionId);
   }, [sessionId]);
 
   // The view follows the PC only while the target stands still on it.
@@ -26,31 +24,34 @@ export const ContextPseudocodeView = () => {
   // its names) and the patches applied, which change what "memory differs
   // from the file" says.
   const patchRevision = patchState.revision;
+  const moduleAt = useCallback((target: bigint) => modules.find((m) => {
+    const base = parseAddress(m.base_address);
+    return base !== null && target >= base && target < base + BigInt(m.size);
+  }), [modules]);
+  const mappingFor = useCallback((target: bigint) => moduleAt(target)?.guest_scope ?? null, [moduleAt]);
   const inputsKeyFor = useCallback(
     (target: bigint) => {
-      const module = modules.find((m) => {
-        const base = parseAddress(m.base_address);
-        return base !== null && target >= base && target < base + BigInt(m.size);
-      });
+      const module = moduleAt(target);
       const status = module && symbolStatuses.find((s) => s.base_address === module.base_address);
       const symbols = status ? `${status.status}:${status.symbol_count ?? 0}:${status.pdb_path ?? ""}` : "";
       return `${symbols}|${patchRevision}`;
     },
-    [modules, symbolStatuses, patchRevision],
+    [moduleAt, symbolStatuses, patchRevision],
   );
 
   const breakpointAddresses = useBreakpointAddresses(breakpointState.breakpoints);
 
   return (
     <PseudocodeView
-      key={pseudocodeScope}
+      key={graphScope ?? "no-process"}
       decompile={decompile}
-      pseudocodeScope={pseudocodeScope}
+      pseudocodeScope={graphScope ?? "no-process"}
       canLoad={canUseMemoryOps}
       pcAddress={pcAddress}
       inputsKeyFor={inputsKeyFor}
+      mappingFor={session?.linux_guest ? mappingFor : undefined}
       breakpointAddresses={breakpointAddresses}
-      onToggleBreakpoint={breakpointState.toggleBreakpoint}
+      onToggleBreakpoint={session?.linux_guest ? undefined : breakpointState.toggleBreakpoint}
       onNavigateToDisassembly={onNavigateToDisassembly}
     />
   );

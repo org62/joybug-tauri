@@ -4,7 +4,7 @@ use joybug_core::protocol_io::PdbLoadOutcome;
 use tauri::{AppHandle, Emitter};
 use tracing::{debug, error, info, warn};
 
-use super::helpers::{module_key_at_base, module_short_name};
+use super::helpers::{module_key_at_base, ModuleNames};
 use super::module_breakpoints::{self, Instance};
 use super::types::{DebugSession, SymbolData};
 use crate::state::{SessionStateUI, SymbolOverrideInfo};
@@ -30,25 +30,25 @@ pub(crate) fn record_symbol_override(
     pdb_path: &str,
     force: bool,
 ) {
-    let (launch_command, overrides) = {
+    let (store_key, overrides) = {
         let mut state = state_arc.lock().unwrap();
         let Some(path) = state.modules.iter().find(|module| module.base == module_base).map(|module| module.name.clone()) else {
             warn!("record_symbol_override: no module at base 0x{:X}", module_base);
             return;
         };
-        let name = module_short_name(&path);
+        let name = state.module_names().basename(&path);
         let windows = module_breakpoints::target_windows(&state).unwrap_or(cfg!(windows));
         state.symbol_overrides.retain(|over| !same_override_image(over, &path, windows)
-            && !(over.module_path.is_none() && module_breakpoints::equal_selector(&over.module_name, &name, windows)));
+            && !(over.module_path.is_none() && module_breakpoints::equal_selector(&over.module_name, name, windows)));
         state.symbol_overrides.push(SymbolOverrideInfo {
-            module_name: name,
+            module_name: name.to_owned(),
             module_path: Some(path),
             pdb_path: pdb_path.to_string(),
             force,
         });
-        (state.launch_command.clone(), state.symbol_overrides.clone())
+        (state.target_store_key().into_owned(), state.symbol_overrides.clone())
     };
-    crate::symbol_store::save_symbol_overrides(&launch_command, &overrides);
+    crate::symbol_store::save_symbol_overrides(&store_key, &overrides);
 }
 
 /// Forget a module's persisted manual-PDB override (symbols unloaded by the
@@ -59,19 +59,19 @@ pub(crate) fn remove_symbol_override(state_arc: &Arc<Mutex<SessionStateUI>>, mod
         let Some(path) = state.modules.iter().find(|module| module.base == module_base).map(|module| module.name.clone()) else {
             return;
         };
-        let name = module_short_name(&path);
+        let name = state.module_names().basename(&path);
         let windows = module_breakpoints::target_windows(&state).unwrap_or(cfg!(windows));
         let before = state.symbol_overrides.len();
         state.symbol_overrides.retain(|over| !same_override_image(over, &path, windows)
-            && !(over.module_path.is_none() && module_breakpoints::equal_selector(&over.module_name, &name, windows)));
+            && !(over.module_path.is_none() && module_breakpoints::equal_selector(&over.module_name, name, windows)));
         if state.symbol_overrides.len() == before {
             None
         } else {
-            Some((state.launch_command.clone(), state.symbol_overrides.clone()))
+            Some((state.target_store_key().into_owned(), state.symbol_overrides.clone()))
         }
     };
-    if let Some((launch_command, overrides)) = saved {
-        crate::symbol_store::save_symbol_overrides(&launch_command, &overrides);
+    if let Some((store_key, overrides)) = saved {
+        crate::symbol_store::save_symbol_overrides(&store_key, &overrides);
     }
 }
 
@@ -81,20 +81,20 @@ pub(crate) fn remove_symbol_override(state_arc: &Arc<Mutex<SessionStateUI>>, mod
 /// store is read once per session, then written only on real transitions.
 fn with_failed_symbols(
     state_arc: &Arc<Mutex<SessionStateUI>>,
-    mutate: impl FnOnce(&mut Vec<String>) -> bool,
+    mutate: impl FnOnce(&mut Vec<String>, ModuleNames) -> bool,
 ) {
     let saved = {
         let mut state = state_arc.lock().unwrap();
         if state.failed_symbols_cache.is_none() {
-            let stored = crate::symbol_store::load_failed_symbols(&state.launch_command);
+            let stored = crate::symbol_store::load_failed_symbols(&state.target_store_key());
             state.failed_symbols_cache = Some(stored);
         }
-        let launch_command = state.launch_command.clone();
-        let cache = state.failed_symbols_cache.as_mut().unwrap();
-        mutate(cache).then(|| (launch_command, cache.clone()))
+        let names = state.module_names();
+        let changed = mutate(state.failed_symbols_cache.as_mut().unwrap(), names);
+        changed.then(|| (state.target_store_key().into_owned(), state.failed_symbols_cache.as_ref().unwrap().clone()))
     };
-    if let Some((launch_command, modules)) = saved {
-        crate::symbol_store::save_failed_symbols(&launch_command, &modules);
+    if let Some((store_key, modules)) = saved {
+        crate::symbol_store::save_failed_symbols(&store_key, &modules);
     }
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn sync_failed_symbols(
     state_arc: &Arc<Mutex<SessionStateUI>>,
     statuses: &[ModuleSymbolStatus],
 ) {
-    with_failed_symbols(state_arc, |stored| {
+    with_failed_symbols(state_arc, |stored, names| {
         let mut changed = false;
         for s in statuses {
             match &s.state {
@@ -114,7 +114,7 @@ pub(crate) fn sync_failed_symbols(
                 // and the deny entry must persist so the next session skips the
                 // download (and gets the export fallback again).
                 SymbolLoadState::Failed { .. } | SymbolLoadState::ExportsOnly { .. } => {
-                    let short = module_short_name(&s.module_path).to_lowercase();
+                    let short = names.key(&s.module_path);
                     if !stored.contains(&short) {
                         stored.push(short);
                         changed = true;
@@ -123,7 +123,7 @@ pub(crate) fn sync_failed_symbols(
                 // Nothing to forget while the list is empty — skips the
                 // per-module allocation on the steady-state poll.
                 SymbolLoadState::Loaded { .. } if !stored.is_empty() => {
-                    let short = module_short_name(&s.module_path).to_lowercase();
+                    let short = names.key(&s.module_path);
                     let before = stored.len();
                     stored.retain(|m| m != &short);
                     changed |= stored.len() != before;
@@ -144,7 +144,7 @@ pub(crate) fn forget_failed_symbol(state_arc: &Arc<Mutex<SessionStateUI>>, modul
     }) else {
         return;
     };
-    with_failed_symbols(state_arc, |stored| {
+    with_failed_symbols(state_arc, |stored, _| {
         let before = stored.len();
         stored.retain(|m| m != &short);
         stored.len() != before

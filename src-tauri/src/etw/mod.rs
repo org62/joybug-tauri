@@ -130,7 +130,9 @@ pub fn start_standalone_etw(
 
     // Watcher: end the session when the tracer writes its done marker (target
     // exited), or when the user has already stopped it.
+    let desktop = session_state.lock().unwrap().guest_lifecycle.desktop_use().map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
+        let _desktop = desktop;
         loop {
             std::thread::sleep(Duration::from_millis(1500));
             if matches!(

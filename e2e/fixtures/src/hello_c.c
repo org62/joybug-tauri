@@ -266,7 +266,8 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--thread-info") == 0)
         return run_thread_information_mode();
 #endif
-    start_parked_worker();
+    if (!(argc == 2 && strcmp(argv[1], "--single-thread") == 0))
+        start_parked_worker();
     int value = hello_c_marker(41);
     printf("main computed value=%d\n", value);
     fflush(stdout);

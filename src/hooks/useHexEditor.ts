@@ -206,6 +206,7 @@ export interface UseHexEditorOptions {
   scrollAnchor?: bigint | null;
   initialViewMode?: ViewMode;
   dataSource?: HexDataSource;
+  readOnly?: boolean;
   /** Changes when background symbol loading completes — re-resolves pointer-mode annotations. */
   symbolsRefreshKey?: string;
   /** Address to re-centre on (and make the relative-offset origin) every time
@@ -220,6 +221,7 @@ export interface UseHexEditorOptions {
 export function useHexEditor(options: UseHexEditorOptions): HexEditorState & HexEditorActions {
   const { sessionId, memoryViewId = 'memory', sessionStatus, registers = {}, resolveSymbol, initialAddress, scrollAnchor, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey, pointerSize = 8 } = options;
   const draft = dataSource?.draft;
+  const writable = !options.readOnly && (!dataSource || !!draft);
 
   // Whether the view has a byte source at all (live session or file).
   const active = !!sessionId || !!dataSource;
@@ -668,7 +670,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     const unitOffset = Math.floor(offset / config.bytesPerUnit) * config.bytesPerUnit;
 
     if (unitOffset < 0 || unitOffset >= memoryData.length) return;
-    if (dataSource && !draft) return;
+    if (!writable) return;
 
     setEditingOffset(unitOffset);
     setEditingColumn('hex');
@@ -676,22 +678,22 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     // Select all bytes in the unit
     const unitEnd = Math.min(unitOffset + config.bytesPerUnit - 1, memoryData.length - 1);
     setSelection(unitOffset, unitEnd);
-  }, [viewMode, memoryData.length, dataSource, draft, setSelection, pointerSize]);
+  }, [viewMode, memoryData.length, writable, setSelection, pointerSize]);
 
   // Start editing in ascii mode (click on ascii column)
   const startAsciiEdit = useCallback((offset: number) => {
     if (offset < 0 || offset >= memoryData.length) return;
-    if (dataSource && !draft) return;
+    if (!writable) return;
     setEditingOffset(offset);
     setEditingColumn('ascii');
     setEditBuffer("");
     setSelection(offset, offset);
-  }, [dataSource, draft, memoryData.length, setSelection]);
+  }, [writable, memoryData.length, setSelection]);
 
   // Handle key input - the main editing function
   const handleKeyInput = useCallback((key: string) => {
     // If no selection, nothing to edit
-    if (selectionStart === null || (dataSource && !draft)) return false;
+    if (selectionStart === null || !writable) return false;
 
     // Start editing at selection start if not already editing
     const offset = editingOffset ?? selectionStart;
@@ -766,7 +768,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       }
     }
     return false;
-  }, [selectionStart, editingOffset, editingColumn, editBuffer, baseAddress, dataSource, draft, stageBytes, memoryData.length, setSelection, viewMode, pointerSize]);
+  }, [selectionStart, editingOffset, editingColumn, editBuffer, baseAddress, writable, draft, stageBytes, memoryData.length, setSelection, viewMode, pointerSize]);
 
   // Cancel current edit
   const cancelEdit = useCallback(() => {
@@ -840,7 +842,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
   }, [selectionStart, selectionEnd, memoryData, baseAddress, sessionId, viewMode]);
 
   const pasteBytes = useCallback(async (mode: 'hex' | 'text') => {
-    if (dataSource && !draft) return;
+    if (!writable) return;
     if (selectionStart === null) {
       toastInfo('No cursor position for paste', sessionId);
       return;
@@ -924,11 +926,11 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     } catch (err) {
       toastError('Failed to read from clipboard', sessionId);
     }
-  }, [selectionStart, baseAddress, dataSource, draft, stageBytes, memoryData.length, sessionId, setSelection, viewMode, pointerSize]);
+  }, [selectionStart, baseAddress, writable, stageBytes, memoryData.length, sessionId, setSelection, viewMode, pointerSize]);
 
   // Apply pending changes by writing them back (to session memory or file).
   const applyPendingChanges = useCallback(async () => {
-    if (!active) return;
+    if (!active || !writable) return;
     if (draft) {
       if (draft.isWriting()) return;
       const count = draft.getSnapshot().size;
@@ -981,7 +983,7 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
       toastError(`Failed to write memory: ${errorMsg}`, sessionId);
       setIsLoading(false);
     }
-  }, [active, sessionId, draft, sessionChanges, baseAddress, refreshWindow]);
+  }, [active, writable, sessionId, draft, sessionChanges, baseAddress, refreshWindow]);
 
   // Discard pending changes
   const discardPendingChanges = useCallback(() => {

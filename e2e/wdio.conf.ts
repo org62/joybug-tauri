@@ -8,9 +8,9 @@
 //   JOYBUG_E2E_RELEASE=1 npm run test:e2e # the built binary (CI)
 
 import path from "path";
-import { browser } from "@wdio/globals";
+import { page } from "./helpers/pw";
 import { fileURLToPath } from "url";
-import { APP_ENV, TAURI_BINARY, finishRun, prepareRun } from "./helpers/app";
+import { APP_ENV, TAURI_BINARY, finishRun, prepareRun, waitForAppMount } from "./helpers/app";
 import { IS_WINDOWS } from "./helpers/launch-commands";
 import { QuietTauriWorkerService, TauriLaunchService } from "./helpers/tauri-service";
 
@@ -50,6 +50,14 @@ const TAURI_SERVICE_OPTIONS = {
   env: APP_ENV,
 };
 
+// Each new driver session has a new native window, including one created
+// mid-spec by reloadSession(). Give layout-dependent tests the same geometry
+// before returning control to them. Xvfb must be larger (e.g. 1920x1080).
+async function initializeWindow(): Promise<void> {
+  await waitForAppMount(page);
+  await page.setViewportSize({ width: 1600, height: 1000 });
+}
+
 export const config: WebdriverIO.Config = {
   runner: "local",
   // One group: every spec file runs in the same worker against the same app.
@@ -66,6 +74,10 @@ export const config: WebdriverIO.Config = {
       maxInstances: 1,
       "tauri:options": {
         application: TAURI_BINARY,
+        // EdgeDriver creates a different temporary WebView2 profile per session
+        // unless its launch capability pins the folder (an inherited env var
+        // alone does not). A desktop restart must reopen the same localStorage.
+        ...(IS_WINDOWS && { webviewOptions: { userDataFolder: APP_ENV.WEBVIEW2_USER_DATA_FOLDER } }),
       },
     } as WebdriverIO.Capabilities,
   ],
@@ -97,14 +109,8 @@ export const config: WebdriverIO.Config = {
   onPrepare: async () => {
     await prepareRun();
   },
-  // Once the app is up: a fixed window size so layout-dependent
-  // steps (dock panel widths, operand links in truncated rows, context-menu
-  // placement) see the same geometry on every host. The X screen must be
-  // larger than this: `xvfb-run -s "-screen 0 1920x1080x24"`.
-  before: async () => {
-    const { page } = await import("./helpers/pw");
-    await page.setViewportSize({ width: 1600, height: 1000 });
-  },
+  before: initializeWindow,
+  onReload: initializeWindow,
   onComplete: async () => {
     finishRun();
   },

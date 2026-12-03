@@ -76,10 +76,10 @@ pub fn read_memory_batch(
 /// bytes in the command result ("sync") instead of via an event. Unlike
 /// `read_memory_batch` (capped at 64 bytes), this supports arbitrary sizes — used
 /// to read a whole struct blob for the type overlay. `None` when the read fails
-/// (e.g. unmapped page). Async so the socket round-trip stays off the main thread —
-/// the type overlay calls this per node on a 500ms cadence.
+/// (e.g. unmapped page). Registered on the blocking IPC pool: the type overlay
+/// calls this per node on a 500ms cadence.
 #[tauri::command]
-pub async fn read_memory_sync(
+pub fn read_memory_sync(
     session_id: String,
     address: String,
     size: usize,

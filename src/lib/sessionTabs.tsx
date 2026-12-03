@@ -1,5 +1,6 @@
 import { imageTerms } from "@/lib/imageTerms";
 import React from "react";
+import type { SessionTarget } from "@/contexts/SessionTarget";
 import type { PlatformFeatures } from "@/contexts/PlatformContext";
 import {
   Code, Cpu, Box, Layers, ListTree, Search, HardDrive, MapPin, FileCode, FileDiff, Braces, GitFork,
@@ -161,8 +162,14 @@ export type SessionTabId = (typeof TAB_DEFS)[number]["id"];
 export const SESSION_TAB_DEFS: readonly SessionTabDef[] = TAB_DEFS;
 
 /** The tabs this platform can serve — what the Windows menu and palette list. */
-export function visibleSessionTabs(features: PlatformFeatures): SessionTabDef[] {
-  return SESSION_TAB_DEFS.filter((d) => !d.requires || features[d.requires]);
+const MANAGED_TABS = new Set<SessionTabId>([
+  "disassembly", "graph", "source", "pseudocode", "registers", "callstack", "threads", "handles",
+  "modules", "memory", "memory_regions", "symbols", "types", "peviewer", "breakpoints", "image_patches",
+]);
+
+export function visibleSessionTabs(target: SessionTarget): SessionTabDef[] {
+  return SESSION_TAB_DEFS.filter((d) => (!d.requires || target.features[d.requires]) &&
+    (!target.managed || MANAGED_TABS.has(d.id as SessionTabId)));
 }
 
 const SESSION_TAB_BY_ID = new Map<string, SessionTabDef>(SESSION_TAB_DEFS.map((d) => [d.id, d]));

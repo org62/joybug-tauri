@@ -21,15 +21,15 @@ export const ContextAssemblyView = () => {
 
   const isPaused = sessionData.isPaused;
   const sessionId = sessionData?.session?.id;
-  const processId = currentEvent?.process_id ?? sessionData.session?.attach_pid ?? 0;
 
   // Quick emulation is a session capability, so the hook lives in this wrapper —
   // the shared AssemblyView (also hosted by the PE viewer) just receives the state.
   // Auto-emulation is disabled for sandbox sessions: the probes are server-side
   // work reached over the guest's TCP link, and auto-firing them on every step
   // stalled stepping by ~8s each. The user can still trigger a probe by hand.
+  const managed = !!sessionData.session?.linux_guest;
   const isSandbox = !!sessionData?.session?.sandbox;
-  const emulation = useQuickEmulation(sessionId, isPaused, pcAddress ?? undefined, !isSandbox);
+  const emulation = useQuickEmulation(managed ? undefined : sessionId, isPaused, pcAddress ?? undefined, !isSandbox);
 
   const { breakpoints, toggleBreakpoint, setHardwareBreakpoint } = sessionData.breakpointState;
   const { assemblePatch, restoreImageBytes } = sessionData.patchState;
@@ -41,7 +41,7 @@ export const ContextAssemblyView = () => {
     <AssemblyView
       key={sessionData.graphScope ?? "no-process"}
       sessionId={sessionId}
-      pseudocodeScope={`session:${sessionId}:${processId}`}
+      pseudocodeScope={sessionData.graphScope ?? "no-process"}
       graphTarget={sessionData.graphTarget}
       canLoad={sessionData.graphScope !== null}
       pcAddress={pcAddress}
@@ -49,13 +49,13 @@ export const ContextAssemblyView = () => {
       registers={registers}
       resolveSymbol={resolveSymbol}
       breakpointAddresses={breakpointAddresses}
-      emulation={emulation}
-      onToggleBreakpoint={toggleBreakpoint}
-      onToggleSingleShotBreakpoint={(address) => toggleBreakpoint(address, true)}
-      onSetHardwareBreakpoint={setHardwareBreakpoint}
-      onAssemblePatch={assemblePatch}
-      onRestoreImageBytes={restoreImageBytes}
-      onAddBookmark={(addr, asmText) => addBookmark({ kind: 'code', address: addr, asmText })}
+      emulation={managed ? undefined : emulation}
+      onToggleBreakpoint={managed ? undefined : toggleBreakpoint}
+      onToggleSingleShotBreakpoint={managed ? undefined : (address) => toggleBreakpoint(address, true)}
+      onSetHardwareBreakpoint={managed ? undefined : setHardwareBreakpoint}
+      onAssemblePatch={managed ? undefined : assemblePatch}
+      onRestoreImageBytes={managed ? undefined : restoreImageBytes}
+      onAddBookmark={managed ? undefined : (addr, asmText) => addBookmark({ kind: 'code', address: addr, asmText })}
       symbolStates={sessionData.symbolStates}
       modules={sessionData.modules}
       onNavigateToSource={sessionData.onNavigateToSource}

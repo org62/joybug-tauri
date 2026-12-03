@@ -1,8 +1,8 @@
 /**
  * How the UI names the executable image format and its artifacts on the
  * target platform: "PE Viewer" / "DLL" / "PDB" on Windows, "ELF Viewer" /
- * "shared object" / "debug file" on Linux. The target OS is the host OS
- * (every session is local), so callers pass `usePlatform().os`.
+ * "shared object" / "debug file" on Linux. Session views use the target OS;
+ * desktop-wide affordances keep using the host platform.
  */
 export interface ImageTerms {
   /** The format's name: "PE" / "ELF". */

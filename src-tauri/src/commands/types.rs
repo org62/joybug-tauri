@@ -6,6 +6,8 @@ pub struct ModuleData {
     pub base_address: String,
     pub size: u64,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_scope: Option<String>,
 }
 
 #[derive(serde::Serialize)]

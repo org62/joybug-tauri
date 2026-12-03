@@ -115,19 +115,32 @@ pub fn get_session_modules(
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
     // Polled every second while live — map the cached list under the lock instead
     // of cloning the whole Vec, and only fall back to OOB when the cache is empty.
-    let to_data = |module: &joybug_core::protocol_io::ModuleInfo| ModuleData {
+    let to_data = |module: &joybug_core::protocol_io::ModuleInfo, guest_scope| ModuleData {
         name: module.name.clone(),
         base_address: format!("0x{:X}", module.base),
         size: module.size.unwrap_or(0),
         path: module.name.clone(),
+        guest_scope,
     };
-    let cached: Vec<ModuleData> = { session_arc.lock().unwrap().modules.iter().map(to_data).collect() };
+    let cached: Vec<ModuleData> = {
+        let state = session_arc.lock().unwrap();
+        let run = state.guest_lifecycle.active_run();
+        state.modules.iter().map(|module| {
+            let scope = run.as_ref().and_then(|r| {
+                let (_, token, _) = state.breakpoint_modules.file_mapping(module.base)?;
+                Some(crate::guest_files::Mapping::scope_for(r, token))
+            });
+            to_data(module, scope)
+        }).collect()
+    };
     if !cached.is_empty() {
         return Ok(cached);
     }
     let modules = super::with_oob_client(&session_arc, &session_id, &oob_pool, |oob, pid| oob.list_modules(pid).unwrap_or_default())
         .unwrap_or_default();
-    Ok(modules.iter().map(to_data).collect())
+    // The OOB inventory is not a loader-event snapshot: it cannot vouch for a
+    // guest load token. The loader event publishes the binding when available.
+    Ok(modules.iter().map(|module| to_data(module, None)).collect())
 }
 
 #[tauri::command]

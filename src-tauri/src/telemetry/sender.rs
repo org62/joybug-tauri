@@ -275,12 +275,13 @@ fn describe_sessions(app: &AppHandle, anonymizer: &mut super::anonymize::Anonymi
         map.iter().map(|(id, state)| (id.clone(), state.clone())).collect()
     };
     for (id, state) in sessions {
-        let (modules, sandbox, arch) = {
+        let (modules, sandbox, arch, windows) = {
             let state = state.lock().unwrap();
             (
                 state.modules.iter().map(|m| (m.name.clone(), m.size.unwrap_or(0))).collect::<Vec<_>>(),
                 state.sandbox.is_some(),
                 state.arch.map(|_| format!("{:?}", state.target_arch()).to_ascii_lowercase()),
+                state.module_names().windows(),
             )
         };
         // Until the target reports its architecture there is nothing to say yet.
@@ -292,7 +293,7 @@ fn describe_sessions(app: &AppHandle, anonymizer: &mut super::anonymize::Anonymi
             lines.push(Line::Session(SessionLine { s: token, mode: mode.into(), arch }));
         }
         for (path, size) in modules {
-            let system = crate::session::helpers::is_system_module_path(&path);
+            let system = crate::session::helpers::is_system_module_path(&path, windows);
             anonymizer.module(&path, size, system);
         }
     }

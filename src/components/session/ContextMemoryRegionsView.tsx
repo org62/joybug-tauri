@@ -384,7 +384,7 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
         <Button
           variant="outline"
           size="xs"
-          disabled={!sessionData.canUseMemoryOps || selectedProtectable.length === 0}
+          disabled={!!sessionData.session?.linux_guest || !sessionData.canUseMemoryOps || selectedProtectable.length === 0}
           onClick={() => setProtectTargets(selectedProtectable.map(toProtectTarget))}
           title="Change the protection of the selected regions"
           data-testid="memory-regions-protect-selected"
@@ -395,7 +395,7 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
         <Button
           variant="outline"
           size="icon-xs"
-          disabled={!sessionData.canUseMemoryOps}
+          disabled={!!sessionData.session?.linux_guest || !sessionData.canUseMemoryOps}
           onClick={() => setProtectTargets([])}
           title="Change the protection of an address range"
           data-testid="memory-regions-protect-range"
@@ -568,7 +568,7 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
             return (
               <ContextMenuItem
                 icon={<Shield />}
-                disabled={!sessionData.canUseMemoryOps || targets.length === 0}
+                disabled={!!sessionData.session?.linux_guest || !sessionData.canUseMemoryOps || targets.length === 0}
                 onClick={() => setProtectTargets(targets)}
               >
                 Change Protection…{targets.length > 1 ? ` (${targets.length})` : ''}

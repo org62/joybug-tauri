@@ -127,28 +127,36 @@ async function fillOptionalSessionFields(page: Page, opts: CreateSessionOptions)
   }
 }
 
-/**
- * Open the "Create Process" dialog from the Debugger page. The header button
- * is a Radix DialogTrigger: it *toggles*, so it is only clicked once no dialog
- * is left (a previous step's dialog may still be closing). The click is
- * confirmed by the dialog appearing and retried otherwise — a click can be
- * lost to a dev-server page reload (see `server.watch.ignored` in
- * vite.config.ts for the one known cause), which this reports when it happens.
- */
-async function openCreateProcessDialog(page: Page): Promise<void> {
+/** Activate the real header control with Enter: recent session notifications
+ * can cover its pointer hit area. Wait for the prior dialog to finish closing
+ * first because this control is a Radix toggle. */
+export async function openCreateProcessDialog(page: Page): Promise<void> {
   await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 5_000 });
-  const dialog = page.getByRole("dialog").filter({ hasText: /Create Process/ });
-  let attempts = 0;
-  await expect(async () => {
-    attempts++;
-    // Header trigger; .first() avoids the empty-state button that shares the
-    // label when no sessions exist.
-    await page.getByRole("button", { name: /Create Process/i }).first().click();
-    await expect(dialog).toBeVisible({ timeout: 2_000 });
-  }).toPass({ timeout: 10_000, intervals: [100] });
-  if (attempts > 1) {
-    console.log(`[e2e] the Create Process dialog needed ${attempts} clicks to open (page reloaded?)`);
-  }
+  const trigger = page.getByRole("button", { name: "Create Process", exact: true }).first();
+  await expect(trigger).toBeVisible();
+  await trigger.press("Enter");
+  await expect(page.getByRole("dialog").filter({ hasText: /Create Process/ })).toBeVisible();
+}
+
+/** Choose the exact discovered target; never navigate by list index or container name. */
+export async function chooseLinuxGuest(page: Page, kind: "docker" | "wsl", identity: string): Promise<void> {
+  const combo = page.getByRole("dialog").getByRole("combobox", {
+    name: kind === "docker" ? "Docker container" : "WSL distribution",
+  });
+  await expect(combo).toBeEnabled({ timeout: 30_000 });
+  // Radix guards the pointerup from the press that opened the menu. WebKit's
+  // element-click endpoint can leave the item highlighted but not selected.
+  // Open with the keyboard and commit the explicitly focused item with Enter.
+  await combo.press("ArrowDown");
+  // Accessible names collapse spaces; "Lab One" and "Lab  One" can be different distros.
+  const escaped = await page.evaluate((id) => CSS.escape(id), identity);
+  const attribute = kind === "docker" ? "data-container-id" : "data-distribution";
+  const option = page.locator(`[role="option"][${attribute}="${escaped}"]`);
+  await option.hover();
+  await expect(option).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(combo).toHaveAttribute("aria-expanded", "false");
+  await expect.poll(() => combo.getAttribute(attribute)).toBe(identity);
 }
 
 /**

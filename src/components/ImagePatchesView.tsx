@@ -14,6 +14,7 @@ interface ImagePatchesViewProps {
   capped: boolean;
   scanning: boolean;
   scanned: boolean;
+  scanError?: string;
   /** True when a scan can run now (a process is reachable — paused, running,
    *  or opened non-invasively). */
   canScan: boolean;
@@ -32,6 +33,7 @@ export function ImagePatchesView({
   capped,
   scanning,
   scanned,
+  scanError,
   canScan,
   onScan,
   onRestore,
@@ -55,7 +57,9 @@ export function ImagePatchesView({
     if (scanning && patches.length === 0) {
       return <LoadingState title="Scanning modules..." />;
     }
-    const { title, subtitle } = !scanned
+    const { title, subtitle } = scanError
+      ? { title: "Image comparison unavailable", subtitle: scanError }
+      : !scanned
       ? { title: "Not scanned yet", subtitle: "Start or open a process to scan its loaded modules for image patches" }
       : patches.length === 0
         ? { title: "No image patches", subtitle: "In-memory code matches the on-disk module images" }

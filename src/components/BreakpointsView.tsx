@@ -29,11 +29,12 @@ const FIXED_COLS_PX = 24 + 32 + 16 + 152;
 
 interface BreakpointsViewProps {
   breakpoints: Breakpoint[];
-  onToggleBreakpoint: (address: string) => void;
+  onToggleBreakpoint?: (address: string) => void;
   /** Batch set from a pasted list; omit to hide the list affordance. */
   onAddBreakpoints?: (addresses: string[], group?: string, singleShot?: boolean) => Promise<boolean>;
   onAddModuleBreakpoint?: (moduleName: string, target: ModuleBreakpointTarget) => Promise<void>;
   onRetryModuleBreakpoint?: (id: string) => void;
+  canEditBindings: boolean;
   onRemoveBreakpoint: (id: string) => void;
   onRemoveBreakpoints: (ids: string[]) => void;
   onEnableBreakpoint: (id: string, enabled: boolean) => void;
@@ -49,7 +50,7 @@ interface BreakpointsViewProps {
 }
 
 /** Breakpoint dot color depends on bp_kind: red software, amber hardware, violet watchpoint (access trace) */
-function BreakpointDot({ enabled, isActive, kind, onClick }: { enabled: boolean; isActive: boolean; kind: string; onClick: () => void }) {
+function BreakpointDot({ enabled, isActive, kind, disabled, onClick }: { enabled: boolean; isActive: boolean; kind: string; disabled: boolean; onClick: () => void }) {
   const activeColor = kind === "watchpoint" ? "bg-syn-patched" : kind === "hardware" ? "bg-syn-state" : "bg-destructive";
   const pendingColor = kind === "watchpoint" ? "border-syn-patched" : kind === "hardware" ? "border-syn-state" : "border-destructive";
   const prefix = kind === "watchpoint" ? "Watch: " : kind === "hardware" ? "HW: " : "";
@@ -59,6 +60,7 @@ function BreakpointDot({ enabled, isActive, kind, onClick }: { enabled: boolean;
       variant="ghost"
       size="icon-xs"
       className="w-4 h-4 p-0 shrink-0 hover:bg-transparent"
+      disabled={disabled}
       onClick={(e) => { e.stopPropagation(); onClick(); }}
       title={
         prefix +
@@ -83,6 +85,7 @@ export function BreakpointsView({
   onAddBreakpoints,
   onAddModuleBreakpoint,
   onRetryModuleBreakpoint,
+  canEditBindings,
   onRemoveBreakpoint,
   onRemoveBreakpoints,
   onEnableBreakpoint,
@@ -109,7 +112,7 @@ export function BreakpointsView({
   const [removeAllOpen, setRemoveAllOpen] = useState(false);
 
   const handleAddBreakpoint = useCallback((address: bigint) => {
-    onToggleBreakpoint(`0x${address.toString(16)}`);
+    onToggleBreakpoint?.(`0x${address.toString(16)}`);
     setAddressInput("");
   }, [onToggleBreakpoint]);
 
@@ -187,6 +190,7 @@ export function BreakpointsView({
             enabled={bp.enabled}
             isActive={bp.is_active}
             kind={bp.bp_kind}
+            disabled={!canEditBindings}
             onClick={() => onEnableBreakpoint(bp.id, !bp.enabled)}
           />
         </span>
@@ -283,6 +287,7 @@ export function BreakpointsView({
               variant="ghost"
               size="icon-xs"
               className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive transition-opacity"
+              disabled={!canEditBindings}
               onClick={() => onRemoveBreakpoint(bp.id)}
               title="Remove breakpoint"
             >
@@ -305,11 +310,13 @@ export function BreakpointsView({
         }}
         onEnableGroup={onEnableBreakpointGroup}
         onDeleteGroup={onRemoveBreakpoints}
+        canEnableGroup={canEditBindings}
+        canDeleteGroup={canEditBindings}
         renderItem={renderBreakpointRow}
         groupDotColor="red"
         renderToolbar={() => (
           <PanelToolbar>
-            <AddressExpressionInput
+            {onToggleBreakpoint && <AddressExpressionInput
               value={addressInput}
               onChange={setAddressInput}
               onResolve={handleAddBreakpoint}
@@ -321,7 +328,7 @@ export function BreakpointsView({
               buttonTitle="Add breakpoint"
               historyKey="bp-address"
               disabled={!canUseMemoryOps}
-            />
+            />}
             {onAddBreakpoints && (
               <Button
                 variant="outline"
@@ -348,13 +355,12 @@ export function BreakpointsView({
                 <PackagePlus />
               </Button>
             )}
-            {/* Not gated on the process: removal is a persisted-config edit. */}
             <Button
               variant="ghost"
               size="icon-xs"
               className="shrink-0 text-muted-foreground hover:text-destructive"
               title="Remove all breakpoints"
-              disabled={breakpoints.length === 0}
+              disabled={!canEditBindings || breakpoints.length === 0}
               onClick={() => setRemoveAllOpen(true)}
               data-testid="breakpoints-remove-all"
             >
@@ -390,7 +396,7 @@ export function BreakpointsView({
           <div className="text-center">
             <span className="block h-12 w-12 rounded-full border-4 border-muted-foreground/40 mx-auto mb-4 opacity-50" />
             <p className="text-base font-medium">No breakpoints set</p>
-            <p className="text-sm mt-1">Right-click in disassembly to toggle</p>
+            <p className="text-sm mt-1">{onToggleBreakpoint ? "Right-click in disassembly to toggle" : "Add a module breakpoint by symbol name"}</p>
           </div>
         )}
       />
@@ -401,6 +407,7 @@ export function BreakpointsView({
         return (
           <ContextMenu x={contextMenu.x} y={contextMenu.y} onClose={closeContextMenu}>
             <ContextMenuItem
+              disabled={!canEditBindings}
               onClick={() => {
                 if (bp) onEnableBreakpoint(bp.id, !bp.enabled);
               }}
@@ -408,7 +415,7 @@ export function BreakpointsView({
               {bp?.enabled ? "Disable" : "Enable"}
             </ContextMenuItem>
             {onRetryModuleBreakpoint && bp?.module_target && bp.enabled && !bp.is_active && (
-              <ContextMenuItem onClick={() => onRetryModuleBreakpoint(bp.id)}>
+              <ContextMenuItem disabled={!canEditBindings} onClick={() => onRetryModuleBreakpoint(bp.id)}>
                 Retry binding
               </ContextMenuItem>
             )}
@@ -431,6 +438,7 @@ export function BreakpointsView({
             <ContextMenuSeparator />
             <ContextMenuItem
               destructive
+              disabled={!canEditBindings}
               onClick={() => onRemoveBreakpoint(contextMenu.data.breakpointId)}
             >
               Remove
@@ -469,6 +477,7 @@ export function BreakpointsView({
             <Button variant="outline" onClick={() => setRemoveAllOpen(false)}>Cancel</Button>
             <Button
               variant="destructive"
+              disabled={!canEditBindings}
               onClick={() => {
                 onRemoveBreakpoints(breakpoints.map((b) => b.id));
                 setRemoveAllOpen(false);

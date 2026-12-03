@@ -125,6 +125,9 @@ pub async fn get_session_nt_block_overlay(
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
     let tid_hint = {
         let state = session_arc.lock().unwrap();
+        if state.linux_guest.is_some() {
+            return Err(Error::InvalidSessionState("NT overlays are unavailable on Linux guests".into()));
+        }
         state.current_event.as_ref().map(|ev| ev.tid())
     };
     super::run_blocking(move || {

@@ -31,6 +31,7 @@ interface PseudocodeViewProps {
   /** File hosts: the address to open on. */
   initialAddress?: bigint | null;
   inputsKeyFor?: (address: bigint) => string;
+  mappingFor?: (address: bigint) => string | null;
   /** Uppercase-hex breakpoint addresses, for gutter dots. */
   breakpointAddresses?: Set<string>;
   onToggleBreakpoint?: (address: string) => void;
@@ -49,6 +50,7 @@ export function PseudocodeView({
   pcAddress,
   initialAddress,
   inputsKeyFor,
+  mappingFor,
   breakpointAddresses,
   onToggleBreakpoint,
   onNavigateToDisassembly,
@@ -61,6 +63,7 @@ export function PseudocodeView({
     pcAddress,
     initialAddress,
     inputsKeyFor,
+    mappingFor,
     navigation: pseudocodeNavigation,
   });
 

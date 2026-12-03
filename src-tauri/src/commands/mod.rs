@@ -10,6 +10,8 @@ mod etw_trace;
 #[path = "etw_trace_unsupported.rs"]
 mod etw_trace;
 mod graph;
+mod guest_lifecycle;
+pub(crate) mod guest_ipc;
 mod jit_debugger;
 mod jobs;
 mod logging;
@@ -63,15 +65,92 @@ pub use updates::*;
 pub use watchpoints::*;
 pub use window_state::*;
 
+pub(crate) use guest_lifecycle::{GuestLifecycle, shutdown_guest_sessions};
 use std::sync::{Arc, Mutex};
 use crate::error::{Error, Result};
 use crate::session::UICommand;
 use crate::state::{SessionStateUI, SessionStatesMap, SessionStatusUI};
 
+/// A captured run endpoint. An empty guest URL can never become the TCP
+/// default; every lane of that run is opened by its exact provider lease.
+pub(crate) enum SessionConnector {
+    Tcp(String),
+    Guest(Arc<crate::linux_guest::GuestRun>),
+}
+
+impl SessionConnector {
+    pub(crate) fn for_state(state: &SessionStateUI) -> Result<Self> {
+        if state.linux_guest.is_none() {
+            return Ok(Self::Tcp(state.server_url.clone()));
+        }
+        state.guest_lifecycle.active_run().map(Self::Guest)
+            .ok_or_else(|| Error::InvalidSessionState("Guest process unavailable".into()))
+    }
+
+    fn connect(&self, state: &Arc<Mutex<SessionStateUI>>) -> Result<crate::session::types::DebugSession> {
+        use joybug_core::protocol_io::DebugSession;
+        match self {
+            Self::Tcp(url) => DebugSession::new(state.clone(), Some(url)),
+            Self::Guest(run) => DebugSession::from_stream(state.clone(), run.connect().map_err(Error::ConnectionFailed)?),
+        }.map_err(|e| Error::ConnectionFailed(e.to_string()))
+    }
+
+    pub(crate) fn primary(&self, state: &Arc<Mutex<SessionStateUI>>) -> Result<crate::session::types::DebugSession> {
+        let client = self.connect(state)?;
+        if let Self::Guest(run) = self {
+            let exit = client.stream.lock().unwrap().relay_exit()
+                .ok_or_else(|| Error::ConnectionFailed("Guest primary is not a relay".into()))?;
+            let wake = guest_lifecycle::wake_on_disconnect(state, run);
+            tauri::async_runtime::spawn(async move {
+                if let Some(cause) = exit.wait().await { wake(cause); }
+            });
+        }
+        Ok(client)
+    }
+
+    fn oob(&self, state: &Arc<Mutex<SessionStateUI>>) -> Result<crate::session::types::DebugSession> {
+        let client = self.connect(state)?;
+        client.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .map_err(|e| Error::ConnectionFailed(e.to_string()))?;
+        Ok(client)
+    }
+}
+
+fn check_guest_command(state: &SessionStateUI, command: &UICommand) -> Result<()> {
+    if state.linux_guest.is_none() { return Ok(()); }
+    if matches!(command, UICommand::ToggleBreakpoint { .. } | UICommand::SetBreakpoints { .. } | UICommand::SyncAutoBreakpoints) {
+        return Err(Error::InvalidSessionState("Managed guest breakpoints require an exact module symbol name".into()));
+    }
+    if command.mutates_target() || matches!(command,
+        UICommand::SetHardwareBreakpoint { .. } | UICommand::StartWatchpointTrace { .. }
+        | UICommand::StopWatchpointTrace { .. } | UICommand::ToggleBookmarkLock { .. }
+    ) {
+        return Err(Error::InvalidSessionState("This operation is disabled for managed guest debugging".into()));
+    }
+    if let UICommand::SelectThread { tid } | UICommand::GetThreadCallStack { tid, .. } = command {
+        if !state.current_event.as_ref().is_some_and(|event| event.tid() == *tid)
+            && !state.threads.iter().any(|thread| thread.tid == *tid)
+        {
+            return Err(Error::InvalidParameter("Thread does not belong to the guest process".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Parse a hex string (with or without "0x" prefix) into u64.
 pub(crate) fn parse_hex_u64(s: &str, label: &str) -> Result<u64> {
     u64::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16)
         .map_err(|e| Error::InvalidParameter(format!("Invalid {} '{}': {}", label, s, e)))
+}
+
+/// Argument parsing for controls admitted directly by the invoke handler.
+/// Use the same deserializer and ACL context as `#[tauri::command]`.
+pub(super) fn ingress_arg<'a, T: tauri::ipc::CommandArg<'a, tauri::Wry>>(
+    invoke: &'a tauri::ipc::Invoke, command: &'static str, key: &'static str,
+) -> std::result::Result<T, tauri::ipc::InvokeError> {
+    T::from_command(tauri::ipc::CommandItem {
+        plugin: None, name: command, key, message: &invoke.message, acl: &invoke.acl,
+    })
 }
 
 /// Await `f` on the blocking pool. Heavy filesystem/parse work in an async
@@ -102,6 +181,7 @@ fn send_paused_command(
 
     let ui_sender = {
         let state = session_state.lock().unwrap();
+        check_guest_command(&state, &command)?;
         if !matches!(state.status, SessionStatusUI::Paused) {
             return Err(Error::InvalidSessionState(
                 "Session must be paused".to_string(),
@@ -163,21 +243,62 @@ pub(crate) fn is_stopped(session_state: &Arc<Mutex<SessionStateUI>>) -> bool {
     matches!(session_state.lock().unwrap().status, SessionStatusUI::Stopped)
 }
 
+pub(crate) struct OobClient {
+    client: crate::session::types::DebugSession,
+    _guest: Option<guest_lifecycle::GuestUse>,
+    _desktop: Option<Arc<()>>,
+}
+impl std::ops::Deref for OobClient {
+    type Target = crate::session::types::DebugSession;
+    fn deref(&self) -> &Self::Target { &self.client }
+}
+impl std::ops::DerefMut for OobClient {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.client }
+}
+
+/// Admission is a state-lock operation; opening the transport is blocking.
+/// Keep those separate so a delayed worker cannot select a later run.
+enum PinnedConnector {
+    Tcp(String, Arc<()>),
+    Guest(guest_lifecycle::GuestUse),
+}
+
+impl PinnedConnector {
+    fn capture(state: &mut SessionStateUI) -> Result<Self> {
+        if state.linux_guest.is_some() {
+            state.guest_lifecycle.acquire().map(Self::Guest)
+                .ok_or_else(|| Error::InvalidSessionState("Guest process unavailable".into()))
+        } else {
+            Ok(Self::Tcp(state.server_url.clone(), state.guest_lifecycle.desktop_use()?))
+        }
+    }
+
+    /// Unlike a read, Pause/Terminate must never use an Open session's PID.
+    fn for_event(state: &mut SessionStateUI) -> Result<Option<(Self, u32)>> {
+        let Some(pid) = state.current_event.as_ref().map(|event| event.pid()) else { return Ok(None) };
+        Ok(Some((Self::capture(state)?, pid)))
+    }
+
+    fn open(self, state: &Arc<Mutex<SessionStateUI>>) -> Result<OobClient> {
+        let (client, guest, desktop) = match self {
+            Self::Tcp(url, guard) => (SessionConnector::Tcp(url).oob(state)?, None, Some(guard)),
+            Self::Guest(guard) => (SessionConnector::Guest(guard.run().clone()).oob(state)?, Some(guard), None),
+        };
+        Ok(OobClient { client, _guest: guest, _desktop: desktop })
+    }
+}
+
 /// Create an OOB joybug-core client sharing the real session's state.
 /// Returns (oob_client, pid).
 pub(crate) fn create_oob_client(
     session_state: &Arc<Mutex<SessionStateUI>>,
-) -> Result<(crate::session::types::DebugSession, u32)> {
-    let pid = oob_pid(session_state)?;
-    let server_url = session_state.lock().unwrap().server_url.clone();
-    let client = joybug_core::protocol_io::DebugSession::new(session_state.clone(), Some(&server_url))
-        .map_err(|e| Error::ConnectionFailed(e.to_string()))?;
-    // OOB clients do request/response, so bound the wait — a stalled/half-open
-    // server (possible over a network) must not hang the calling command thread.
-    // The debug-loop client (built separately in session/runner.rs) is left
-    // blocking on purpose, since it waits arbitrarily long between debug events.
-    let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-    Ok((client, pid))
+) -> Result<(OobClient, u32)> {
+    let (connector, pid) = {
+        let mut state = session_state.lock().unwrap();
+        let pid = target_pid(&state)?;
+        (PinnedConnector::capture(&mut state)?, pid)
+    };
+    Ok((connector.open(session_state)?, pid))
 }
 
 /// One reused OOB connection for a session, pinned to the pid it was opened for.
@@ -185,6 +306,33 @@ pub(crate) struct OobConn {
     client: crate::session::types::DebugSession,
     pid: u32,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OobLane { Live, Scan, Snapshot }
+
+#[derive(Default)]
+struct OobSlot {
+    connection: Option<OobConn>,
+    scan_lost: bool,
+}
+
+impl OobSlot {
+    fn evict(&mut self, lane: OobLane) {
+        self.connection = None;
+        self.scan_lost |= lane == OobLane::Scan;
+    }
+
+    fn discard_closed(&mut self, lane: OobLane) -> Result<()> {
+        if self.connection.as_ref().is_some_and(|c| c.client.stream.lock().unwrap().is_closed()) {
+            self.evict(lane);
+        }
+        if self.scan_lost {
+            return Err(Error::ConnectionFailed("Guest scan relay closed: its scanner state was lost. Restart the session to start over.".into()));
+        }
+        Ok(())
+    }
+}
+
+type SessionSlots = Mutex<std::collections::HashMap<String, Arc<Mutex<OobSlot>>>>;
 
 /// Pool of long-lived OOB clients, one per session. Holds three independent
 /// connections per session:
@@ -196,32 +344,41 @@ pub(crate) struct OobConn {
 /// Per-session inner locks keep sessions from serialising.
 #[derive(Default)]
 pub struct OobPool {
-    live: Mutex<std::collections::HashMap<String, Arc<Mutex<Option<OobConn>>>>>,
-    scan: Mutex<std::collections::HashMap<String, Arc<Mutex<Option<OobConn>>>>>,
-    snapshot: Mutex<std::collections::HashMap<String, Arc<Mutex<Option<OobConn>>>>>,
+    live: SessionSlots,
+    scan: SessionSlots,
+    snapshot: SessionSlots,
 }
 
 impl OobPool {
+    /// Detach all three slots atomically with a mode transition. Socket/child
+    /// destruction belongs to the caller, outside the session lock.
+    fn take(&self, session_id: &str) -> [Option<Arc<Mutex<OobSlot>>>; 3] {
+        [&self.live, &self.scan, &self.snapshot].map(|lane| lane.lock().unwrap().remove(session_id))
+    }
+
     /// Drop a session's pooled connections (call on stop/delete so the sockets and
     /// their server-side connections — including scanners and freezes — are released).
     pub(crate) fn remove(&self, session_id: &str) {
-        self.live.lock().unwrap().remove(session_id);
-        self.scan.lock().unwrap().remove(session_id);
-        self.snapshot.lock().unwrap().remove(session_id);
+        drop(self.take(session_id));
     }
 }
 
 /// Resolve a session's OOB target pid: prefer the running/paused debug event's
 /// pid; fall back to a non-invasive session's opened pid (which has no debug event).
 pub(crate) fn oob_pid(session_arc: &Arc<Mutex<SessionStateUI>>) -> Result<u32> {
+    target_pid(&session_arc.lock().unwrap())
+}
+
+fn target_pid(state: &SessionStateUI) -> Result<u32> {
     let pid = {
-        let state = session_arc.lock().unwrap();
-        // A stopped session has no live target: fast-fail so background pollers
-        // that are still in flight when the session stops return immediately,
+        // Fast-fail background polls that are still in flight when the session stops,
         // instead of slow-failing (~seconds) against the dying server and
         // serialising ahead of stop/delete on the command executor.
         if matches!(state.status, SessionStatusUI::Stopped) {
             return Err(Error::InvalidSessionState("Session is stopped".to_string()));
+        }
+        if state.linux_guest.is_some() && !state.guest_lifecycle.active() {
+            return Err(Error::InvalidSessionState("Guest process unavailable".into()));
         }
         state
             .current_event
@@ -260,7 +417,11 @@ pub(crate) fn paused_or_oob(
     fallback: impl FnOnce(&mut crate::session::types::DebugSession, u32),
 ) -> Result<()> {
     let session_arc = get_session_arc(session_id, session_states)?;
+    check_guest_command(&session_arc.lock().unwrap(), &command)?;
     if try_send_paused_command(&session_arc, command).is_err() {
+        if guest_ipc::paused_ingress() {
+            return Err(Error::InvalidSessionState("The guest is no longer paused".into()));
+        }
         with_oob_client(&session_arc, session_id, pool, fallback)?;
     }
     Ok(())
@@ -289,6 +450,7 @@ pub(crate) fn paused_or_offline_or_oob(
     offline: impl FnOnce(),
     fallback: impl FnOnce(&mut crate::session::types::DebugSession, u32),
 ) -> Result<Route> {
+    check_guest_command(&session_arc.lock().unwrap(), &command)?;
     if try_send_paused_command(session_arc, command).is_ok() {
         return Ok(Route::Paused);
     }
@@ -296,54 +458,81 @@ pub(crate) fn paused_or_offline_or_oob(
         offline();
         return Ok(Route::Offline);
     }
+    if session_arc.lock().unwrap().linux_guest.is_some() {
+        return Err(Error::InvalidSessionState("Pause the guest before changing active breakpoints".into()));
+    }
     with_oob_client(session_arc, session_id, pool, fallback)?;
     Ok(Route::Oob)
 }
 
-/// Shared body for the pooled-connection helpers. `map` selects which per-session
-/// connection (live vs scan). When `probe` is true, a cheap liveness check
-/// reconnects a dead socket before running `f`.
+/// Guest slots belong to the run, not to its saved session or a reusable PID.
+/// TCP sessions keep their existing liveness probe except on the stateful scan lane.
 fn with_pooled_client<R>(
     session_arc: &Arc<Mutex<SessionStateUI>>,
     session_id: &str,
-    map: &Mutex<std::collections::HashMap<String, Arc<Mutex<Option<OobConn>>>>>,
-    probe: bool,
+    pool: &OobPool,
+    lane: OobLane,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
-    let pid = oob_pid(session_arc)?;
+    // Acquire a use under the session lock. A retired guest gate rejects new
+    // callers and the retiring worker drains earlier ones before completing.
     let mut span = crate::telemetry::span("app.oob_request");
 
-    // Get (or create) this session's slot without holding the map lock during I/O.
-    let slot_arc = {
-        let mut map = map.lock().unwrap();
-        map.entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone()
+    let (pid, guest, _desktop) = {
+        let mut state = session_arc.lock().unwrap();
+        let pid = target_pid(&state)?;
+        let guest = state.guest_lifecycle.acquire();
+        let desktop = if guest.is_none() { Some(state.guest_lifecycle.desktop_use()?) } else { None };
+        (pid, guest, desktop)
     };
-    let mut slot = slot_arc.lock().unwrap();
+    let tcp_slot;
+    let slot = if let Some(user) = &guest {
+        user.slot(lane)
+    } else {
+        let map = match lane { OobLane::Live => &pool.live, OobLane::Scan => &pool.scan, OobLane::Snapshot => &pool.snapshot };
+        let mut slots = map.lock().unwrap();
+        tcp_slot = slots.get(session_id).cloned().unwrap_or_else(|| slots.entry(session_id.into()).or_default().clone());
+        tcp_slot.as_ref()
+    };
+    let connect = || {
+        let connector = match &guest {
+            Some(user) => SessionConnector::Guest(user.run().clone()),
+            None => {
+                let state = session_arc.lock().unwrap();
+                if state.linux_guest.is_some() || target_pid(&state)? != pid {
+                    return Err(Error::InvalidSessionState("Process changed".into()));
+                }
+                SessionConnector::Tcp(state.server_url.clone())
+            }
+        };
+        connector.oob(session_arc)
+    };
+    let mut slot = slot.lock().unwrap();
+    if guest.is_some() { slot.discard_closed(lane)?; }
 
     // (Re)connect if absent or the pid changed since the connection was opened.
-    if !matches!(slot.as_ref(), Some(c) if c.pid == pid) {
-        let (client, _) = create_oob_client(session_arc)?;
-        *slot = Some(OobConn { client, pid });
+    if !matches!(slot.connection.as_ref(), Some(c) if c.pid == pid) {
+        let client = connect()?;
+        slot.connection = Some(OobConn { client, pid });
         span.attr("connected", 1);
     }
 
     // Liveness probe: if the socket died (server/process gone), reconnect once.
-    // Skipped for scan connections so it never disturbs in-flight scanner state.
-    if probe {
+    if lane != OobLane::Scan && guest.is_none() {
         let started = std::time::Instant::now();
-        let conn = slot.as_mut().unwrap();
+        let conn = slot.connection.as_mut().unwrap();
         if conn.client.list_modules(pid).is_err() {
-            let (client, _) = create_oob_client(session_arc)?;
-            conn.client = client;
+            conn.client = connect()?;
             span.attr("connected", 1);
         }
         span.attr_elapsed("probe_us", started);
     }
 
-    let conn = slot.as_mut().unwrap();
-    Ok(f(&mut conn.client, pid))
+    let conn = slot.connection.as_mut().unwrap();
+    let result = f(&mut conn.client, pid);
+    // Never replay `f`: it may already have changed target or scanner state.
+    if guest.is_some() { slot.discard_closed(lane)?; }
+    Ok(result)
 }
 
 /// Run `f` with the reused **live** OOB client for `session_id`, (re)connecting when
@@ -355,7 +544,7 @@ pub(crate) fn with_oob_client<R>(
     pool: &OobPool,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
-    with_pooled_client(session_arc, session_id, &pool.live, true, f)
+    with_pooled_client(session_arc, session_id, pool, OobLane::Live, f)
 }
 
 /// Run `f` with the reused **scan** OOB client for `session_id`. Stateful memory /
@@ -368,7 +557,7 @@ pub(crate) fn with_oob_scan_client<R>(
     pool: &OobPool,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
-    with_pooled_client(session_arc, session_id, &pool.scan, false, f)
+    with_pooled_client(session_arc, session_id, pool, OobLane::Scan, f)
 }
 
 /// Run `f` with the reused **snapshot** OOB client for `session_id` — the
@@ -379,7 +568,7 @@ pub(crate) fn with_oob_snapshot_client<R>(
     pool: &OobPool,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
-    with_pooled_client(session_arc, session_id, &pool.snapshot, true, f)
+    with_pooled_client(session_arc, session_id, pool, OobLane::Snapshot, f)
 }
 
 /// Target architecture of a session (see [`SessionStateUI::target_arch`]).

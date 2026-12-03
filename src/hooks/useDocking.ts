@@ -13,6 +13,8 @@ export interface TabPlacement {
 
 export interface DockingConfig {
   storagePrefix?: string;
+  /** Filter unsupported persisted tabs and direct/history navigation in this host. */
+  allowsTab?: (id: string) => boolean;
   initialLayout: LayoutData;
   /** Initial selected tabs, without changing which panels are open. */
   initialSelectedTabs?: readonly string[] | null;
@@ -254,6 +256,21 @@ function collectTabIds(box: any): string[] {
   return Array.from(ids);
 }
 
+function filterSavedLayout(layout: LayoutData, allowed: (id: string) => boolean) {
+  function visit(box: BoxData) {
+    for (const child of box.children) {
+      if ("children" in child) visit(child);
+      else {
+        child.tabs = child.tabs.filter(tab => !!tab.id && allowed(tab.id));
+        if (!child.tabs.some(tab => tab.id === child.activeId)) child.activeId = child.tabs[0]?.id;
+      }
+    }
+  }
+  for (const box of [layout.dockbox, layout.floatbox, layout.maxbox, layout.windowbox]) {
+    if (box) visit(box);
+  }
+}
+
 export function useDocking(config: DockingConfig): DockingState & DockingOperations {
   const {
     storagePrefix = "rc-dock",
@@ -263,6 +280,7 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
     tabContentFactory,
     onTabsChanged,
     placement,
+    allowsTab,
   } = config;
 
   const LAYOUT_STORAGE_KEY = `${storagePrefix}.layout`;
@@ -273,7 +291,11 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
     let layout = initialLayout;
     try {
       const savedLayout = localStorage.getItem(LAYOUT_STORAGE_KEY);
-      if (savedLayout) layout = JSON.parse(savedLayout);
+      if (savedLayout) {
+        const saved: LayoutData = JSON.parse(savedLayout);
+        if (allowsTab) filterSavedLayout(saved, allowsTab);
+        layout = saved;
+      }
     } catch { /* use the configured layout */ }
     if (config.initialSelectedTabs === undefined) return layout;
     return layoutWithSelection(layout, config.initialSelectedTabs ?? selectedTabs(initialLayout));
@@ -284,7 +306,15 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
   }>(() => {
     try {
       const savedTabs = localStorage.getItem(TABS_STORAGE_KEY);
-      return savedTabs ? JSON.parse(savedTabs) : initialTabContents;
+      if (!savedTabs) return initialTabContents;
+      const saved = JSON.parse(savedTabs);
+      if (allowsTab) {
+        for (const id of Object.keys(saved)) {
+          if (!allowsTab(id)) delete saved[id];
+          else if (initialTabContents[id]) saved[id] = initialTabContents[id];
+        }
+      }
+      return saved;
     } catch {
       return initialTabContents;
     }
@@ -488,6 +518,7 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
   }, [initialLayout, initialTabContents, LAYOUT_STORAGE_KEY, TAB_ID_COUNTER_STORAGE_KEY, onTabsChanged]);
 
   const toggleTab = React.useCallback((tabId: string) => {
+    if (allowsTab && !allowsTab(tabId)) return;
     setLayout((currentLayout) => {
       const { exists, isActive } = findTabState(currentLayout.dockbox, tabId);
 
@@ -535,9 +566,10 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
 
       return newLayout;
     });
-  }, [LAYOUT_STORAGE_KEY, onTabsChanged, placement]);
+  }, [LAYOUT_STORAGE_KEY, onTabsChanged, placement, allowsTab]);
 
   const showTab = React.useCallback((tabId: string, opts?: { recordHistory?: boolean }) => {
+    if (allowsTab && !allowsTab(tabId)) return;
     setLayout((currentLayout) => {
       const { exists, isActive } = findTabState(currentLayout.dockbox, tabId);
 
@@ -571,7 +603,7 @@ export function useDocking(config: DockingConfig): DockingState & DockingOperati
 
       return newLayout;
     });
-  }, [LAYOUT_STORAGE_KEY, onTabsChanged, placement]);
+  }, [LAYOUT_STORAGE_KEY, onTabsChanged, placement, allowsTab]);
 
   const getSelectedTabs = React.useCallback(() => selectedTabs(layoutRef.current), []);
 

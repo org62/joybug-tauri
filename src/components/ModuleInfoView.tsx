@@ -16,7 +16,7 @@ import { PeStructureTree, PE_TREE_MIN_WIDTH } from '@/components/pe/PeStructureT
 import { AddrModeSelect } from '@/components/pe/AddrModeSelect';
 import { AddrMode, AddrTriple, buildMapping, formatAddr } from '@/lib/peAddress';
 import { imageTerms } from '@/lib/imageTerms';
-import { usePlatform } from '@/hooks/usePlatform';
+import { useTargetPlatform } from '@/contexts/SessionTarget';
 
 interface ModuleInfoViewProps {
   modules: Module[];
@@ -49,7 +49,7 @@ export const ModuleInfoView: React.FC<ModuleInfoViewProps> = ({
     [modules, selectedModuleBase]
   );
   const [mode, setMode] = useState<AddrMode>('va');
-  const terms = imageTerms(usePlatform().os);
+  const terms = imageTerms(useTargetPlatform().os);
 
   // The tree's big groups (imports/exports/exception) virtualize inline
   // against this panel viewport, so the panel has a single scroll region.

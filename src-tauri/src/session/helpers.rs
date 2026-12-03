@@ -66,11 +66,7 @@ pub(crate) fn match_target_pid(
 
 /// Extracts the filename (without extension) from a module path
 pub(crate) fn extract_module_name(module_path: &str) -> String {
-    std::path::Path::new(module_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(module_path)
-        .to_string()
+    ModuleNames::Desktop.stem(module_path).to_owned()
 }
 
 /// Clones the current module list from the shared session state.
@@ -160,31 +156,76 @@ pub(crate) fn effective_op_str(inst: &joybug_core::interfaces::Instruction) -> S
 
 /// Extracts just the filename from a full module path (e.g. "C:\Windows\ntdll.dll" -> "ntdll.dll").
 pub(crate) fn module_short_name(full_path: &str) -> String {
-    std::path::Path::new(full_path)
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_else(|| full_path.to_string())
+    ModuleNames::Desktop.basename(full_path).to_owned()
 }
 
-/// Lowercased short name of the module loaded at `module_base`, or None when
-/// no module matches. This is the identity key for the per-target persistence
-/// stores (symbol overrides, failed symbols, breakpoints, patches) — keyed by
-/// name, not base, so it survives ASLR. Every base-keyed store mutation should
-/// resolve its key through here.
+/// Saved pre-guest records use desktop path parsing and case-folded names.
+/// Managed Linux targets have POSIX filenames even on a Windows desktop.
+#[derive(Clone, Copy)]
+pub(crate) enum ModuleNames {
+    Desktop,
+    LinuxGuest,
+}
+
+impl SessionStateUI {
+    pub(crate) fn module_names(&self) -> ModuleNames {
+        if self.linux_guest.is_some() { ModuleNames::LinuxGuest } else { ModuleNames::Desktop }
+    }
+}
+
+impl ModuleNames {
+    pub(crate) fn windows(self) -> bool {
+        matches!(self, Self::Desktop) && cfg!(windows)
+    }
+
+    pub(crate) fn basename(self, path: &str) -> &str {
+        match self {
+            Self::LinuxGuest => path.rsplit('/').next().unwrap_or(path),
+            Self::Desktop => std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
+        }
+    }
+
+    pub(crate) fn stem(self, path: &str) -> &str {
+        if matches!(self, Self::Desktop) {
+            return std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path);
+        }
+        let name = self.basename(path);
+        name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty() && name != "..")
+            .map_or(name, |(stem, _)| stem)
+    }
+
+    pub(crate) fn key(self, path: &str) -> String {
+        let name = self.basename(path);
+        match self {
+            Self::LinuxGuest => name.to_owned(),
+            Self::Desktop => name.to_lowercase(),
+        }
+    }
+
+    pub(crate) fn equal(self, left: &str, right: &str) -> bool {
+        match self {
+            Self::LinuxGuest => left == right,
+            Self::Desktop if left.is_ascii() && right.is_ascii() => left.eq_ignore_ascii_case(right),
+            Self::Desktop => left.chars().flat_map(char::to_lowercase).eq(right.chars().flat_map(char::to_lowercase)),
+        }
+    }
+}
+
+/// Module's short-name persistence key, independent of ASLR.
 pub(crate) fn module_key_at_base(state: &SessionStateUI, module_base: u64) -> Option<String> {
     state
         .modules
         .iter()
         .find(|m| m.base == module_base)
-        .map(|m| module_short_name(&m.name).to_lowercase())
+        .map(|m| state.module_names().key(&m.name))
 }
 
 /// True when a module's full path lives under the OS's system directories
 /// (Windows: `\Windows\System32\` or `\Windows\SysWOW64\`; Linux: `/lib`,
 /// `/lib64`, `/usr/lib`, `/usr/lib64`, `/usr/local/lib` and the vdso) — used to
 /// split settings-driven auto breakpoints into "user" vs "system" module scopes.
-pub(crate) fn is_system_module_path(full_path: &str) -> bool {
-    if cfg!(windows) {
+pub(crate) fn is_system_module_path(full_path: &str, windows: bool) -> bool {
+    if windows {
         let p = full_path.to_ascii_lowercase().replace('/', "\\");
         return p.contains(r"\windows\system32\") || p.contains(r"\windows\syswow64\");
     }
@@ -194,17 +235,13 @@ pub(crate) fn is_system_module_path(full_path: &str) -> bool {
             .any(|prefix| full_path.starts_with(prefix))
 }
 
-/// Finds a module by a user-supplied identifier: case-insensitive full path or
-/// short file name (e.g. "ntdll.dll"). The one resolution rule for commands
-/// that take a module name from the frontend.
+/// Match a user-supplied full path or short filename using the target's rules.
 pub(crate) fn find_module_by_name<'a>(
-    modules: &'a [joybug_core::protocol_io::ModuleInfo],
+    state: &'a SessionStateUI,
     name: &str,
 ) -> Option<&'a joybug_core::protocol_io::ModuleInfo> {
-    modules.iter().find(|m| {
-        m.name.eq_ignore_ascii_case(name)
-            || module_short_name(&m.name).eq_ignore_ascii_case(name)
-    })
+    let names = state.module_names();
+    state.modules.iter().find(|m| names.equal(&m.name, name) || names.equal(names.basename(&m.name), name))
 }
 
 /// Reports a step error to the UI logger and toast.
@@ -286,6 +323,7 @@ pub(crate) fn update_session_from_event(state: &mut SessionStateUI, event: &joyb
         joybug_core::protocol_io::DebugEvent::DllUnloaded { base_of_dll, .. } => {
             state.modules.retain(|m| m.base != *base_of_dll);
             state.original_images.remove(base_of_dll);
+            if let Some(run) = state.guest_lifecycle.active_run() { run.files.unload(*base_of_dll); }
             state.region_annotation_cache.sections.remove(base_of_dll);
             info!("Removed module at 0x{:X}", base_of_dll);
         }

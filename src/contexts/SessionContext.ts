@@ -5,6 +5,7 @@ import type { PatchState } from "@/hooks/usePatches";
 import type { BookmarkState } from "@/hooks/useBookmarks";
 import type { WatchpointTraceState } from "@/hooks/useWatchpointTrace";
 import type { SandboxLaunchConfig, EtwConfig } from "@/lib/sandbox";
+import type { LinuxGuest } from "@/lib/linuxGuest";
 import type { CallStackFrame } from "@/components/CallStackFrameList";
 import type { DisassemblyGraphTarget } from "@/lib/navigationStore";
 
@@ -82,6 +83,7 @@ export interface DebugSession {
   non_invasive: boolean;
   /** Windows Sandbox config when this session runs its target in a sandbox. */
   sandbox: SandboxLaunchConfig | null;
+  linux_guest?: LinuxGuest | null;
   /** Session-level (host) ETW config; present ⇒ the ETW panel is active. */
   etw: EtwConfig | null;
   status: SessionStatus;
@@ -159,6 +161,8 @@ export interface Module {
   base_address: string;
   size: number;
   path: string;
+  /** Run/load identity; addresses alone do not identify a managed guest ELF. */
+  guest_scope?: string;
 }
 
 export type SymbolStatusKind = "loaded" | "exports_only" | "loading" | "failed" | "not_requested";
@@ -265,9 +269,9 @@ export interface SessionContextData {
   lineTablesReadyKey: string;
   loadModules: () => Promise<Module[]>;
   loadThreads: () => Promise<Thread[]>;
-  loadModulePdb: (baseAddress: string, pdbPath: string, force: boolean) => Promise<PdbLoadResult>;
-  retryModuleSymbols: (baseAddress: string) => Promise<void>;
-  unloadModuleSymbols: (baseAddress: string) => Promise<void>;
+  loadModulePdb: (baseAddress: string, pdbPath: string, force: boolean, guestScope?: string) => Promise<PdbLoadResult>;
+  retryModuleSymbols: (baseAddress: string, guestScope?: string) => Promise<void>;
+  unloadModuleSymbols: (baseAddress: string, guestScope?: string) => Promise<void>;
   searchSymbols: (pattern: string, limit?: number) => Promise<Symbol[]>;
   breakpointState: BreakpointState;
   patchState: PatchState;

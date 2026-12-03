@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
 import { BreakpointsView } from '@/components/BreakpointsView';
-import { contextToRegisters } from '@/lib/sessionHelpers';
+import { canEditManagedBreakpointBindings, contextToRegisters } from '@/lib/sessionHelpers';
 import { useSymbolResolver } from '@/hooks/useSymbolResolver';
 
 export function ContextBreakpointsView() {
@@ -29,9 +29,10 @@ export function ContextBreakpointsView() {
   return (
     <BreakpointsView
       breakpoints={breakpoints}
-      onToggleBreakpoint={toggleBreakpoint}
-      onAddBreakpoints={addBreakpoints}
+      onToggleBreakpoint={sessionData.session?.linux_guest ? undefined : toggleBreakpoint}
+      onAddBreakpoints={sessionData.session?.linux_guest ? undefined : addBreakpoints}
       onAddModuleBreakpoint={sessionData.session ? addModuleBreakpoint : undefined}
+      canEditBindings={!sessionData.session?.linux_guest || canEditManagedBreakpointBindings(sessionData.session.status)}
       onRetryModuleBreakpoint={sessionData.canUseMemoryOps && !sessionData.session?.non_invasive
         ? (id) => enableBreakpoint(id, true) : undefined}
       onRemoveBreakpoint={removeBreakpoint}

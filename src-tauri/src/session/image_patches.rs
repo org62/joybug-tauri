@@ -34,6 +34,14 @@ struct DiffRun {
     current: Vec<u8>,
 }
 
+/// Both transport setup and the comparison itself can fail. Publish one wire
+/// shape; the view already knows whether its target is managed.
+pub(crate) fn emit_scan_failure(app: &AppHandle, session_id: &str, error: &str) {
+    #[derive(Clone, serde::Serialize)]
+    struct Failure<'a> { session_id: &'a str, error: &'a str }
+    let _ = app.emit("image-patches-scan-failed", Failure { session_id, error });
+}
+
 /// Diff every loaded module's executable sections against its on-disk image
 /// and emit the modified runs on `image-patches-updated`. Active software
 /// breakpoints (0xCC written by the debugger itself) are excluded from the
@@ -58,7 +66,7 @@ pub(crate) fn process_scan_image_patches(
     let mut bytes_read = 0u64;
     let mut reads = 0u64;
 
-    let (session_id, bp_addrs, patch_ranges) = {
+    let (session_id, bp_addrs, patch_ranges, guest) = {
         let state = session.state.lock().unwrap();
         let bps: HashSet<u64> = state
             .breakpoints
@@ -66,17 +74,37 @@ pub(crate) fn process_scan_image_patches(
             .filter(|bp| bp.is_active && bp.bp_kind == "software" && bp.address != 0)
             .map(|bp| bp.address)
             .collect();
-        (state.id.clone(), bps, applied_patch_ranges(&state))
+        (state.id.clone(), bps, applied_patch_ranges(&state), state.guest_lifecycle.active_run())
     };
 
-    let modules = modules_or_enumerate(session, pid);
+    let fail = |error: &str| {
+        if !cancel.is_cancelled() && !guest.as_ref().is_some_and(|run| run.is_cancelled()) {
+            if let Some(h) = app_handle_clone {
+                emit_scan_failure(h, &session_id, error);
+            }
+        }
+    };
+
+    let modules = if guest.is_some() {
+        match session.list_modules(pid) {
+            Ok(modules) if !modules.is_empty() => modules,
+            Ok(_) => { fail("Guest module inventory is empty"); return; }
+            Err(error) => { fail(&format!("Cannot list guest modules: {error}")); return; }
+        }
+    } else { modules_or_enumerate(session, pid) };
     let module_names: HashMap<u64, String> = modules
         .iter()
         .map(|m| (m.base, module_short_name(&m.name)))
         .collect();
 
     // Ensure every loaded module has an image entry, then take one snapshot.
-    let images = ensure_all_and_snapshot_images(&session.state, &module_image_keys(&modules));
+    let images = match ensure_all_and_snapshot_images(&session.state, &module_image_keys(&modules)) {
+        Ok(images) => images,
+        Err(error) => {
+            fail(&error);
+            return;
+        }
+    };
 
     let disasm = match CapstoneDisassembler::new() {
         Ok(d) => Some(d),
@@ -104,6 +132,7 @@ pub(crate) fn process_scan_image_patches(
                 let live = match session.read_memory(pid, va, len) {
                     Ok(b) => b,
                     Err(e) => {
+                        if guest.is_some() { fail(&format!("Cannot compare guest memory at {va:#x}: {e}")); return; }
                         warn!("Image patch scan: read failed at 0x{:X}: {}", va, e);
                         va += len as u64;
                         continue;
@@ -112,9 +141,11 @@ pub(crate) fn process_scan_image_patches(
                 // A short read still gets compared; the loop then resumes at the
                 // first unread byte instead of skipping the chunk's remainder.
                 let cmp_len = live.len().min(len);
+                if guest.is_some() && cmp_len == 0 { fail("Guest memory unavailable during image comparison"); return; }
                 bytes_read += cmp_len as u64;
                 let advance = if cmp_len > 0 { cmp_len } else { len };
                 let Some(orig) = image.bytes_at(va, cmp_len) else {
+                    if guest.is_some() { fail(&format!("No original guest image bytes at {va:#x}")); return; }
                     va += advance as u64;
                     continue;
                 };
@@ -151,6 +182,7 @@ pub(crate) fn process_scan_image_patches(
             }
         }
     }
+    if guest.is_some() && bytes_read == 0 { fail("No guest executable image bytes were compared"); return; }
 
     debug!("Image patch scan: {} modified runs (capped={})", runs.len(), capped);
     span.attr("reads", reads);
@@ -240,6 +272,13 @@ pub(crate) fn process_scan_image_patches(
         return;
     }
     if let Some(ref handle) = app_handle_clone {
+        if let Some(run) = &guest {
+            let state = session.state.lock().unwrap();
+            if !state.guest_lifecycle.active_run().is_some_and(|r| std::sync::Arc::ptr_eq(&r, run)) { return; }
+            if images.iter().any(|image| !state.original_images.get(&image.base()).is_some_and(|current| std::sync::Arc::ptr_eq(image, current))) {
+                fail("Guest module unloaded during comparison"); return;
+            }
+        }
         let payload = ImagePatchesResult { session_id, patches: entries, capped };
         if let Err(e) = handle.emit("image-patches-updated", &payload) {
             error!("Failed to emit image-patches-updated event: {}", e);

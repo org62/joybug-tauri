@@ -4,7 +4,6 @@ use tracing::{debug, error, info, warn};
 
 use super::breakpoints::{arm_bp_of_kind, disarm_software, emit_breakpoints_event};
 use super::module_breakpoints;
-use super::helpers::module_short_name;
 use super::types::DebugSession;
 use crate::state::{PatchInfo, SessionStateUI};
 
@@ -30,7 +29,7 @@ fn emit_assemble_patch_error(
 
 pub(crate) fn persist_patches(session_state: &Arc<Mutex<SessionStateUI>>) {
     let state = session_state.lock().unwrap();
-    crate::patch_store::save_patches(&state.launch_command, &state.patches);
+    crate::patch_store::save_patches(&state.target_store_key(), &state.patches);
 }
 
 /// `changed = true` marks a view-affecting change (bumps `patches_revision`);
@@ -198,13 +197,12 @@ fn nop_bytes(arch: joybug_core::interfaces::Architecture) -> &'static [u8] {
     }
 }
 
-/// Find the module containing `address` and return its canonical lowercased short
-/// name plus offset. Falls back to ("unknown", address) for unresolved ranges.
+/// Find the persisted module name and offset; use ("unknown", address) outside a mapping.
 fn resolve_module_for_patch(state: &SessionStateUI, address: u64) -> (String, u64) {
     for m in &state.modules {
         let module_size = m.size.unwrap_or(0);
         if address >= m.base && (module_size == 0 || address < m.base + module_size) {
-            return (module_short_name(&m.name).to_lowercase(), address - m.base);
+            return (state.module_names().key(&m.name), address - m.base);
         }
     }
     ("unknown".to_string(), address)
@@ -541,7 +539,7 @@ pub(crate) fn reapply_patches_for_module(
     let pending: Vec<(String, u64, bool, Vec<u8>)> = {
         let state = session.state.lock().unwrap();
         state.patches.iter()
-            .filter(|p| !p.is_applied && p.module_name.eq_ignore_ascii_case(module_name))
+            .filter(|p| !p.is_applied && state.module_names().equal(&p.module_name, module_name))
             .map(|p| (p.id.clone(), module_base + p.module_offset, p.enabled, p.patched_bytes.clone()))
             .collect()
     };
@@ -631,7 +629,10 @@ pub(crate) fn process_restore_image_bytes(
         .filter(|m| m.contains(address))
         .map(|m| (m.base, m.name))
         .collect();
-    let images = crate::session::image_cache::ensure_all_and_snapshot_images(&session.state, &covering);
+    let images = match crate::session::image_cache::ensure_all_and_snapshot_images(&session.state, &covering) {
+        Ok(images) => images,
+        Err(error) => { emit_assemble_patch_error(session, app_handle_clone, error); return; }
+    };
     let Some(image) = images
         .iter()
         .find(|im| !im.unavailable && im.contains(address) && im.is_code(address))
@@ -722,8 +723,9 @@ pub(crate) fn deactivate_patches_for_module(
     module_name: &str,
 ) {
     let mut deactivated = false;
+    let names = state.module_names();
     for patch in &mut state.patches {
-        if patch.module_name.eq_ignore_ascii_case(module_name) && patch.is_applied {
+        if names.equal(&patch.module_name, module_name) && patch.is_applied {
             patch.is_applied = false;
             patch.address = 0;
             deactivated = true;

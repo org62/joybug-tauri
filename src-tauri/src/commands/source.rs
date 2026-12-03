@@ -7,11 +7,12 @@ use crate::session::UICommand;
 use crate::settings::SettingsState;
 use crate::state::SessionStatesMap;
 use super::source_index::{self, ChecksumKind, IndexedFile, LineIndex};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
 use tracing::{debug, info};
+use crate::guest_files::{CopyFile, Mapping};
 
 #[tauri::command]
 pub fn resolve_address_to_line(
@@ -51,11 +52,14 @@ pub fn get_source_file_line_map(
         &session_states,
         &oob_pool,
         UICommand::GetSourceFileLineMap { module_base: module_base_val, file_path: file_path_cmd, start_line, end_line },
-        |oob, pid| match oob.get_source_file_line_map(pid, module_base_val, &file_path, start_line, end_line) {
-            Ok((file, entries)) => emit_source_file_line_map(
-                &app_handle, session_id.clone(), module_base_val, file_path.clone(), file, entries,
-            ),
-            Err(e) => emit_source_error(&app_handle, "source-file-line-map-error", session_id.clone(), e.to_string()),
+        |oob, pid| {
+            let Ok(mapping) = Mapping::for_base(&oob.state.lock().unwrap(), module_base_val) else { return };
+            match oob.get_source_file_line_map(pid, module_base_val, &file_path, start_line, end_line) {
+                Ok((file, entries)) => emit_source_file_line_map(
+                    &app_handle, session_id.clone(), module_base_val, file_path.clone(), file, entries, mapping.as_ref(),
+                ),
+                Err(e) => emit_source_error(&app_handle, "source-file-line-map-error", session_id.clone(), e.to_string()),
+            }
         },
     )
 }
@@ -75,9 +79,12 @@ pub fn list_source_files(
         &session_states,
         &oob_pool,
         UICommand::ListSourceFiles { module_base: module_base_val },
-        |oob, pid| match oob.list_source_files(pid, module_base_val) {
-            Ok(files) => emit_source_files_listed(&app_handle, session_id.clone(), module_base_val, files),
-            Err(e) => emit_source_error(&app_handle, "source-files-error", session_id.clone(), e.to_string()),
+        |oob, pid| {
+            let Ok(mapping) = Mapping::for_base(&oob.state.lock().unwrap(), module_base_val) else { return };
+            match oob.list_source_files(pid, module_base_val) {
+                Ok(files) => emit_source_files_listed(&app_handle, session_id.clone(), module_base_val, files, mapping.as_ref()),
+                Err(e) => emit_source_error(&app_handle, "source-files-error", session_id.clone(), e.to_string()),
+            }
         },
     )
 }
@@ -154,11 +161,14 @@ impl SourceIndexCache {
     }
 
     fn load_or_build(&self, resolved_path: &str, path: &Path, len: u64, mtime: u128) -> std::io::Result<(Arc<IndexedFile>, IndexSource)> {
-        let (file, from) = match source_index::load(resolved_path, len, mtime) {
+        // A guest handle is scoped to a mapping in one run and can never be
+        // reopened after retirement. Keep that index out of the desktop store.
+        let durable = !resolved_path.starts_with(crate::guest_files::SOURCE_HANDLE_PREFIX);
+        let (file, from) = match durable.then(|| source_index::load(resolved_path, len, mtime)).flatten() {
             Some(file) => (file, IndexSource::Disk),
             None => {
                 let file = IndexedFile::new(LineIndex::build(path, mtime)?, None);
-                source_index::save(resolved_path, &file);
+                if durable { source_index::save(resolved_path, &file); }
                 (file, IndexSource::Built)
             }
         };
@@ -251,18 +261,62 @@ fn mtime_ns(meta: &std::fs::Metadata) -> u128 {
 #[tauri::command]
 pub async fn open_source_file(
     file_path: String,
+    session_id: Option<String>,
+    module_base: Option<String>,
+    guest_grant: Option<String>,
+    refresh: Option<bool>,
+    session_states: State<'_, SessionStatesMap>,
     checksum_kind: Option<String>,
     checksum: Option<String>,
     settings: State<'_, SettingsState>,
     index_cache: State<'_, SourceIndexCache>,
     app_handle: tauri::AppHandle,
 ) -> Result<SourceFileMeta> {
+    if guest_grant.is_some() && session_id.is_none() {
+        return Err(Error::InvalidParameter("A guest source handle requires its owning session".into()));
+    }
     let source_map = settings.lock().unwrap().source_map.clone();
     let index_cache = index_cache.inner().clone();
+    let state = session_id.as_ref().map(|id| super::get_session_arc(id, &session_states)).transpose()?;
     super::run_blocking(move || {
-        open_source_file_impl(file_path, checksum_kind, checksum, source_map, index_cache, app_handle)
+        let guest = if let Some(state) = &state {
+            let s = state.lock().unwrap();
+            if s.linux_guest.is_some() {
+                let base = super::parse_hex_u64(module_base.as_deref().unwrap_or(""), "module base")?;
+                Some(Mapping::for_base(&s, base).map_err(Error::TargetOperation)?.ok_or_else(|| Error::InvalidSessionState("Guest unavailable".into()))?)
+            } else {
+                if guest_grant.is_some() { return Err(Error::InvalidSessionState("Guest source mapping retired".into())); }
+                None
+            }
+        } else { None };
+        let copy = match (&guest, &state) {
+            (Some(m), Some(s)) => {
+                let file = m.source(s, &file_path, guest_grant.as_deref(), refresh.unwrap_or(false)).map_err(Error::TargetOperation)?;
+                let locked = s.lock().unwrap();
+                if !m.current(&locked) { return Err(Error::InvalidSessionState("Guest mapping retired".into())); }
+                Some(file)
+            }
+            _ => None,
+        };
+        let lease = copy.as_ref().map(|f| (f.source_id().to_owned(), f.clone()));
+        let result = open_source_file_impl(file_path, checksum_kind, checksum, source_map, index_cache, app_handle, lease)?;
+        if let (Some(m), Some(s), Some(f)) = (guest, state, copy) {
+            let locked = s.lock().unwrap();
+            if !m.current(&locked) || f.is_retired() { return Err(Error::InvalidSessionState("Guest mapping retired".into())); }
+            m.pin_window(f).map_err(Error::TargetOperation)?;
+        }
+        Ok(result)
     })
     .await
+}
+
+#[tauri::command]
+pub fn release_source_window(session_id: String, resolved_path: String, session_states: State<'_, SessionStatesMap>) {
+    if let Ok(state) = super::get_session_arc(&session_id, &session_states) {
+        if let Some(run) = state.lock().unwrap().guest_lifecycle.active_run() {
+            run.files.release_window(&resolved_path);
+        }
+    }
 }
 
 fn open_source_file_impl(
@@ -272,14 +326,19 @@ fn open_source_file_impl(
     source_map: Vec<(String, String)>,
     index_cache: SourceIndexCache,
     app_handle: tauri::AppHandle,
+    guest: Option<(String, Arc<CopyFile>)>,
 ) -> Result<SourceFileMeta> {
     // Path resolution probes the disk through the source map; indexing reads
     // the whole file unless its index is cached.
     let mut span = crate::telemetry::span("app.source.open");
     let started = std::time::Instant::now();
-    let resolved = resolve_source_path(&file_path, &source_map)
-        .ok_or_else(|| Error::InvalidParameter(format!("Source file not found: {}", file_path)))?;
-    let resolved_path = resolved.display().to_string();
+    let (resolved_path, resolved, lease) = if let Some((id, lease)) = guest {
+        (id, lease.path().to_owned(), Some(lease))
+    } else {
+        let path = resolve_source_path(&file_path, &source_map)
+            .ok_or_else(|| Error::InvalidParameter(format!("Source file not found: {}", file_path)))?;
+        (path.display().to_string(), path, None)
+    };
     span.attr_elapsed("locate_us", started);
 
     let meta = std::fs::metadata(&resolved)
@@ -310,7 +369,7 @@ fn open_source_file_impl(
         Some((kind, expected)) => match file.checksum(kind) {
             Some(actual) => (Some(actual.eq_ignore_ascii_case(&expected)), false),
             None => {
-                verify_checksum_in_background(app_handle, file, resolved, resolved_path.clone(), kind, expected);
+                verify_checksum_in_background(app_handle, file, resolved, resolved_path.clone(), kind, expected, lease);
                 (None, true)
             }
         },
@@ -335,6 +394,7 @@ fn verify_checksum_in_background(
     resolved_path: String,
     kind: ChecksumKind,
     expected: String,
+    lease: Option<Arc<CopyFile>>,
 ) {
     if !file.begin_verifying() {
         return;
@@ -347,7 +407,7 @@ fn verify_checksum_in_background(
         match computed {
             Ok(actual) => {
                 file.set_checksum(kind, &actual);
-                source_index::save(&resolved_path, &file);
+                if lease.is_none() { source_index::save(&resolved_path, &file); }
                 let verified = SourceChecksumVerified { resolved_path, matches: actual.eq_ignore_ascii_case(&expected) };
                 let _ = app_handle.emit("source-checksum-verified", verified);
             }
@@ -363,12 +423,25 @@ fn verify_checksum_in_background(
 #[tauri::command]
 pub async fn read_source_window(
     resolved_path: String,
+    session_id: Option<String>,
+    session_states: State<'_, SessionStatesMap>,
     start_line: u64,
     count: u64,
     index_cache: State<'_, SourceIndexCache>,
 ) -> Result<SourceWindow> {
     let index_cache = index_cache.inner().clone();
-    super::run_blocking(move || read_source_window_impl(resolved_path, start_line, count, index_cache)).await
+    let state = session_id.as_deref().map(|id| super::get_session_arc(id, &session_states)).transpose()?;
+    let guest = if let Some(state) = &state {
+        let s = state.lock().unwrap();
+        if s.linux_guest.is_some() {
+            Some(s.guest_lifecycle.active_run().and_then(|run| run.files.source_window(&resolved_path))
+                .ok_or_else(|| Error::InvalidSessionState("Not an open source window of this guest run".into()))?)
+        } else { None }
+    } else { None };
+    if guest.is_none() && resolved_path.starts_with(crate::guest_files::SOURCE_HANDLE_PREFIX) {
+        return Err(Error::InvalidSessionState("A guest source window requires its owning session".into()));
+    }
+    super::run_blocking(move || read_source_window_impl(resolved_path, start_line, count, index_cache, guest)).await
 }
 
 fn read_source_window_impl(
@@ -376,10 +449,11 @@ fn read_source_window_impl(
     start_line: u64,
     count: u64,
     index_cache: SourceIndexCache,
+    guest: Option<Arc<CopyFile>>,
 ) -> Result<SourceWindow> {
     let mut span = crate::telemetry::span("app.source.read_window");
     span.attr("lines", count);
-    let path = PathBuf::from(&resolved_path);
+    let path = guest.as_ref().map(|f| f.path()).unwrap_or_else(|| Path::new(&resolved_path));
     let meta = std::fs::metadata(&path)
         .map_err(|e| Error::InvalidParameter(format!("Cannot stat {}: {}", resolved_path, e)))?;
     let len = meta.len();
@@ -411,17 +485,28 @@ fn read_source_window_impl(
 
     let mut scratch = Vec::new();
     for _ in 0..skip {
-        scratch.clear();
-        if reader.read_until(b'\n', &mut scratch).unwrap_or(0) == 0 {
+        if reader.skip_until(b'\n').map_err(|e| Error::InvalidParameter(e.to_string()))? == 0 {
             break;
         }
     }
 
+    let count = if guest.is_some() { count.min(12_000) } else { count };
     let cap = count.min(index.line_count.saturating_sub(start_line - 1)) as usize;
+    let mut budget = 16 * 1024 * 1024_u64;
     let mut lines = Vec::with_capacity(cap.min(64_000));
     for _ in 0..count {
         scratch.clear();
-        let n = reader.read_until(b'\n', &mut scratch).unwrap_or(0);
+        let n = if guest.is_some() {
+            let n = (&mut reader).take(budget + 1).read_until(b'\n', &mut scratch)
+                .map_err(|e| Error::TargetOperation(e.to_string()))?;
+            if n as u64 > budget {
+                return Err(Error::TargetOperation("Guest source text window exceeds 16 MiB".into()));
+            }
+            budget -= n as u64;
+            n
+        } else {
+            reader.read_until(b'\n', &mut scratch).map_err(|e| Error::InvalidParameter(e.to_string()))?
+        };
         if n == 0 {
             break;
         }
@@ -431,5 +516,8 @@ fn read_source_window_impl(
         lines.push(String::from_utf8_lossy(&scratch).into_owned());
     }
 
+    if guest.as_ref().is_some_and(|f| f.is_retired()) {
+        return Err(Error::InvalidSessionState("Guest source file retired".into()));
+    }
     Ok(SourceWindow { start_line, lines })
 }

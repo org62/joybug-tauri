@@ -11,15 +11,15 @@ export type ParseEnvResult =
   | { ok: false; error: string };
 
 /**
- * Parse `KEY=value` lines. Blank lines and `#` comments are skipped; the value
- * is everything after the first `=` (kept verbatim, so it may contain `=`).
+ * Parse `KEY=value` lines. Blank lines and `#` comments are skipped. The
+ * legacy editor trims trailing whitespace; guest values preserve it.
  * Returns an error instead of silently dropping a malformed line.
  */
-export function parseEnvText(text: string): ParseEnvResult {
+export function parseEnvText(text: string, { preserveValueWhitespace = false } = {}): ParseEnvResult {
   const pairs: EnvPairs = [];
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+    const line = preserveValueWhitespace ? lines[i].trimStart() : lines[i].trim();
     if (!line || line.startsWith("#")) continue;
     const eq = line.indexOf("=");
     if (eq <= 0) {

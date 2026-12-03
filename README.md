@@ -64,6 +64,8 @@
 - **Most panels keep working while the target runs.** An out-of-band connection pool means memory reads, module lists, symbol status, bookmark values, scans, and coverage all update live — you don't have to break in first.
 - **PEB normalization** — a settings toggle restores the PEB fields Windows leaves in their "debugger attached" state (`BeingDebugged`, process-heap flags) so the target runs like a normally launched process. Not evasion: it removes the debug-heap's per-allocation slowdown, and stops code that reads `IsDebuggerPresent` (crash reporters, exception handlers that fire an `int3` on detection) from taking its debugger-only path — so a bug reproduces as it would with no debugger attached.
 - **Remote debugging by design** — point a session at a debug server on another machine and every panel behaves exactly as it does locally. A local session takes the same path over loopback, so there is no separate "remote mode" to fall behind the rest of the app.
+- **Docker and WSL 2 launches** — in **Create Process**, select Docker or WSL, choose the existing target, and enter a command installed in that Linux environment. Working directories and source paths are guest paths. Joybug stages a matching Linux helper for the run; it doesn't upload a host program, create a container, or shut down a distro. These sessions debug only the child they launch: no attach, arbitrary PID selection, raw memory/register writes, or ETW.
+  Before `fork`, `vfork`, a process-creating `clone`, or an ambiguous `clone3`, Joybug removes its breakpoints, detaches and reports why. The program and its children continue normally. This can also end a session at `pthread_create` on a libc using `clone3`; unambiguous native thread creation stays debuggable.
 
 ### Sandboxed detonation & tracing
 
@@ -119,6 +121,15 @@ npm run tauri dev      # or: npm run tauri build
 
 The decompiler uses **unmodified upstream Kuna**, pinned by revision in `external/joybug-core/Cargo.toml`; no local Kuna checkout or Cargo patch overrides are needed. When updating that revision, run `cargo run --example update_kuna_specs` from `external/joybug-core` to regenerate the embedded processor specifications.
 
+**Including Docker / WSL 2 in a source build.** The x64 Windows release embeds a Linux helper; there is no extra download at launch or after self-update. Source builds without it still support the usual desktop modes. To enable managed guests in an x64 Windows or Linux desktop build:
+
+1. On **native x86-64 Ubuntu 22.04**, use the same parent checkout and pinned core as the desktop (`git submodule update --init --recursive`). Install stable Rust, `build-essential cmake pkg-config clang libclang-dev python3-dev`, and Docker with access to a local Linux engine.
+2. From the repository root run `bash scripts/package-linux-guest.sh /tmp/joybug-payload`. This builds `jlua` with Cargo's locked dependencies, strips it, checks its ELF interpreter and shared-library dependencies, and runs it as an ordinary user in a clean Ubuntu 22.04 container. Build on this baseline, not a newer distro that might require a newer glibc.
+3. Copy **both** `jlua.gz` and `jlua.sha256` from the output directory to the desktop build machine. Set `JOYBUG_LINUX_GUEST_PAYLOAD` to the absolute path of `jlua.gz` (PowerShell: `$env:JOYBUG_LINUX_GUEST_PAYLOAD = 'C:\payload\jlua.gz'`; Linux: `export JOYBUG_LINUX_GUEST_PAYLOAD=/path/to/jlua.gz`). Then run the normal desktop build. The build checks the gzip stream and the SHA-256 of the *uncompressed* ELF before embedding it. Don't substitute a helper from another revision.
+
+At runtime Docker needs an existing, running **native Linux x86-64** container on a local Linux engine; WSL needs an installed x86-64 **WSL 2** distro on x64 Windows. The guest needs glibc compatible with Ubuntu 22.04, `/bin/sh`, core utilities including `sha256sum`, an executable writable `/tmp`, and permission for its configured user to trace its own child. No compiler, GUI libraries, published port, or privileged mode is required. Alpine/musl and scratch images aren't supported.
+Managed launches require Linux 5.3 or newer for syscall-entry inspection and process handles. Joybug does not change the guest's tracing policy if it denies a launch.
+
 ### Keeping joybug-core current
 
 Keep `external/joybug-core` on the latest upstream `main`. Before starting development or a new build, run:
@@ -136,7 +147,7 @@ These commands keep the checkout attached to `main` and refuse to merge diverged
 
 Joybug is early-stage and deliberately narrow. What that means concretely:
 
-- **Windows only.**
+- **Release downloads are for Windows.** Linux also builds from source; managed Linux guest debugging requires an x64 desktop and a matching x86-64 guest, as described above.
 - **x64, ARM64 and 32-bit x86 (WOW64) debuggees.** A 64-bit build debugs a 32-bit (WOW64) target through its 32-bit register file — registers, stepping, breakpoints, call stack, symbols, hex, emulation, hardware breakpoints, patches, pointer scanning and PEB hiding all work on it. For a **native 64-bit** target **the host architecture must still match** (the core writes breakpoints and single-steps natively, so an ARM64 build does not correctly debug an emulated x64 target, or vice versa); a WOW64 x86 target is fine on either host.
 - **No ARM64EC support.**
 - **Sandbox mode needs Windows 11 24H2** (build 26100+) with the *Windows Sandbox* optional feature installed, and Windows permits only one sandbox per user at a time.
@@ -183,17 +194,17 @@ Joybug-UI-x64.exe --telemetry-summarize reports --out summary.txt
 ```
 React + TypeScript UI  ──Tauri IPC──▶  Rust backend (src-tauri)
                                               │
-                                     embedded joybug-core server
-                                    (framed JSON over TCP)  ◀── or a remote host
-                                              │
-                                      Windows debug APIs
+                      length-prefixed bincode debug protocol
+                 ┌─────────────────────────────┴───────────────────────┐
+                 TCP: local, remote, Windows Sandbox          Docker / WSL CLI stdio
+                 Windows debug APIs or Linux ptrace            private Unix socket → Linux ptrace
 ```
 
 The frontend is a Tauri client: it `invoke()`s Rust command handlers, which forward typed commands into a debug session loop and emit events back. Panels listen for those events and re-render.
 
-The debugger itself lives in [`external/joybug-core`](https://github.com/org62/joybug-core) — a Rust library and TCP server handling process control, stepping, breakpoints, memory, and symbols behind a framed-JSON protocol. It uses **Capstone** for disassembly, **Keystone** for assembly, **Unicorn** for emulation, and `pdb` + `symsrv` for symbols. Because the UI talks to it over a socket, a local session just spins up an embedded server on an ephemeral loopback port — and a remote session points at a different machine with no other changes.
+[`external/joybug-core`](https://github.com/org62/joybug-core) implements the debugger for all session types. Local sessions use an embedded server on an ephemeral loopback port. Remote sessions connect to an explicitly configured server. Managed Linux sessions use separate connections to one per-run server, so a pending Continue doesn't block inspection or Pause.
 
-Because the UI and the debug server are already separate over a socket, the sandbox reuses that split rather than shipping a second debugger: Joybug copies **its own exe** into the guest and launches it with `--listen` for the debug server or `--out` for the ETW collector, either of which runs headless instead of the GUI. One binary does all three jobs, guest and host are the same build by construction, and the download carries no duplicate copy of the debugger.
+Windows Sandbox stages **the running Windows executable** and starts its headless role. Docker and WSL use the same staging pattern but need a **Linux ELF**: the desktop embeds the matched helper, verifies it during staging, and starts it under the guest's configured user. No guest TCP port or permanent service is needed.
 
 The core also ships **`jlua`**, a Lua REPL exposing the full debugger API, plus `sbx` and `etw` globals that drive the sandbox and the tracer from a script. It's a core binary today, not yet surfaced in the GUI.
 
@@ -214,7 +225,7 @@ npm run test:e2e:build # Build the debug binary used by the E2E suite
 npm run test:e2e       # WebdriverIO suite against the app's real webview
 ```
 
-CI runs only on self-hosted runners: Windows ARM64/X64 and Linux X64. The Linux job requires Ubuntu/Debian with passwordless `sudo apt-get`; when its runner is offline, the job queues rather than using a GitHub-hosted machine.
+The Linux guest helper builds on a hosted Ubuntu 22.04 x64 runner so its glibc baseline does not depend on the desktop build machines. Desktop builds and E2E use self-hosted Windows ARM64/X64 and Linux X64 runners. The Linux desktop job requires Ubuntu/Debian with passwordless `sudo apt-get`; when its runner is offline, that job queues.
 
 See [`CLAUDE.md`](CLAUDE.md) for architecture notes and project conventions.
 

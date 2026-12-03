@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useSnapshotOnPause } from '@/hooks/useSnapshotOnPause';
+import { formatTauriError } from '@/lib/sessionHelpers';
 
 /** One contiguous run of in-memory code differing from the on-disk image. */
 export interface ImagePatch {
@@ -22,6 +23,11 @@ interface ImagePatchesPayload {
   capped: boolean;
 }
 
+interface ImagePatchScanFailed {
+  session_id: string;
+  error: string;
+}
+
 /**
  * Backing state for the Image Patches window. Scans on demand (and re-scans
  * when the session pauses or the patch set changes) — the hook lives in the
@@ -37,11 +43,12 @@ interface ImagePatchesPayload {
  * running target — or a non-invasive `Open` one that was never attached — scans
  * just the same.
  */
-export function useImagePatches(sessionId?: string, canScan?: boolean, isPaused?: boolean) {
+export function useImagePatches(sessionId: string | undefined, canScan: boolean, isPaused: boolean, managed: boolean) {
   const [patches, setPatches] = useState<ImagePatch[]>([]);
   const [capped, setCapped] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanned, setScanned] = useState(false);
+  const [scanError, setScanError] = useState<string>();
 
   const canScanRef = useRef(canScan);
   canScanRef.current = canScan;
@@ -49,13 +56,14 @@ export function useImagePatches(sessionId?: string, canScan?: boolean, isPaused?
   // Session cleanup: results describe a live process, so drop everything when
   // the session goes away. Kept across resumes — stale-but-labeled beats blank.
   useEffect(() => {
-    if (!sessionId) {
+    if (!sessionId || (managed && !canScan)) {
       setPatches([]);
       setCapped(false);
       setScanning(false);
+      setScanError(undefined);
       setScanned(false);
     }
-  }, [sessionId]);
+  }, [sessionId, managed, canScan]);
 
   // Resolves once this hook's event listeners are attached. The result comes
   // back as an event, so a scan requested before then is emitted into the void
@@ -65,6 +73,15 @@ export function useImagePatches(sessionId?: string, canScan?: boolean, isPaused?
   // round-trip.
   const listenersReady = useRef<Promise<unknown> | null>(null);
 
+  const failed = useCallback((error: string) => {
+    setScanning(false);
+    if (!managed) return;
+    setPatches([]);
+    setCapped(false);
+    setScanned(false);
+    setScanError(error);
+  }, [managed]);
+
   const scan = useCallback(async () => {
     if (!sessionId) return;
     setScanning(true);
@@ -72,17 +89,16 @@ export function useImagePatches(sessionId?: string, canScan?: boolean, isPaused?
       await listenersReady.current;
       await invoke('scan_image_patches', { sessionId });
     } catch (e) {
-      // Target gone (the session stopped mid-scan) — keep what we last showed.
-      console.error('Failed to request image patch scan:', e);
-      setScanning(false);
+      failed(formatTauriError(e));
     }
-  }, [sessionId]);
+  }, [sessionId, failed]);
 
   useEffect(() => {
     if (!sessionId) return;
 
     const unlistenUpdated = listen<ImagePatchesPayload>('image-patches-updated', (event) => {
       if (event.payload.session_id === sessionId) {
+        setScanError(undefined);
         setPatches(event.payload.patches);
         setCapped(event.payload.capped);
         setScanning(false);
@@ -90,10 +106,10 @@ export function useImagePatches(sessionId?: string, canScan?: boolean, isPaused?
       }
     });
 
-    // The scan could not run (the target went away under it): leave what was
-    // last shown and stop saying "scanning".
-    const unlistenFailed = listen<{ session_id: string }>('image-patches-scan-failed', (event) => {
-      if (event.payload.session_id === sessionId) setScanning(false);
+    // Preserve legacy scan results if the process goes away. A managed scan
+    // with missing image evidence must never present an older clean verdict.
+    const unlistenFailed = listen<ImagePatchScanFailed>('image-patches-scan-failed', (event) => {
+      if (event.payload.session_id === sessionId) failed(event.payload.error);
     });
 
     // Patch changes and image-byte restores emit patches-updated; the scan
@@ -113,7 +129,7 @@ export function useImagePatches(sessionId?: string, canScan?: boolean, isPaused?
       unlistenFailed.then(f => f());
       unlistenPatches.then(f => f());
     };
-  }, [sessionId, scan]);
+  }, [sessionId, scan, failed]);
 
   // Auto-scan on every (debounced) pause, and once when the target first
   // becomes reachable.
@@ -124,6 +140,7 @@ export function useImagePatches(sessionId?: string, canScan?: boolean, isPaused?
     capped,
     scanning,
     scanned,
+    scanError,
     scan,
-  }), [patches, capped, scanning, scanned, scan]);
+  }), [patches, capped, scanning, scanned, scanError, scan]);
 }

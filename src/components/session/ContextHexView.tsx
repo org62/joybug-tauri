@@ -73,6 +73,7 @@ export const ContextHexView = ({ memoryViewId, initialAddress, initialViewMode, 
   return (
     <HexView
       sessionId={sessionId}
+      readOnly={!!sessionData.session?.linux_guest}
       memoryViewId={memoryViewId}
       sessionStatus={statusString}
       registers={registers}
@@ -86,8 +87,8 @@ export const ContextHexView = ({ memoryViewId, initialAddress, initialViewMode, 
       navScope={navScope}
       symbolSource={symbolSource}
       extraLabels={extraLabels}
-      onSetHardwareBreakpoint={setHardwareBreakpoint}
-      onAddBookmark={(address, valueType) => addBookmark({ kind: 'value', address, valueType })}
+      onSetHardwareBreakpoint={sessionData.session?.linux_guest ? undefined : setHardwareBreakpoint}
+      onAddBookmark={sessionData.session?.linux_guest ? undefined : (address, valueType) => addBookmark({ kind: 'value', address, valueType })}
       onFindAccesses={sessionData.onFindAccesses}
       onShowInMemoryRegions={sessionData.onNavigateToMemoryRegion}
     />

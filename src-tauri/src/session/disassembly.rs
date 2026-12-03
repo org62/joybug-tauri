@@ -55,8 +55,9 @@ pub(crate) fn build_image_diff_context(
     state_arc: &Arc<std::sync::Mutex<SessionStateUI>>,
     arch: Architecture,
     address: u64,
+    app: Option<&AppHandle>,
 ) -> Option<ImageDiff> {
-    let images = ensure_and_snapshot_images(state_arc, address);
+    let images = ensure_and_snapshot_images(state_arc, address, app);
     if images.is_empty() {
         return None;
     }
@@ -212,7 +213,7 @@ fn listing_context(
     let options = disasm_options(app_handle);
     let t = Instant::now();
     let patched_ranges = applied_patch_ranges(&session.state.lock().unwrap());
-    let image_diff = (compare_image && !options.naive).then(|| build_image_diff_context(&session.state, arch, address)).flatten();
+    let image_diff = (compare_image && !options.naive).then(|| build_image_diff_context(&session.state, arch, address, app_handle.as_ref())).flatten();
     span.attr_elapsed("image_diff_us", t);
     let t = Instant::now();
     let anchors = if options.symbolizes() { super::pe_anchors::anchors_for_address(session, pid, address) } else { Vec::new() };

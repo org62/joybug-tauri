@@ -133,8 +133,7 @@ impl DecompilerSymbols {
 
 /// What identifies a module's symbols: its file as it is now, and how far the
 /// debugger has got with loading its debug info.
-fn symbols_key(module_path: &str, status: Option<&ModuleSymbolStatus>) -> String {
-    let file = crate::session::breakpoints::module_file_fingerprint(module_path).unwrap_or_default();
+fn symbols_key(module_path: &str, file: &str, status: Option<&ModuleSymbolStatus>) -> String {
     let status = status.map(|s| format!("{:?}|{:?}", s.state, s.pdb_path)).unwrap_or_default();
     format!("{module_path}|{file}|{status}")
 }
@@ -144,6 +143,7 @@ fn symbols_key(module_path: &str, status: Option<&ModuleSymbolStatus>) -> String
 pub async fn decompile_function(
     session_id: String,
     address: String,
+    guest_scope: Option<String>,
     client: DecompileClient,
     session_states: State<'_, SessionStatesMap>,
     app_handle: tauri::AppHandle,
@@ -158,23 +158,54 @@ pub async fn decompile_function(
         let pool = app_handle.state::<OobPool>();
         let symbol_sets = app_handle.state::<DecompilerSymbols>();
         let arch = super::get_session_arch(&session_arc);
-        let image_diff = build_image_diff_context(&session_arc, arch, address);
         let asked = with_oob_client(&session_arc, &session_id, &pool, |client, pid| {
             let modules = modules_or_enumerate(client, pid);
             let module = module_containing(&modules, address)?.clone();
+            let state = session_arc.lock().unwrap();
+            let mapping = crate::guest_files::Mapping::for_base(&state, module.base);
+            let revision = state.breakpoint_modules.file_symbol_revision(module.base);
+            drop(state);
+            if let Some(scope) = &guest_scope {
+                if !mapping.as_ref().ok().and_then(Option::as_ref).is_some_and(|m| &m.scope() == scope) {
+                    return Some(Err(DecompileOutcome::Superseded));
+                }
+            }
+            let same_load = |client: &mut joybug_core::protocol_io::DebugSession<_>| {
+                mapping.as_ref().ok().and_then(Option::as_ref).is_none_or(|m| {
+                    client.get_module_mapping(pid, module.base).ok().flatten()
+                        .is_some_and(|(info, token, _)| token == m.token && info.name == m.name)
+                })
+            };
+            if !same_load(client) { return Some(Err(DecompileOutcome::Superseded)); }
             let (instructions, start, end, _) =
                 client.disassemble_function(pid, address, MAX_COMPARED_INSTRUCTIONS, arch).unwrap_or_default();
             let status = client.get_symbol_status(pid).ok().and_then(|all| all.into_iter().find(|s| s.module_base == module.base));
-            // Without bounds the listing is a window of whatever follows, not this function.
-            let differs = start.is_some() && image_diff.as_ref().is_some_and(|diff| diff.any_differs(&instructions));
-            let key = symbols_key(&module.name, status.as_ref());
-            Some((module, start.map(|start| (start, end.unwrap_or(start))), key, differs))
+            if !same_load(client) { return Some(Err(DecompileOutcome::Superseded)); }
+            Some(Ok((module, start.map(|start| (start, end.unwrap_or(start))), status, instructions, mapping, revision)))
         })?;
         span.attr_elapsed("target_us", phase);
-        let Some((module, bounds, key, differs)) = asked else {
+        let Some(asked) = asked else {
             span.attr("outcome", OUTCOME_NO_FUNCTION);
             return Ok(DecompileOutcome::NoFunction);
         };
+        let (module, bounds, status, instructions, mapping, revision) = match asked { Ok(snapshot) => snapshot, Err(outcome) => return Ok(outcome) };
+        let mapping = match mapping { Ok(m) => m, Err(message) => return Ok(DecompileOutcome::Failed { message }) };
+        let file = if let Some(m) = &mapping {
+            if m.name != module.name { return Ok(DecompileOutcome::Superseded); }
+            let fetched = m.module(&session_arc).and_then(|f| {
+                crate::session::image_cache::build_guest_image(&session_arc, m)?;
+                Ok(f)
+            });
+            match fetched { Ok(f) => Some(f), Err(message) => return Ok(DecompileOutcome::Failed { message }) }
+        } else { None };
+        let fingerprint = match &file {
+            Some(f) => f.digest.clone(),
+            None => crate::session::breakpoints::module_file_fingerprint(&module.name).unwrap_or_default(),
+        };
+        let key = symbols_key(&module.name, &fingerprint, status.as_ref());
+        let key = match &mapping { Some(m) => format!("guest:{}:{revision:?}:{key}", m.scope()), None => key };
+        let image_diff = build_image_diff_context(&session_arc, arch, address, Some(&app_handle));
+        let differs = bounds.is_some() && image_diff.as_ref().is_some_and(|diff| diff.any_differs(&instructions));
         span.attr("has_bounds", bounds.is_some() as u64);
         // Names are a refinement: a module without symbols decompiles without.
         // Listing them can take a while for a large debug file, so it is kept
@@ -190,13 +221,21 @@ pub async fn decompile_function(
         span.attr("symbols", symbols.as_ref().map_or(0, |s| s.names().len() as u64));
         let rva = |address: u64| address.checked_sub(module.base);
         let phase = std::time::Instant::now();
-        let result = decompiler::global().decompile(DecompileRequest {
+        let request = DecompileRequest {
             rva: address - module.base,
             function: bounds.and_then(|(start, end)| rva(start).zip(rva(end))),
-            image_path: module.name,
+            image_path: file.as_ref().map(|f| f.path().to_string_lossy().into_owned()).unwrap_or(module.name),
             symbols,
             client: Some(client),
-        });
+        };
+        let result = match file {
+            Some(lease) => decompiler::global().decompile_leased(request, lease),
+            None => decompiler::global().decompile(request),
+        };
+        if mapping.is_some_and(|m| {
+            let state = session_arc.lock().unwrap();
+            !m.current(&state) || state.breakpoint_modules.file_symbol_revision(m.base) != revision
+        }) { return Ok(DecompileOutcome::Superseded); }
         span.attr_elapsed("engine_us", phase);
         let outcome = outcome(result, module.base, differs);
         span.attr("outcome", outcome.code());

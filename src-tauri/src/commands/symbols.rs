@@ -6,7 +6,7 @@ use joybug_core::interfaces::DisassemblerProvider;
 use joybug_core::protocol::LineInfoState;
 use joybug_core::protocol_io::{PdbLoadOutcome, SymbolLoadState};
 use super::types::{ModuleSymbolStatusData, PdbLoadResultData, PdbMismatchData};
-use tauri::State;
+use tauri::{ipc::Invoke, Manager, State};
 use tracing::{debug, info, warn};
 
 /// Per-module symbol load status. Pure OOB so it works while Running, Paused, or
@@ -64,112 +64,153 @@ pub fn get_session_symbol_status(
     }
 }
 
-/// Load symbols for a module from a user-supplied PDB file.
-/// A GUID/age mismatch is reported in the result (not as an error) so the UI can
-/// offer "Load anyway" (re-invoke with force=true).
-#[tauri::command]
-pub async fn load_module_pdb(
-    session_id: String,
-    module_base: String,
-    pdb_path: String,
-    force: bool,
-    session_states: State<'_, SessionStatesMap>,
-    app_handle: tauri::AppHandle,
-) -> Result<PdbLoadResultData> {
-    let base = super::parse_hex_u64(&module_base, "module base")?;
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    let pid = super::oob_pid(&session_arc)?;
-    let instance = module_breakpoints::begin_manual_symbols(&session_arc, base, pid);
-    super::run_blocking(move || {
-        let outcome = (|| {
-            let (mut client, connected_pid) = super::create_oob_client(&session_arc)?;
-            if connected_pid != pid || instance.is_some_and(|instance| !module_breakpoints::is_current(&session_arc, instance)) {
-                return Err(Error::InvalidSessionState("Module mapping no longer exists".into()));
-            }
-            let token = match instance {
-                Some(instance) => Some(module_breakpoints::server_token(&session_arc, instance)
-                    .ok_or_else(|| Error::InvalidSessionState("Module mapping no longer exists".into()))?),
-                None => None,
-            };
-            client.load_pdb_from_path(pid, base, &pdb_path, force, token)
-                .map_err(|e| Error::InternalCommunication(e.to_string()))
-        })();
-        if matches!(&outcome, Ok(PdbLoadOutcome::Loaded { .. })) {
-            let gate = module_breakpoints::gate(&session_arc);
-            let _guard = gate.lock().unwrap();
-            if instance.is_none_or(|instance| module_breakpoints::is_current(&session_arc, instance)) {
-                crate::session::symbols::record_symbol_override(&session_arc, base, &pdb_path, force);
-            }
-        }
-        if let Some(instance) = instance {
-            module_breakpoints::finish_manual_symbols(&session_arc, Some(&app_handle), instance);
-        }
-        match outcome {
-            Ok(PdbLoadOutcome::Loaded { symbol_count }) => {
-                info!("Loaded '{}' for module {} in session {} ({} symbols)", pdb_path, module_base, session_id, symbol_count);
-                Ok(PdbLoadResultData { loaded: true, symbol_count: Some(symbol_count), mismatch: None })
-            }
-            Ok(PdbLoadOutcome::Mismatch(m)) => {
-                info!("'{}' mismatches module {} in session {}", pdb_path, module_base, session_id);
-                Ok(PdbLoadResultData {
-                    loaded: false,
-                    symbol_count: None,
-                    mismatch: Some(PdbMismatchData {
-                        pe_guid: m.pe_guid,
-                        pe_age: m.pe_age,
-                        pdb_guid: m.pdb_guid,
-                        pdb_age: m.pdb_age,
+#[derive(Debug, Clone)]
+pub(crate) enum SymbolAction {
+    Load { path: String, force: bool },
+    Retry,
+    Unload,
+}
+
+pub(crate) type SymbolResult = Result<Option<PdbLoadResultData>>;
+
+impl SymbolAction {
+    fn apply(&self, client: &mut crate::session::types::DebugSession, pid: u32, base: u64, token: Option<u64>) -> SymbolResult {
+        let outcome = match self {
+            Self::Retry => client.retry_symbol_load(pid, base).map(|()| None),
+            Self::Unload => client.unload_module_symbols(pid, base).map(|()| None),
+            Self::Load { path, force } => client.load_pdb_from_path(pid, base, path, *force, token).map(|outcome| Some(match outcome {
+                PdbLoadOutcome::Loaded { symbol_count } => PdbLoadResultData { loaded: true, symbol_count: Some(symbol_count), mismatch: None },
+                PdbLoadOutcome::Mismatch(m) => PdbLoadResultData {
+                    loaded: false, symbol_count: None, mismatch: Some(PdbMismatchData {
+                        pe_guid: m.pe_guid, pe_age: m.pe_age, pdb_guid: m.pdb_guid, pdb_age: m.pdb_age,
                     }),
-                })
-            }
-            Err(error) => Err(error),
+                },
+            })),
+        };
+        outcome.map_err(|e| Error::InternalCommunication(e.to_string()))
+    }
+
+    fn persist(&self, state: &std::sync::Arc<std::sync::Mutex<crate::state::SessionStateUI>>, base: u64, result: &Option<PdbLoadResultData>) {
+        use crate::session::symbols;
+        match self {
+            Self::Load { path, force } if result.as_ref().is_some_and(|r| r.loaded) => symbols::record_symbol_override(state, base, path, *force),
+            Self::Retry => symbols::forget_failed_symbol(state, base),
+            Self::Unload => symbols::remove_symbol_override(state, base),
+            _ => {}
         }
-    }).await
+    }
 }
 
-/// Retry a failed symbol download for a module.
-#[tauri::command]
-pub fn retry_module_symbols(
-    session_id: String,
-    module_base: String,
-    session_states: State<'_, SessionStatesMap>,
-    oob_pool: State<'_, super::OobPool>,
-    app_handle: tauri::AppHandle,
-) -> Result<()> {
-    let base = super::parse_hex_u64(&module_base, "module base")?;
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    // Forget the persisted failure so future restarts auto-download again
-    // (if the retry fails too, the status poll re-records it).
-    crate::session::symbols::forget_failed_symbol(&session_arc, base);
-    let result = super::with_oob_client(&session_arc, &session_id, &oob_pool, |oob, pid| {
-        oob.retry_symbol_load(pid, base)
-    });
-    super::flatten_oob(result).map_err(Error::InternalCommunication)?;
-    module_breakpoints::retry_symbols(&session_arc, &app_handle, base);
-    info!("Symbol retry requested for module {} in session {}", module_base, session_id);
-    Ok(())
+fn stale() -> Error { Error::InvalidSessionState("Module mapping or paused session no longer exists".into()) }
+
+/// Runs on the same paused queue as Go. An earlier resume drops trailing
+/// commands from its batch; if this arrived after the drain, the next stop's
+/// event count rejects it even if the process stopped at the same instruction.
+pub(crate) fn change_paused_symbols(session: &mut crate::session::types::DebugSession, app: Option<&tauri::AppHandle>,
+    instance: module_breakpoints::Instance, token: u64, pause: usize, action: SymbolAction) -> SymbolResult {
+    let state = session.state.clone();
+    let current = || {
+        let s = state.lock().unwrap();
+        s.guest_lifecycle.active() && s.events.len() == pause
+            && s.breakpoint_modules.server_instance(instance.base) == Some((instance, token))
+    };
+    if !current() { return Err(stale()); }
+    if session.get_module_mapping(instance.pid, instance.base).map_err(|e| Error::InternalCommunication(e.to_string()))?
+        .is_none_or(|(_, actual, _)| actual != token) { return Err(stale()); }
+    let started = module_breakpoints::begin_manual_symbols(&state, instance.base, instance.pid).ok_or_else(stale)?;
+    let outcome = (|| {
+        if started != instance || !current() { return Err(stale()); }
+        let outcome = action.apply(session, instance.pid, instance.base, Some(token))?;
+        let gate = module_breakpoints::gate(&state);
+        let _guard = gate.lock().unwrap();
+        if !current() { return Err(stale()); }
+        action.persist(&state, instance.base, &outcome);
+        Ok(outcome)
+    })();
+    module_breakpoints::finish_symbol_change(&state, app, started, !matches!(action, SymbolAction::Unload));
+    outcome
 }
 
-/// Unload a module's symbols: frees the server-side caches (symbols, line
-/// tables, type info) and drops any persisted manual-PDB override so a restart
-/// doesn't re-apply it. The local source-index cache is untouched — it holds
-/// only file-content-derived line offsets, self-validated by len+mtime.
-#[tauri::command]
-pub fn unload_module_symbols(
-    session_id: String,
-    module_base: String,
-    session_states: State<'_, SessionStatesMap>,
-    oob_pool: State<'_, super::OobPool>,
-) -> Result<()> {
-    let base = super::parse_hex_u64(&module_base, "module base")?;
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    let result = super::with_oob_client(&session_arc, &session_id, &oob_pool, |oob, pid| {
-        oob.unload_module_symbols(pid, base)
-    });
-    super::flatten_oob(result).map_err(Error::InternalCommunication)?;
-    crate::session::symbols::remove_symbol_override(&session_arc, base);
-    info!("Symbols unloaded for module {} in session {}", module_base, session_id);
-    Ok(())
+pub(crate) fn load_module_pdb(invoke: Invoke) -> bool {
+    symbol_control(invoke, "load_module_pdb", |invoke, name| Ok(SymbolAction::Load {
+        path: super::ingress_arg(invoke, name, "pdbPath")?, force: super::ingress_arg(invoke, name, "force")?,
+    }))
+}
+pub(crate) fn retry_module_symbols(invoke: Invoke) -> bool {
+    symbol_control(invoke, "retry_module_symbols", |_, _| Ok(SymbolAction::Retry))
+}
+pub(crate) fn unload_module_symbols(invoke: Invoke) -> bool {
+    symbol_control(invoke, "unload_module_symbols", |_, _| Ok(SymbolAction::Unload))
+}
+
+fn symbol_control(invoke: Invoke, name: &'static str,
+    parse: impl FnOnce(&Invoke, &'static str) -> std::result::Result<SymbolAction, tauri::ipc::InvokeError>) -> bool {
+    let args = (|| {
+        let id: String = super::ingress_arg(&invoke, name, "sessionId")?;
+        let base: String = super::ingress_arg(&invoke, name, "moduleBase")?;
+        let scope: Option<String> = super::ingress_arg(&invoke, name, "guestScope")?;
+        Ok((id, super::parse_hex_u64(&base, "module base")?, scope, parse(&invoke, name)?))
+    })();
+    let (id, base, scope, action) = match args { Ok(v) => v, Err(e) => { invoke.resolver.invoke_error(e); return true; } };
+    let app = invoke.message.webview_ref().app_handle().clone();
+    let state = match super::get_session_arc(&id, &app.state::<SessionStatesMap>()) {
+        Ok(state) => state, Err(e) => { invoke.resolver.reject(e); return true; }
+    };
+    let mut s = state.lock().unwrap();
+    if s.linux_guest.is_some() {
+        if let SymbolAction::Load { path, force } = &action {
+            if *force || !path.starts_with('/') || path.contains('\0') {
+                invoke.resolver.reject("Select a matching debug file by its absolute guest path"); return true;
+            }
+        }
+        let (reply, mut answer) = tokio::sync::mpsc::channel(1);
+        let queued = (|| {
+            if !matches!(s.status, crate::state::SessionStatusUI::Paused) { return Err(stale()); }
+            let run = s.guest_lifecycle.active_run().ok_or_else(stale)?;
+            let (instance, token) = s.breakpoint_modules.server_instance(base).ok_or_else(stale)?;
+            if scope.as_deref() != Some(crate::guest_files::Mapping::scope_for(&run, token).as_str()) { return Err(stale()); }
+            let command = UICommand::ChangeModuleSymbols { instance, token, pause: s.events.len(), action, reply };
+            s.ui_sender.as_ref().ok_or_else(stale)?.send(command.into()).map_err(|_| stale())
+        })();
+        drop(s);
+        if let Err(e) = queued { invoke.resolver.reject(e); return true; }
+        invoke.resolver.respond_async(async move { answer.recv().await.ok_or_else(stale)?.map_err(Into::into) });
+    } else {
+        if scope.is_some() { invoke.resolver.reject(stale()); return true; }
+        let pin = match s.guest_lifecycle.desktop_use() { Ok(pin) => pin, Err(e) => { invoke.resolver.reject(e); return true; } };
+        drop(s);
+        let pid = match super::oob_pid(&state) { Ok(pid) => pid, Err(e) => { invoke.resolver.reject(e); return true; } };
+        let instance = if matches!(action, SymbolAction::Load { .. }) { module_breakpoints::begin_manual_symbols(&state, base, pid) } else { None };
+        tauri::async_runtime::spawn_blocking(move || {
+            let _pin = pin;
+            let outcome = if matches!(action, SymbolAction::Load { .. }) {
+                // A desktop Open session has no loader-event mapping; it still
+                // supports manual PDBs through the original token-less path.
+                let result = (|| {
+                    let (mut client, actual_pid) = super::create_oob_client(&state)?;
+                    if actual_pid != pid { return Err(stale()); }
+                    let token = instance.map(|i| module_breakpoints::server_token(&state, i).ok_or_else(stale)).transpose()?;
+                    let outcome = action.apply(&mut client, pid, base, token)?;
+                    let gate = module_breakpoints::gate(&state);
+                    let _guard = gate.lock().unwrap();
+                    if instance.is_none_or(|i| module_breakpoints::is_current(&state, i)) { action.persist(&state, base, &outcome); }
+                    Ok(outcome)
+                })();
+                if let Some(i) = instance { module_breakpoints::finish_manual_symbols(&state, Some(&app), i); }
+                result
+            } else {
+                // Preserve desktop retry semantics: forget even a failed manual retry.
+                if matches!(action, SymbolAction::Retry) { crate::session::symbols::forget_failed_symbol(&state, base); }
+                super::with_oob_client(&state, &id, &app.state::<super::OobPool>(), |client, actual_pid| action.apply(client, actual_pid, base, None))
+                    .and_then(|result| result).inspect(|outcome| {
+                        if matches!(action, SymbolAction::Retry) { module_breakpoints::retry_symbols(&state, &app, base); }
+                        else { action.persist(&state, base, outcome); }
+                    })
+            };
+            invoke.resolver.respond(outcome.map_err(Into::into));
+        });
+    }
+    true
 }
 
 #[tauri::command]
@@ -223,7 +264,7 @@ impl SymbolPreviewData {
 /// Used by the Symbols panel to enrich the visible search result rows; async so
 /// the round trips stay off the main thread.
 #[tauri::command]
-pub async fn disassemble_preview_batch(
+pub fn disassemble_preview_batch(
     session_id: String,
     addresses: Vec<String>,
     session_states: State<'_, SessionStatesMap>,
@@ -255,7 +296,7 @@ pub async fn disassemble_preview_batch(
 /// `symbolsRefreshKey` flips). A symbol-side error degrades to an empty list:
 /// this is advisory decoration and must never toast.
 #[tauri::command]
-pub async fn get_symbols_in_range(
+pub fn get_symbols_in_range(
     session_id: String,
     start: String,
     size: u32,

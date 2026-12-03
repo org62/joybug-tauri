@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, type ReactNode } from "react";
+import { useState, useEffect, useMemo, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -29,12 +29,9 @@ import { cn } from "@/lib/utils";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "sonner";
 import {
-  contentKey,
   loadSessionsFromStorage,
   updateSessionInStorage,
   removeSessionFromStorage,
-  sessionToConfig,
-  syncSessionsToStorage,
   touchSessionInStorage,
 } from "@/lib/sessionStorage";
 
@@ -42,7 +39,12 @@ import { DebugSession, SessionStatus } from "@/contexts/SessionContext";
 import { isProcessAvailable, canStopSession, formatTauriError, pathDirname, buildLaunchCommand, DEFAULT_SESSION_NAME, sessionDisplayName, type ProcessInfo } from "@/lib/sessionHelpers";
 import { pickDroppedFile } from "@/hooks/useFileDrop";
 import { useFileDropTarget } from "@/contexts/FileDropContext";
-import { createSessionRecord, launchExecutable } from "@/lib/launchFile";
+import {
+  createSessionRecord, launchExecutable, recordToConfig, restoreSessionRecords, sessionRecordArgs,
+  type SessionRecordConfig,
+} from "@/lib/launchFile";
+import { guestIdentity, guestLabel, type LinuxGuest } from "@/lib/linuxGuest";
+import { LinuxGuestSelector, useGuestTargets } from "@/components/session/LinuxGuestSelector";
 import { appNavHistory } from "@/lib/navHistory";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDebugSettings } from "@/hooks/useDebugSettings";
@@ -52,7 +54,24 @@ import { SandboxMountsEditor } from "@/components/session/SandboxMountsEditor";
 import { EtwConfigEditor, presetToOps } from "@/components/session/EtwConfigEditor";
 import type { SandboxMount, SandboxLaunchConfig, EtwConfig } from "@/lib/sandbox";
 
-type LaunchMode = "local" | "remote" | "sandbox" | "etw";
+type LaunchMode = "local" | "remote" | "sandbox" | "etw" | LinuxGuest["kind"];
+const GUEST_DEFAULT_COMMAND = "/bin/echo hello";
+
+function isGuestMode(mode: LaunchMode): mode is LinuxGuest["kind"] {
+  return mode === "docker" || mode === "wsl";
+}
+
+// Keep desktop paths and commands in their own draft when switching modes.
+interface LaunchDraft {
+  command: string;
+  cwd: string;
+  env: string;
+  guest: LinuxGuest | null;
+}
+function launchDrafts(hostCommand: string) {
+  const draft = (command: string): LaunchDraft => ({ command, cwd: "", env: "", guest: null });
+  return { host: draft(hostCommand), docker: draft(GUEST_DEFAULT_COMMAND), wsl: draft(GUEST_DEFAULT_COMMAND) };
+}
 
 /**
  * A collapsible option card for the Create/Edit dialog. Collapsed, it shows a
@@ -107,12 +126,23 @@ export default function Debugger() {
   
   // Form state for dialog
   const [formServerUrl, setFormServerUrl] = useState("127.0.0.1:9000");
-  const [formLaunchCommand, setFormLaunchCommand] = useState(platform.default_launch_command);
-  const [formWorkingDirectory, setFormWorkingDirectory] = useState("");
-  // KEY=value lines; parsed on submit (see parseEnvText).
-  const [formEnvironment, setFormEnvironment] = useState("");
-  // Launch mode: embedded local server, remote URL, ETW-only (no debugger), or Sandbox.
   const [formLaunchMode, setFormLaunchMode] = useState<LaunchMode>("local");
+  const [drafts, setDrafts] = useState(() => launchDrafts(platform.default_launch_command));
+  const provider = isGuestMode(formLaunchMode) ? formLaunchMode : null;
+  const draftKey = provider ?? "host";
+  const { command: formLaunchCommand, cwd: formWorkingDirectory, env: formEnvironment, guest } = drafts[draftKey];
+  const updateDraft = (patch: Partial<LaunchDraft>) => {
+    setDrafts((current) => ({ ...current, [draftKey]: { ...current[draftKey], ...patch } }));
+  };
+  const missingHelper = platform.linux_guest_unavailable;
+  const { result: targets, refresh: refreshTargets } = useGuestTargets(isSessionDialogOpen && !missingHelper ? provider : null);
+  const targetKey = guest && guestIdentity(guest);
+  const savedGuest = sessionToEdit?.linux_guest;
+  const keepsSavedGuest = !!savedGuest && guestIdentity(savedGuest) === targetKey;
+  const listedGuest = targets && "choices" in targets
+    ? targets.choices.find((g) => guestIdentity(g) === targetKey) : undefined;
+  const canSubmit = !provider || (!!formLaunchCommand.trim() && (!!listedGuest || keepsSavedGuest));
+  const historyScope = provider ? `:${targetKey ?? provider}` : "";
   const [formSandboxMounts, setFormSandboxMounts] = useState<SandboxMount[]>([]);
   const [formSandboxMemoryMb, setFormSandboxMemoryMb] = useState(4096);
   const [formSandboxCollectEtw, setFormSandboxCollectEtw] = useState(true);
@@ -188,73 +218,14 @@ export default function Debugger() {
   // the chosen PID instead of creating a new session.
   const [attachTargetSessionId, setAttachTargetSessionId] = useState<string | null>(null);
 
-  // Load sessions from backend with storage restoration
-  const loadSessions = async () => {
-    try {
-      const sessionList = await invoke<DebugSession[]>("get_debug_sessions");
-      setSessions(sessionList);
-
-      // Sync storage with current sessions. Attach sessions are bound to a live
-      // PID that won't exist next launch, so they're never persisted/restored.
-      const sessionConfigs = sessionList
-        .filter((s) => s.attach_pid == null)
-        .map(sessionToConfig);
-      syncSessionsToStorage(sessionConfigs);
-    } catch (error) {
-      console.error("Failed to load debug sessions:", error);
-      toast.error(`Failed to load debug sessions: ${error}`);
-    }
-  };
-
-  // Restore sessions from storage on app startup
-  const restoreSessionsFromStorage = async () => {
-    try {
-      const storedSessions = loadSessionsFromStorage();
-
-      // First, get existing sessions from backend
-      const existingSessions = await invoke<DebugSession[]>("get_debug_sessions");
-
-      // Match by content (name + command + mode), not by ID, because IDs change across restarts
-      const existingByContent = new Set(existingSessions.map(contentKey));
-
-      // Create sessions in backend from stored configs that don't already exist
-      for (const config of storedSessions) {
-        const key = contentKey(config);
-        if (!existingByContent.has(key)) {
-          try {
-            await invoke("create_debug_session", {
-              name: config.name,
-              serverUrl: config.server_url,
-              launchCommand: config.launch_command,
-              workingDirectory: config.working_directory ?? null,
-              environment: config.environment ?? null,
-              isLocalRun: config.is_local_run ?? true,
-              attachPid: null,
-              sandbox: config.sandbox ?? null,
-              etw: config.etw ?? null,
-            });
-            existingByContent.add(key);
-          } catch (error) {
-            console.warn(`Failed to restore session ${config.name}:`, error);
-          }
-        }
-      }
-
-      // Load current state from backend
-      await loadSessions();
-    } catch (error) {
-      console.error("Failed to restore sessions from storage:", error);
-      // Fall back to just loading current sessions
-      await loadSessions();
-    }
-  };
-
-  // Initial load - restore sessions from storage (useRef guard prevents StrictMode double-execution)
-  const hasRestoredRef = useRef(false);
   useEffect(() => {
-    if (hasRestoredRef.current) return;
-    hasRestoredRef.current = true;
-    restoreSessionsFromStorage();
+    let mounted = true;
+    restoreSessionRecords().then(list => {
+      if (mounted) setSessions(list);
+    }).catch(error => {
+      if (mounted) toast.error(`Failed to load debug sessions: ${error}`);
+    });
+    return () => { mounted = false; };
   }, []);
 
   // No polling: updates handled via events and explicit refreshes after actions
@@ -319,9 +290,8 @@ export default function Debugger() {
         ],
       });
       if (selected) {
-        setFormLaunchCommand(buildLaunchCommand(selected));
         const dir = pathDirname(selected);
-        setFormWorkingDirectory((prev) => (prev.trim() ? prev : dir));
+        updateDraft({ command: buildLaunchCommand(selected), ...(!formWorkingDirectory.trim() && { cwd: dir }) });
         // In sandbox mode the target must be reachable via a mount — add its
         // folder (read-only) if not already mapped.
         if (formLaunchMode === "sandbox" && dir) {
@@ -345,7 +315,7 @@ export default function Debugger() {
         directory: true,
       });
       if (selected) {
-        setFormWorkingDirectory(selected);
+        updateDraft({ cwd: selected });
       }
     } catch (error) {
       console.error("Failed to open directory dialog:", error);
@@ -355,9 +325,7 @@ export default function Debugger() {
 
   const resetSessionForm = () => {
     setFormServerUrl("127.0.0.1:9000");
-    setFormLaunchCommand(platform.default_launch_command);
-    setFormWorkingDirectory("");
-    setFormEnvironment("");
+    setDrafts(launchDrafts(platform.default_launch_command));
     setFormLaunchMode("local");
     setFormSandboxMounts([]);
     setFormSandboxMemoryMb(debugSettings.sandbox_default_memory_mb);
@@ -374,7 +342,7 @@ export default function Debugger() {
    * abort on `undefined`.
    */
   const readFormEnvironment = (): EnvPairs | null | undefined => {
-    const env = parseEnvText(formEnvironment);
+    const env = parseEnvText(formEnvironment, { preserveValueWhitespace: !!provider });
     if (!env.ok) {
       toast.error(`Environment variables: ${env.error}`);
       return undefined;
@@ -392,12 +360,16 @@ export default function Debugger() {
   const handleOpenEditSessionDialog = (session: DebugSession) => {
     setSessionToEdit(session);
     setFormServerUrl(session.server_url);
-    setFormLaunchCommand(session.launch_command);
-    setFormWorkingDirectory(session.working_directory ?? "");
-    setFormEnvironment(formatEnvText(session.environment));
-    setFormLaunchMode(
-      session.sandbox ? "sandbox" : session.is_local_run ? "local" : session.etw ? "etw" : "local",
+    const mode = session.linux_guest?.kind ?? (
+      session.sandbox ? "sandbox" : session.is_local_run ? "local" : session.etw ? "etw" : "local"
     );
+    const next = launchDrafts(platform.default_launch_command);
+    next[isGuestMode(mode) ? mode : "host"] = {
+      command: session.launch_command, cwd: session.working_directory ?? "",
+      env: formatEnvText(session.environment), guest: session.linux_guest ?? null,
+    };
+    setDrafts(next);
+    setFormLaunchMode(mode);
     setFormSandboxMounts(session.sandbox?.mounts ?? []);
     setFormSandboxMemoryMb(session.sandbox?.memory_mb ?? debugSettings.sandbox_default_memory_mb);
     setFormSandboxCollectEtw(session.sandbox?.collect_etw ?? debugSettings.sandbox_collect_etw);
@@ -425,29 +397,34 @@ export default function Debugger() {
   // Record the launch-form values for ArrowUp/Down recall next time the dialog
   // is used; called only after the backend accepts them.
   const pushLaunchFormHistory = () => {
-    pushInputHistory("launch-command", formLaunchCommand);
-    pushInputHistory("launch-cwd", formWorkingDirectory);
+    pushInputHistory(`launch-command${historyScope}`, formLaunchCommand);
+    pushInputHistory(`launch-cwd${historyScope}`, formWorkingDirectory);
     if (formLaunchMode === "remote") pushInputHistory("server-url", formServerUrl);
   };
+
+  function formRecord(name: string, environment: EnvPairs | null): SessionRecordConfig {
+    const cwd = provider ? formWorkingDirectory : formWorkingDirectory.trim();
+    return {
+      name, environment,
+      serverUrl: formLaunchMode === "remote" ? formServerUrl : "",
+      launchCommand: formLaunchCommand,
+      workingDirectory: cwd.trim() ? cwd : null,
+      isLocalRun: formLaunchMode === "local",
+      sandbox: buildSandboxConfig(),
+      etw: buildEtwConfig(),
+      linuxGuest: listedGuest ?? guest,
+    };
+  }
 
   const handleCreateSession = async () => {
     // No name field anymore — the list derives a label from the launch command
     // (see sessionDisplayName); the stored name is just the default placeholder.
     const sessionName = DEFAULT_SESSION_NAME;
     const environment = readFormEnvironment();
-    if (environment === undefined) return;
+    if (!canSubmit || environment === undefined) return;
 
     try {
-      const sessionId = await createSessionRecord({
-        name: sessionName,
-        serverUrl: formLaunchMode === "remote" ? formServerUrl : "",
-        launchCommand: formLaunchCommand,
-        workingDirectory: formWorkingDirectory.trim() || null,
-        environment,
-        isLocalRun: formLaunchMode === "local",
-        sandbox: buildSandboxConfig(),
-        etw: buildEtwConfig(),
-      });
+      const sessionId = await createSessionRecord(formRecord(sessionName, environment));
 
       pushLaunchFormHistory();
       toast.success("Debug session created successfully");
@@ -460,7 +437,7 @@ export default function Debugger() {
       return sessionId;
     } catch (error) {
       console.error("Failed to create debug session:", error);
-      toast.error(error as string);
+      toast.error(formatTauriError(error));
       throw error;
     }
   };
@@ -472,39 +449,12 @@ export default function Debugger() {
     const sessionName = sessionToEdit.name || DEFAULT_SESSION_NAME;
 
     const environment = readFormEnvironment();
-    if (environment === undefined) return;
+    if (!canSubmit || environment === undefined) return;
 
     try {
-      const workingDirectory = formWorkingDirectory.trim() || null;
-
-      const sandbox = buildSandboxConfig();
-      const etw = buildEtwConfig();
-      await invoke("update_debug_session", {
-        sessionId: sessionToEdit.id,
-        name: sessionName,
-        serverUrl: formLaunchMode === "remote" ? formServerUrl : "",
-        launchCommand: formLaunchCommand,
-        workingDirectory,
-        environment,
-        isLocalRun: formLaunchMode === "local",
-        attachPid: null,
-        sandbox,
-        etw,
-      });
-
-      // Update session config in storage
-      updateSessionInStorage({
-        id: sessionToEdit.id,
-        name: sessionName,
-        server_url: formLaunchMode === "remote" ? formServerUrl : "",
-        launch_command: formLaunchCommand,
-        working_directory: workingDirectory,
-        environment,
-        is_local_run: formLaunchMode === "local",
-        sandbox,
-        etw,
-        created_at: sessionToEdit.created_at,
-      });
+      const record = formRecord(sessionName, environment);
+      await invoke("update_debug_session", { sessionId: sessionToEdit.id, ...sessionRecordArgs(record) });
+      updateSessionInStorage(recordToConfig(sessionToEdit.id, record, sessionToEdit.created_at));
 
       pushLaunchFormHistory();
       toast.success("Debug session updated successfully");
@@ -513,7 +463,7 @@ export default function Debugger() {
       // Live updates will arrive via events; no manual refresh
     } catch (error) {
       console.error("Failed to update debug session:", error);
-      toast.error(error as string);
+      toast.error(formatTauriError(error));
       throw error;
     }
   };
@@ -570,6 +520,7 @@ export default function Debugger() {
       isLocalRun: session.is_local_run,
       attachPid: pid,
       nonInvasive: session.non_invasive,
+      linuxGuest: null,
     });
   };
 
@@ -578,7 +529,7 @@ export default function Debugger() {
       // Attach sessions: the stored PID may be stale if the target restarted.
       // Keep it if still alive; otherwise resolve by image name — auto-attach a
       // lone match, or let the user pick when several instances are running.
-      if (session.attach_pid != null) {
+      if (!session.linux_guest && session.attach_pid != null) {
         const serverUrl = session.is_local_run ? null : session.server_url;
         const list = await invoke<ProcessInfo[]>("list_processes", { serverUrl });
         const pidAlive = list.some((p) => p.pid === session.attach_pid);
@@ -608,7 +559,7 @@ export default function Debugger() {
       await startAndNavigate(session.id);
     } catch (error) {
       console.error("Failed to start debug session:", error);
-      toast.error(`Failed to start debug session: ${error}`);
+      toast.error(`Failed to start debug session: ${formatTauriError(error)}`);
     }
   };
 
@@ -641,13 +592,12 @@ export default function Debugger() {
   };
 
   const handleCreateAndStart = async () => {
+    const sessionId = await handleCreateSession().catch(() => undefined); // create already reports its error
+    if (!sessionId) return;
     try {
-      const sessionId = await handleCreateSession();
-      if (sessionId) {
-        await startAndNavigate(sessionId);
-      }
+      await startAndNavigate(sessionId);
     } catch (error) {
-      // Error already handled in handleCreateSession/startAndNavigate
+      toast.error(`Failed to start debug session: ${formatTauriError(error)}`);
     }
   };
 
@@ -706,6 +656,7 @@ export default function Debugger() {
         isLocalRun: remoteUrl === "",
         attachPid: proc.pid,
         nonInvasive: attachNonInvasive,
+        linuxGuest: null,
       });
 
       await invoke("start_debug_session", { sessionId });
@@ -755,7 +706,7 @@ export default function Debugger() {
 
   const getStatusBadge = (status: SessionStatus) => <SessionStatusBadge status={status} />;
 
-  const getStatusDescription = (status: SessionStatus) => {
+  const getStatusDescription = ({ status, linux_guest }: DebugSession) => {
     if (typeof status === "string") {
       switch (status) {
         case "Stopped":
@@ -767,6 +718,9 @@ export default function Debugger() {
         case "Open":
           return "Process opened non-invasively (no debugger attached)";
         case "Provisioning":
+          if (linux_guest) {
+            return `Starting the debugger in ${linux_guest.kind === "docker" ? "Docker container" : "WSL distribution"} ${guestLabel(linux_guest)}…`;
+          }
           return "Provisioning Windows Sandbox (booting VM, starting guest server)…";
         default:
           return status;
@@ -816,7 +770,7 @@ export default function Debugger() {
                 Create Process
               </Button>
             </DialogTrigger>
-            <DialogContent className={formLaunchMode === "sandbox" || formLaunchMode === "etw" ? "sm:max-w-[560px]" : "sm:max-w-[425px]"}>
+            <DialogContent className="max-h-[95vh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-[560px]">
               <DialogHeader>
                 <DialogTitle>{sessionToEdit ? "Edit Process" : "Create Process"}</DialogTitle>
                 <DialogDescription>
@@ -826,28 +780,29 @@ export default function Debugger() {
                   }
                 </DialogDescription>
               </DialogHeader>
-              <div className="space-y-4 py-4">
+              <ScrollArea className="min-h-0">
+              <div className="space-y-4 px-1 py-2">
                 {/* Launch Command — the primary field. */}
                 <div className="space-y-2">
                   <Label htmlFor="launchCommand">Launch Command</Label>
                   <div className="flex gap-2">
                     <HistoryInput
-                      historyKey="launch-command"
+                      historyKey={`launch-command${historyScope}`}
                       id="launchCommand"
                       value={formLaunchCommand}
-                      onChange={(e) => setFormLaunchCommand(e.target.value)}
-                      placeholder={platform.default_launch_command}
+                      onChange={(e) => updateDraft({ command: e.target.value })}
+                      placeholder={provider ? GUEST_DEFAULT_COMMAND : platform.default_launch_command}
                     />
-                    <Button variant="outline" size="icon" onClick={handleBrowseExecutable} title="Browse for executable" type="button">
+                    {!provider && <Button variant="outline" size="icon" onClick={handleBrowseExecutable} title="Browse for executable" type="button">
                       <FolderOpen className="h-4 w-4" />
-                    </Button>
+                    </Button>}
                   </div>
                 </div>
 
                 <div className="space-y-2">
                   <Label>Launch mode</Label>
                   <Tabs value={formLaunchMode} onValueChange={(v) => setFormLaunchMode(v as LaunchMode)}>
-                    <TabsList className="w-full">
+                    <TabsList className="h-auto w-full flex-wrap">
                       <TabsTrigger value="local" className="flex-1">Local</TabsTrigger>
                       {platform.features.etw && (
                         <TabsTrigger value="etw" className="flex-1" title="Run a target under ETW only (no debugger)">
@@ -864,36 +819,44 @@ export default function Debugger() {
                           Sandbox
                         </TabsTrigger>
                       )}
+                      {(platform.features.docker || savedGuest?.kind === "docker") && (
+                        <TabsTrigger value="docker" className="flex-1">Docker</TabsTrigger>
+                      )}
+                      {(platform.features.wsl || savedGuest?.kind === "wsl") && (
+                        <TabsTrigger value="wsl" className="flex-1">WSL</TabsTrigger>
+                      )}
                     </TabsList>
                   </Tabs>
-                  {platform.features.sandbox && !sandboxAvailable && sandboxStatus?.reason && (
+                  {formLaunchMode === "local" && platform.features.sandbox && !sandboxAvailable && sandboxStatus?.reason && (
                     <p className="text-xs text-muted-foreground">{sandboxStatus.reason}</p>
                   )}
                   {formLaunchMode === "local" && (
                     <p className="text-xs text-muted-foreground">Starts an embedded debug server on this machine.</p>
                   )}
+                  {provider && <LinuxGuestSelector provider={provider} value={guest} onChange={(g) => updateDraft({ guest: g })}
+                    result={missingHelper ? { error: missingHelper } : targets} refresh={missingHelper ? undefined : refreshTargets} />}
                 </div>
                 {/* Optional groups — each folds independently, collapsed by default. */}
                 <div className="space-y-3">
                   <FoldSection
                     title="Working directory"
                     icon={<FolderOpen className="size-4 shrink-0 text-muted-foreground" />}
-                    summary={formWorkingDirectory || "Default (executable's directory)"}
+                    summary={formWorkingDirectory || (provider ? "Default (guest working directory)" : "Default (executable's directory)")}
                     open={openSections.has("workdir")}
                     onToggle={() => toggleSection("workdir")}
                   >
                     <div className="flex gap-2">
                       <HistoryInput
-                        historyKey="launch-cwd"
+                        historyKey={`launch-cwd${historyScope}`}
                         id="workingDirectory"
                         aria-label="Working Directory"
                         value={formWorkingDirectory}
-                        onChange={(e) => setFormWorkingDirectory(e.target.value)}
-                        placeholder="Defaults to the executable's directory"
+                        onChange={(e) => updateDraft({ cwd: e.target.value })}
+                        placeholder={provider ? "Defaults to the guest working directory" : "Defaults to the executable's directory"}
                       />
-                      <Button variant="outline" size="icon" onClick={handleBrowseWorkingDirectory} title="Browse for working directory" type="button">
+                      {!provider && <Button variant="outline" size="icon" onClick={handleBrowseWorkingDirectory} title="Browse for working directory" type="button">
                         <FolderOpen className="h-4 w-4" />
-                      </Button>
+                      </Button>}
                     </div>
                   </FoldSection>
 
@@ -910,8 +873,8 @@ export default function Debugger() {
                       rows={3}
                       className="font-mono text-xs"
                       value={formEnvironment}
-                      onChange={(e) => setFormEnvironment(e.target.value)}
-                      placeholder={"KEY=value, one per line\nMerged over the debugger's own environment"}
+                      onChange={(e) => updateDraft({ env: e.target.value })}
+                      placeholder={`KEY=value, one per line\nMerged over the ${provider ? "guest's" : "debugger's"} own environment`}
                       spellCheck={false}
                     />
                   </FoldSection>
@@ -968,7 +931,7 @@ export default function Debugger() {
                     </FoldSection>
                   )}
 
-                  {platform.features.etw && (
+                  {platform.features.etw && !provider && (
                   <FoldSection
                     title="ETW capture"
                     icon={<Activity className="size-4 shrink-0 text-muted-foreground" />}
@@ -1029,18 +992,19 @@ export default function Debugger() {
                   )}
                 </div>
               </div>
+              </ScrollArea>
               <div className="flex justify-end gap-2">
                 <Button variant="outline" onClick={() => setIsSessionDialogOpen(false)}>
                   Cancel
                 </Button>
                 {sessionToEdit ? (
-                  <Button onClick={() => handleUpdateSession().catch(() => {})}>Update Session</Button>
+                  <Button disabled={!canSubmit} onClick={() => handleUpdateSession().catch(() => {})}>Update Session</Button>
                 ) : (
                   <>
-                    <Button variant="outline" onClick={() => handleCreateSession().catch(() => { /* error already toasted */})}>
+                    <Button variant="outline" disabled={!canSubmit} onClick={() => handleCreateSession().catch(() => { /* error already toasted */})}>
                       Create Session
                     </Button>
-                    <Button onClick={handleCreateAndStart} variant="default">
+                    <Button disabled={!canSubmit} onClick={handleCreateAndStart} variant="default">
                       Create & Start
                     </Button>
                   </>
@@ -1153,7 +1117,7 @@ export default function Debugger() {
                         {getStatusBadge(session.status)}
                       </div>
                       <CardDescription className="mt-1">
-                        {getStatusDescription(session.status)}
+                        {getStatusDescription(session)}
                       </CardDescription>
                     </div>
                     {/* Three classes of action, separated so they don't read as
@@ -1226,8 +1190,8 @@ export default function Debugger() {
                 <CardContent>
                   <div className="space-y-2 text-sm">
                     <div>
-                      <strong>Server:</strong>{" "}
-                      {session.is_local_run
+                      <strong>{session.linux_guest ? (session.linux_guest.kind === "docker" ? "Docker container:" : "WSL distribution:") : "Server:"}</strong>{" "}
+                      {session.linux_guest ? guestLabel(session.linux_guest) : session.is_local_run
                         ? session.server_url
                           ? `Local (${session.server_url})`
                           : "Local (pending)"

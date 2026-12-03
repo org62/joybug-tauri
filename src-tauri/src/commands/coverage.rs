@@ -99,7 +99,7 @@ pub fn start_code_coverage(
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
     let (module_path, base) = {
         let state = session_arc.lock().unwrap();
-        find_module_by_name(&state.modules, &module_name)
+        find_module_by_name(&state, &module_name)
             .map(|m| (m.name.clone(), m.base))
             .ok_or_else(|| Error::InvalidParameter(format!("Module not loaded: {}", module_name)))?
     };

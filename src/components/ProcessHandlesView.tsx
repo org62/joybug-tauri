@@ -14,7 +14,7 @@ import {
 import { useContextMenu } from "@/hooks/useContextMenu";
 import { useColumnWidths } from "@/hooks/useColumnWidths";
 import { usePanelFocus } from "@/hooks/usePanelFocus";
-import { usePlatform } from "@/hooks/usePlatform";
+import { useTargetPlatform } from "@/contexts/SessionTarget";
 import { formatFdFlags } from "@/lib/fdFlags";
 import { cn } from "@/lib/utils";
 import type { HandleInfo, PrivilegeInfo, ProcessObjects, TcpConnectionInfo, WindowInfo } from "@/hooks/useProcessObjects";
@@ -316,7 +316,8 @@ export function ProcessHandlesView({
   const focusRef = usePanelFocus<HTMLButtonElement>("handles");
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<MenuTarget>();
   const [closePending, setClosePending] = useState<HandleInfo | null>(null);
-  const fds = usePlatform().os === "linux";
+  const targetPlatform = useTargetPlatform();
+  const fds = targetPlatform.os === "linux";
   const L = fds ? FD_STRINGS : NT_STRINGS;
   const handleLabel = (h: HandleInfo) => `${L.noun} ${L.value(h.handle)}`;
 
@@ -403,7 +404,7 @@ export function ProcessHandlesView({
                   Copy {target.row.name ? "name" : L.noun}
                 </ContextMenuItem>
                 <ContextMenuSeparator />
-                <ContextMenuItem destructive icon={<X />} onClick={() => setClosePending(target.row)}>
+                <ContextMenuItem destructive disabled={targetPlatform.managed} icon={<X />} onClick={() => setClosePending(target.row)}>
                   Close {handleLabel(target.row)}
                 </ContextMenuItem>
               </>

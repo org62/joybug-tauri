@@ -22,6 +22,8 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+flate2 = "1"
+sha2 = "0.10"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -31,6 +33,7 @@ tauri-plugin-window-state = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 joybug-core = { path = "../external/joybug-core" }
+flate2 = "1"
 tokio = { version = "1.0", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
@@ -49,6 +52,8 @@ tiny_http = "0.12"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
+fs4 = "0.13"
+tempfile = "3"
 # Windows JIT (AeDebug) registration: registry read/write, elevated relaunch,
 # and signalling WER's event handle after a postmortem attach. Windows-only:
 # `jit.rs` is the sole user and is gated the same way.
@@ -58,6 +63,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

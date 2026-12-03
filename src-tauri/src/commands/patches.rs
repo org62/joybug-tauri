@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::session::UICommand;
 use crate::state::{PatchInfo, SessionStatesMap};
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
 use tracing::info;
 
 #[tauri::command]
@@ -87,13 +87,6 @@ pub fn restore_image_bytes(
     Ok(())
 }
 
-/// Payload of `image-patches-scan-failed`.
-#[derive(serde::Serialize, Clone)]
-struct ImagePatchScanFailed {
-    session_id: String,
-    error: String,
-}
-
 /// Diff every loaded module's code against its on-disk image (the Image
 /// Patches window) and emit the result on `image-patches-updated`.
 ///
@@ -125,8 +118,7 @@ pub fn scan_image_patches(
             // A superseded scan has a successor that will report; a failed one
             // has to release the view from "scanning" itself.
             if !cancel.is_cancelled() {
-                let failed = ImagePatchScanFailed { session_id: job_session.clone(), error: e.to_string() };
-                let _ = app_handle.emit("image-patches-scan-failed", failed);
+                crate::session::image_patches::emit_scan_failure(&app_handle, &job_session, &e.to_string());
             }
         }
     });

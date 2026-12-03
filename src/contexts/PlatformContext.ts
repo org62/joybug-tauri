@@ -4,6 +4,8 @@ import { IMAGE_FILE_PATTERN } from "@/hooks/useFileDrop";
 /** Mirrors the Rust `PlatformFeatures` (commands/platform.rs). */
 export interface PlatformFeatures {
   sandbox: boolean;
+  docker: boolean;
+  wsl: boolean;
   etw: boolean;
   jit: boolean;
   handles: boolean;
@@ -14,6 +16,7 @@ export interface PlatformFeatures {
 /** Mirrors the Rust `PlatformInfo` (commands/platform.rs). */
 export interface PlatformInfo {
   os: string;
+  linux_guest_unavailable: string | null;
   features: PlatformFeatures;
   default_launch_command: string;
   exe_extensions: string[];
@@ -28,7 +31,8 @@ export interface PlatformInfo {
  */
 export const WINDOWS_PLATFORM: PlatformInfo = {
   os: "windows",
-  features: { sandbox: true, etw: true, jit: true, handles: true, minidump: true, peb_normalize: true },
+  linux_guest_unavailable: null,
+  features: { sandbox: true, docker: false, wsl: false, etw: true, jit: true, handles: true, minidump: true, peb_normalize: true },
   default_launch_command: "cmd.exe /c echo Hello World!",
   exe_extensions: ["exe", "com", "bat", "cmd"],
 };

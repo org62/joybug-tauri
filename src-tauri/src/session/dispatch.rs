@@ -460,6 +460,11 @@ fn process_command(
             process_symbol_search(session, app_handle_clone, event.pid(), pattern, limit);
             CommandResult::Continue
         }
+        UICommand::ChangeModuleSymbols { instance, token, pause, action, reply } => {
+            let result = crate::commands::change_paused_symbols(session, app_handle_clone.as_ref(), instance, token, pause, action);
+            let _ = reply.try_send(result);
+            CommandResult::Continue
+        }
         UICommand::ReadMemory { address, size } => {
             process_memory_read(session, app_handle_clone, event.pid(), address, size);
             CommandResult::Continue
@@ -626,11 +631,12 @@ fn process_command(
             let pid = event.pid();
             let gate = super::module_breakpoints::gate(&session.state);
             let _guard = gate.lock().unwrap();
-            session.state.lock().unwrap().breakpoint_modules.clear();
             info!("Detach command received for pid {}", pid);
             let session_id = session.state.lock().unwrap().id.clone();
-            match session.send_and_receive(&joybug_core::protocol::DebuggerRequest::Detach { pid }) {
-                Ok(_) => {
+            let detach = session.send_and_receive(&joybug_core::protocol::DebuggerRequest::Detach { pid })
+                .and_then(|response| joybug_core::protocol_io::expect_ack("Detach", response));
+            match detach {
+                Ok(()) => {
                     if let Some(handle) = app_handle_clone.as_ref() {
                         crate::ui_logger::log_info(handle, &format!("Detached from process {}", pid), Some(session_id.clone()));
                         crate::ui_logger::toast_info(handle, &format!("Detached from process {} (still running)", pid));
@@ -643,9 +649,13 @@ fn process_command(
                         crate::ui_logger::log_error(handle, &msg, Some(session_id.clone()));
                         crate::ui_logger::toast_error(handle, &msg);
                     }
+                    return CommandResult::Continue;
                 }
             }
-            session.state.lock().unwrap().status = SessionStatusUI::Stopped;
+            let mut state = session.state.lock().unwrap();
+            state.guest_lifecycle.acknowledge_detach();
+            state.breakpoint_modules.clear();
+            state.status = SessionStatusUI::Stopped;
             CommandResult::StopSession
         }
         UICommand::Stop => {

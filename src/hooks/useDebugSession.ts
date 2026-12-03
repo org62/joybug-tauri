@@ -13,7 +13,8 @@ import { perfInvoke, perfSessionUpdate, perfStepIssued } from "@/lib/perf";
 // keeping the previous reference when contents match stops every context
 // consumer from re-rendering each second.
 function sameModules(a: Module[], b: Module[]): boolean {
-  return a.length === b.length && a.every((m, i) => m.base_address === b[i].base_address && m.name === b[i].name && m.size === b[i].size);
+  return a.length === b.length && a.every((m, i) => m.base_address === b[i].base_address && m.name === b[i].name &&
+    m.size === b[i].size && m.guest_scope === b[i].guest_scope);
 }
 
 function sameThreads(a: Thread[], b: Thread[]): boolean {
@@ -50,12 +51,14 @@ function sameSymbolStatuses(a: ModuleSymbolStatus[], b: ModuleSymbolStatus[]): b
 export function useDebugSession(sessionId: string | undefined) {
   const platform = usePlatform();
   const [session, setSession] = useState<DebugSession | null>(null);
+  const managed = !!session?.linux_guest;
   const [isLoading, setIsLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<
     "go" | "stepIn" | "stepOut" | "stepOver" | "stop" | "restart" | "pause" | "detach" | "attach" | "dump" | null
   >(null);
   const [modules, setModules] = useState<Module[]>([]);
   const [threads, setThreads] = useState<Thread[]>([]);
+  const moduleRequest = useRef(0);
   // Advance before committing session events, not in a later effect: an IPC
   // response can arrive between the event and React's next render.
   const targetRef = useRef({
@@ -113,11 +116,16 @@ export function useDebugSession(sessionId: string | undefined) {
 
   const loadModules = useCallback(async () => {
     if (!sessionId) return [];
+    const generation = targetRef.current.generation;
+    const request = ++moduleRequest.current;
+    const current = () => targetRef.current.sessionId === sessionId && generation === targetRef.current.generation && request === moduleRequest.current;
     try {
       const mods = await perfInvoke<Module[]>("modules", "get_session_modules", { sessionId }, sessionId);
+      if (!current()) return [];
       setModules(prev => sameModules(prev, mods) ? prev : mods);
       return mods;
     } catch (error) {
+      if (!current()) return [];
       const errorMessage = `Failed to load modules: ${error}`;
       toast.error(errorMessage);
       console.error(errorMessage);
@@ -159,28 +167,29 @@ export function useDebugSession(sessionId: string | undefined) {
     }
   }, [sessionId]);
 
-  const loadModulePdb = useCallback(async (baseAddress: string, pdbPath: string, force: boolean): Promise<PdbLoadResult> => {
+  const loadModulePdb = useCallback(async (baseAddress: string, pdbPath: string, force: boolean, guestScope?: string): Promise<PdbLoadResult> => {
     if (!sessionId) return { loaded: false };
     const result = await invoke<PdbLoadResult>("load_module_pdb", {
       sessionId,
       moduleBase: baseAddress,
       pdbPath,
       force,
+      guestScope,
     });
     await loadSymbolStatuses();
     return result;
   }, [sessionId, loadSymbolStatuses]);
 
-  const retryModuleSymbols = useCallback(async (baseAddress: string) => {
+  const retryModuleSymbols = useCallback(async (baseAddress: string, guestScope?: string) => {
     if (!sessionId) return;
-    await invoke("retry_module_symbols", { sessionId, moduleBase: baseAddress });
+    await invoke("retry_module_symbols", { sessionId, moduleBase: baseAddress, guestScope });
     await loadSymbolStatuses();
   }, [sessionId, loadSymbolStatuses]);
 
-  const unloadModuleSymbols = useCallback(async (baseAddress: string) => {
+  const unloadModuleSymbols = useCallback(async (baseAddress: string, guestScope?: string) => {
     if (!sessionId) return;
     try {
-      await invoke("unload_module_symbols", { sessionId, moduleBase: baseAddress });
+      await invoke("unload_module_symbols", { sessionId, moduleBase: baseAddress, guestScope });
       toast.success("Symbols unloaded");
     } catch (error) {
       const errorMessage = `Failed to unload symbols: ${formatTauriError(error)}`;
@@ -323,27 +332,32 @@ export function useDebugSession(sessionId: string | undefined) {
     // Each fetch increments the counter; only the latest fetch applies its result.
     let fetchSeq = 0;
     let active = true;
+    const clearSession = () => {
+      const target = targetRef.current;
+      target.generation++;
+      target.threadRequest++;
+      target.processId = undefined;
+      target.lastPause = null;
+      setThreads([]);
+      setSession(null);
+      setIsLoading(false);
+    };
     const fetchSession = async () => {
       if (!sessionId) return;
       const mySeq = ++fetchSeq;
       const revision = targetRef.current.sessionRevision;
       try {
-        const result = await invoke<DebugSession>("get_debug_session", { sessionId });
+        const result = await invoke<DebugSession | null>("get_debug_session", { sessionId });
         if (active && mySeq === fetchSeq && revision === targetRef.current.sessionRevision) {
-          handleSessionUpdate(result);
+          if (result) handleSessionUpdate(result);
+          else clearSession(); // Deleted while the route was open; not an IPC failure.
         }
       } catch (error) {
         if (active && mySeq === fetchSeq && revision === targetRef.current.sessionRevision) {
           const errorMessage = `Failed to load session: ${error}`;
           toast.error(errorMessage);
           console.error(errorMessage);
-          targetRef.current.generation++;
-          targetRef.current.threadRequest++;
-          targetRef.current.processId = undefined;
-          targetRef.current.lastPause = null;
-          setThreads([]);
-          setSession(null);
-          setIsLoading(false);
+          clearSession();
         }
       }
     };
@@ -456,6 +470,20 @@ export function useDebugSession(sessionId: string | undefined) {
     });
     return () => { void unlisten.then((fn) => fn()); };
   }, [sessionId, loadSymbolStatuses]);
+
+  // Invalidate before a replacement at the same base can satisfy a view's
+  // cache. Ignore any older inventory response that might re-add this token.
+  useEffect(() => {
+    if (!managed || !sessionId) return;
+    let alive = true;
+    const unlisten = listen<{ session_id: string; scope: string }>("guest-module-unloaded", ({payload}) => {
+      if (!alive || payload.session_id !== sessionId) return;
+      moduleRequest.current++;
+      setModules(previous => previous.filter(module => module.guest_scope !== payload.scope));
+      void loadModules();
+    });
+    return () => { alive = false; void unlisten.then(fn => fn()); };
+  }, [sessionId, managed, loadModules]);
 
   // Listen for dll load/unload targeted events to refresh modules quickly
   useEffect(() => {
@@ -575,8 +603,9 @@ export function useDebugSession(sessionId: string | undefined) {
     if (!sessionId || !canStop) return;
     setBusyAction("stop");
     try {
-      const isRunning = session?.status === "Running";
-      if (isRunning) {
+      // Guest Stop retires the complete attempt (including its owner lease);
+      // a one-off terminate signal alone isn't the run-lifecycle operation.
+      if (session?.status === "Running" && !session.linux_guest) {
         await invoke("terminate_debug_session", { sessionId });
         toast.success("Terminate signal sent");
       } else {
@@ -655,24 +684,24 @@ export function useDebugSession(sessionId: string | undefined) {
     }
   }, [sessionId, canDetach]);
 
-  // Pick a .dmp path, then ask the session loop to write the dump. The result
-  // arrives as a `minidump-result` event (toasted app-wide in App.tsx); only a failure to queue the
-  // command is reported here.
-  const handleCreateDump = useCallback(async (fullMemory: boolean) => {
+  // Managed paths come only from the guest path dialog. Never use the native
+  // picker (or suggest a desktop path) when writing through a guest server.
+  const handleCreateDump = useCallback(async (fullMemory: boolean, guestPath?: string) => {
     if (!sessionId || !session || !canDump) return;
-    const stem = sessionDisplayName(session).replace(/[<>:"/\\|?*]+/g, "_");
-    const suffix = fullMemory ? "-full" : "";
-    let path: string | null;
-    try {
-      // A minidump on Windows, an ELF core file everywhere else.
+    let path = guestPath;
+    if (!session.linux_guest) {
+      const stem = sessionDisplayName(session).replace(/[<>:"/\\|?*]+/g, "_");
+      const suffix = fullMemory ? "-full" : "";
       const dump = dumpMenuLabels(platform.os);
-      path = await saveFileDialog({
-        defaultPath: `${stem}${suffix}.${dump.extension}`,
-        filters: [{ name: dump.filterName, extensions: [dump.extension] }, { name: "All Files", extensions: ["*"] }],
-      });
-    } catch (error) {
-      toast.error(`Failed to open save dialog: ${formatTauriError(error)}`);
-      return;
+      try {
+        path = (await saveFileDialog({
+          defaultPath: `${stem}${suffix}.${dump.extension}`,
+          filters: [{ name: dump.filterName, extensions: [dump.extension] }, { name: "All Files", extensions: ["*"] }],
+        })) ?? undefined;
+      } catch (error) {
+        toast.error(`Failed to open save dialog: ${formatTauriError(error)}`);
+        return;
+      }
     }
     if (!path) return;
     setBusyAction("dump");
@@ -687,7 +716,7 @@ export function useDebugSession(sessionId: string | undefined) {
 
   // Promote a non-invasive Open session to a full attached debug session.
   const handleAttach = useCallback(async () => {
-    if (!sessionId || session?.status !== "Open") return;
+    if (!sessionId || session?.linux_guest || session?.status !== "Open") return;
     setBusyAction("attach");
     try {
       await invoke("attach_open_session", { sessionId });
@@ -699,7 +728,7 @@ export function useDebugSession(sessionId: string | undefined) {
     } finally {
       setBusyAction(null);
     }
-  }, [sessionId, session?.status]);
+  }, [sessionId, session?.status, session?.linux_guest]);
 
   return {
     session,

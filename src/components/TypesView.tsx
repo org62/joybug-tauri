@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
+import { useTargetPlatform } from "@/contexts/SessionTarget";
 import { useTypes, type NtBlockKind, type UseTypes } from "@/hooks/useTypes";
 import { typesNavigation } from "@/lib/navigationStore";
 import { useLiveRefresh } from "@/hooks/useLiveRefresh";
@@ -168,6 +169,7 @@ function InspectMode({
   navVersion,
 }: InspectProps) {
   const focusRef = usePanelFocus<HTMLInputElement>(focusTabId);
+  const windows = useTargetPlatform().os === "windows";
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<TypeSummary[]>([]);
   const [showResults, setShowResults] = useState(false);
@@ -329,7 +331,7 @@ function InspectMode({
           <Input
             ref={focusRef}
             inputSize="xs"
-            placeholder={isActive ? "Type name (e.g. _PEB, _TEB)…" : "Open, attach, or run a process"}
+            placeholder={isActive ? (windows ? "Type name (e.g. _PEB, _TEB)…" : "Type name…") : "Open, attach, or run a process"}
             value={query}
             disabled={!isActive}
             onChange={(e) => {
@@ -380,7 +382,7 @@ function InspectMode({
           inputClassName="flex-1"
           historyKey="types-address"
         />
-        <div className="flex flex-wrap items-center gap-1">
+        {windows && <div className="flex flex-wrap items-center gap-1">
           <Button
             size="xs"
             variant="outline"
@@ -395,7 +397,7 @@ function InspectMode({
           <Button size="xs" variant="outline" disabled={!isActive} onClick={() => loadNtBlock("peb")}>
             PEB
           </Button>
-        </div>
+        </div>}
       </PanelToolbar>
       <PanelBody>
         {sessionId && !isActive ? (
@@ -406,7 +408,7 @@ function InspectMode({
           <EmptyState
             icon={<Boxes className={STATE_ICON_CLASS} />}
             title={emptyTitle ?? "Pick a type to inspect its layout"}
-            subtitle={emptyTitle ? undefined : "Search by name, or use the KUSER / TEB / PEB shortcuts. Set an address to overlay live values."}
+            subtitle={emptyTitle ? undefined : windows ? "Search by name, or use the KUSER / TEB / PEB shortcuts. Set an address to overlay live values." : "Search by name. Set an address to overlay live values."}
             reserveSubtitle
           />
         ) : (
@@ -859,7 +861,7 @@ function CustomMode({ ts, customTypes, onChanged }: CustomProps) {
                       />
                       <Input
                         inputSize="xs"
-                        placeholder="u32 / void* / _PEB"
+                        placeholder="u32 / void* / struct name"
                         value={f.type_expr}
                         className="flex-1 font-mono"
                         onChange={(e) => updateField(i, { type_expr: e.target.value })}

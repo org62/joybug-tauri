@@ -22,7 +22,7 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from '@/components/ui/dialog';
 import { useContextMenu } from '@/hooks/useContextMenu';
-import { usePlatform } from '@/hooks/usePlatform';
+import { useTargetPlatform } from '@/contexts/SessionTarget';
 import { ChevronDown, ChevronRight, Cpu, Loader2, Pause, Play, Square, X } from 'lucide-react';
 import { CallStackFrameList, type CallStackFrame } from '@/components/CallStackFrameList';
 
@@ -53,7 +53,7 @@ export function ContextThreadsView(props: ContextThreadsViewProps) {
 
 function ScopedThreadsView({ onNavigateToDisassembly, onNavigateToMemoryPointer, available }: ContextThreadsViewProps & { available: boolean }) {
   const sessionData = useSessionContext();
-  const isWindows = usePlatform().os === 'windows';
+  const isWindows = useTargetPlatform().os === 'windows';
   const sessionId = sessionData.session?.id;
   // Context roles must follow raw capability, not debounced display status.
   const isPaused = isPausedSession(sessionData.session?.status);
@@ -230,7 +230,8 @@ function ScopedThreadsView({ onNavigateToDisassembly, onNavigateToMemoryPointer,
   const selectedRows = visibleRows.filter(row => selected.has(row.key));
   const hiddenSelected = rows.filter(row => selected.has(row.key) && !visibleKeys.has(row.key)).length;
   const allSelected = visibleRows.length > 0 && selectedRows.length === visibleRows.length;
-  const actionsDisabled = !available || selectedRows.length === 0;
+  const canControlThreads = available && !sessionData.session?.linux_guest;
+  const actionsDisabled = !canControlThreads || selectedRows.length === 0;
   const visibleIdentities = visibleRows.map(row => row.key).join('|');
   useEffect(() => {
     if (anchorRef.current && !visibleRowsRef.current.some(row => row.key === anchorRef.current)) anchorRef.current = null;
@@ -267,7 +268,7 @@ function ScopedThreadsView({ onNavigateToDisassembly, onNavigateToMemoryPointer,
   const targetsFor = (key: string) => selected.has(key) ? selectedRows.map(row => row.key) : visibleKeys.has(key) ? [key] : [];
 
   const runThreadAction = useCallback(async (command: ThreadActionCmd, keys: string[]) => {
-    if (!sessionId || !available) return;
+    if (!sessionId || !canControlThreads) return;
     // Revalidate at execution, especially after a confirmation was left open.
     const tids = visibleRowsRef.current.filter(row => keys.includes(row.key)).map(row => row.thread.id);
     if (!tids.length) return;
@@ -279,7 +280,7 @@ function ScopedThreadsView({ onNavigateToDisassembly, onNavigateToMemoryPointer,
       if (aliveRef.current) reportSessionError('control threads', error, sessionId);
     }
     if (aliveRef.current) void loadThreads();
-  }, [sessionId, available, loadThreads]);
+  }, [sessionId, canControlThreads, loadThreads]);
   const switchToThread = (key: string) => {
     const row = visibleRowsRef.current.find(row => row.key === key);
     if (!sessionId || !available || !isPaused || !row) return;
@@ -399,12 +400,14 @@ function ScopedThreadsView({ onNavigateToDisassembly, onNavigateToMemoryPointer,
               ['Number / role', `#${ordinal}${roles.main ? ' · main' : ''}${roles.current ? ' · current' : ''}${roles.event ? ' · event' : ''}`],
               ['ID', <span title={`0x${thread.id.toString(16)}`}>{thread.id} (0x{thread.id.toString(16)})</span>],
               ['Entry', <>{addressLink(entry, () => entry && navigateEntry(entry, symbol?.is_function ?? true))}{entry && symbol?.symbol_info && <span className="block">{symbol.symbol_info}</span>}</>],
-              ['TEB', addressLink(thread.teb_address, () => navigateTeb(thread), thread.teb_architecture ?? undefined)],
+              ...(isWindows ? [['TEB', addressLink(thread.teb_address, () => navigateTeb(thread), thread.teb_architecture ?? undefined)] as [string, React.ReactNode]] : []),
               ['Instruction pointer', addressLink(ip, () => ip && navigateIp(thread, ip), thread.instruction_pointer_architecture ?? undefined)],
               [isWindows ? 'Suspend Count (incl. debug freezes)' : 'Suspend Count', count ?? UNAVAILABLE_THREAD_VALUE],
               ['Priority', formatThreadPriority(thread.priority)],
-              ['Wait Reason', formatThreadWaitReason(thread.thread_state, thread.wait_reason)],
-              ['Last Error', formatThreadLastError(thread.last_error)],
+              ...(isWindows ? [
+                ['Wait Reason', formatThreadWaitReason(thread.thread_state, thread.wait_reason)],
+                ['Last Error', formatThreadLastError(thread.last_error)],
+              ] as Array<[string, React.ReactNode]> : []),
               ['User Time', formatThreadTime(thread.user_time_100ns)],
               ['Kernel Time', formatThreadTime(thread.kernel_time_100ns)],
               ['Creation Time', formatThreadCreationTime(thread.creation_time_filetime_100ns)],
@@ -463,10 +466,10 @@ function ScopedThreadsView({ onNavigateToDisassembly, onNavigateToMemoryPointer,
 
       {contextMenu && visibleKeys.has(contextMenu.data.key) && <ContextMenu x={contextMenu.x} y={contextMenu.y} onClose={closeContextMenu} className="min-w-[180px]">
         {isPaused && <><ContextMenuItem onClick={() => switchToThread(contextMenu.data.key)}>Switch to thread</ContextMenuItem><ContextMenuSeparator /></>}
-        <ContextMenuItem icon={<Pause />} disabled={!available} onClick={() => void runThreadAction('suspend_threads', targetsFor(contextMenu.data.key))}>Suspend</ContextMenuItem>
-        <ContextMenuItem icon={<Play />} disabled={!available} onClick={() => void runThreadAction('resume_threads', targetsFor(contextMenu.data.key))}>Resume</ContextMenuItem>
+        <ContextMenuItem icon={<Pause />} disabled={!canControlThreads} onClick={() => void runThreadAction('suspend_threads', targetsFor(contextMenu.data.key))}>Suspend</ContextMenuItem>
+        <ContextMenuItem icon={<Play />} disabled={!canControlThreads} onClick={() => void runThreadAction('resume_threads', targetsFor(contextMenu.data.key))}>Resume</ContextMenuItem>
         <ContextMenuSeparator />
-        <ContextMenuItem icon={<Square />} destructive disabled={!available} onClick={() => requestKill(targetsFor(contextMenu.data.key))}>Kill</ContextMenuItem>
+        <ContextMenuItem icon={<Square />} destructive disabled={!canControlThreads} onClick={() => requestKill(targetsFor(contextMenu.data.key))}>Kill</ContextMenuItem>
       </ContextMenu>}
       <Dialog open={killPending !== null} onOpenChange={open => !open && setKillPending(null)}>
         <DialogContent className="sm:max-w-md">

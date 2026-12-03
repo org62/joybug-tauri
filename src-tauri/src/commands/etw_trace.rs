@@ -45,7 +45,11 @@ pub async fn poll_etw_events(
     session_id: String,
     from_seq: u64,
     sandbox_handles: State<'_, SandboxHandlesMap>,
+    session_states: State<'_, SessionStatesMap>,
 ) -> std::result::Result<Vec<EtwEventRow>, String> {
+    if let Ok(session) = super::get_session_arc(&session_id, &session_states) {
+        if session.lock().unwrap().linux_guest.is_some() { return Ok(Vec::new()); }
+    }
     // Resolve the JSONL path. A live sandbox handle points straight at it; once a
     // session ends (or for HOST ETW, which has no sandbox handle) the file still
     // lives on disk, so fall back to the deterministic per-mode paths. First
@@ -89,7 +93,11 @@ pub async fn resolve_etw_stack(
         Err(_) => return Ok(addresses), // no session → raw addresses
     };
     // Detached (no debug server): base+address only — return the raw frames.
-    if arc.lock().unwrap().server_url.is_empty() {
+    let no_etw_server = {
+        let state = arc.lock().unwrap();
+        state.linux_guest.is_some() || state.server_url.is_empty()
+    };
+    if no_etw_server {
         return Ok(addresses);
     }
     let addrs: Vec<u64> = addresses

@@ -1,4 +1,6 @@
 import type { SandboxLaunchConfig, EtwConfig } from '@/lib/sandbox';
+import { guestIdentity, type LinuxGuest } from '@/lib/linuxGuest';
+import type { DebugSession } from '@/contexts/SessionContext';
 
 export interface SessionConfig {
   id: string;
@@ -10,6 +12,7 @@ export interface SessionConfig {
   is_local_run: boolean;
   /** Windows Sandbox config for sandbox sessions; null/absent otherwise. */
   sandbox?: SandboxLaunchConfig | null;
+  linux_guest?: LinuxGuest | null;
   /** Session-level (host) ETW config; null/absent when not collecting host ETW. */
   etw?: EtwConfig | null;
   created_at: string;
@@ -18,12 +21,11 @@ export interface SessionConfig {
 
 const SESSIONS_KEY = 'joybug-debug-sessions';
 
-// Sessions are re-created with fresh IDs on every app restart, so cross-restart
-// matching is by content, mirroring restoreSessionsFromStorage (which imports
-// this — the key format lives only here). The sandbox flag is part of the key
-// so a sandbox and a remote session with the same name/command (both empty
-// server_url) don't collide.
-export function contentKey(s: Pick<SessionConfig, 'name' | 'launch_command' | 'is_local_run' | 'sandbox'>): string {
+// A managed launch is a distinct record even when its selector, command,
+// cwd and environment are identical to another one's. Its backend ID is
+// replaced explicitly on restore. Keep legacy content matching unchanged.
+export function sessionRestoreKey(s: Pick<SessionConfig, 'id' | 'name' | 'launch_command' | 'is_local_run' | 'sandbox' | 'linux_guest'>): string {
+  if (s.linux_guest) return JSON.stringify([guestIdentity(s.linux_guest), s.id]);
   return `${s.name}\0${s.launch_command}\0${s.is_local_run}\0${s.sandbox ? '1' : '0'}`;
 }
 
@@ -78,7 +80,7 @@ export function removeSessionFromStorage(sessionId: string) {
 }
 
 // Helper to convert DebugSession to SessionConfig
-export function sessionToConfig(session: any): SessionConfig {
+export function sessionToConfig(session: DebugSession): SessionConfig {
   return {
     id: session.id,
     name: session.name,
@@ -88,20 +90,20 @@ export function sessionToConfig(session: any): SessionConfig {
     environment: session.environment ?? null,
     is_local_run: session.is_local_run ?? false,
     sandbox: session.sandbox ?? null,
+    linux_guest: session.linux_guest ?? null,
     etw: session.etw ?? null,
     created_at: session.created_at,
   };
 }
 
-// Sync storage with current sessions (replaces entire storage). Carries
-// last_used_at over from the previous storage — by ID within a run, by content
-// across restarts (IDs change).
-export function syncSessionsToStorage(sessions: SessionConfig[]) {
+// The create response tells us exactly which guest record got the new ID;
+// unlike guessing by content this preserves even duplicate records' own MRU.
+export function syncSessionsToStorage(sessions: SessionConfig[], restoredGuestIds: ReadonlyMap<string, string>) {
   const existing = loadSessionsFromStorage();
   const byId = new Map(existing.map(s => [s.id, s]));
-  const byContent = new Map(existing.map(s => [contentKey(s), s]));
+  const byContent = new Map(existing.filter(s => !s.linux_guest).map(s => [sessionRestoreKey(s), s]));
   const merged = sessions.map(s => {
-    const prev = byId.get(s.id) ?? byContent.get(contentKey(s));
+    const prev = byId.get(restoredGuestIds.get(s.id) ?? s.id) ?? (!s.linux_guest ? byContent.get(sessionRestoreKey(s)) : undefined);
     if (!prev) return s;
     // Keep the previously-stored created_at: addSessionToStorage records it at
     // millisecond precision, whereas the backend's created_at is only

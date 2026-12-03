@@ -1,5 +1,5 @@
 import React, { useRef, useMemo, useEffect, useState, useLayoutEffect } from "react";
-import { usePlatform } from "@/hooks/usePlatform";
+import { SessionTargetContext, useSessionTarget } from "@/contexts/SessionTarget";
 import { useParams, useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
@@ -48,6 +48,7 @@ import { useBreakpoints } from "@/hooks/useBreakpoints";
 import { useWatchpointTrace } from "@/hooks/useWatchpointTrace";
 import { usePatches } from "@/hooks/usePatches";
 import { useBookmarks } from "@/hooks/useBookmarks";
+import { GuestPathDialog } from "@/components/session/GuestPathDialog";
 import { SessionHeader } from "@/components/session/SessionHeader";
 import { useKeybindingContext } from "@/contexts/KeybindingContext";
 import { keyboardEventToChord } from "@/lib/keybindings";
@@ -63,7 +64,6 @@ export default function SessionDocked() {
   // Telemetry: what one update of the session view costs, every panel included.
   usePerfRender("session");
   const { sessionId } = useParams<{ sessionId: string }>();
-  const platform = usePlatform();
   const navigate = useNavigate();
   const dockingRef = useRef<DockingLayoutRef>(null);
   const [isDockingReady, setIsDockingReady] = useState(false);
@@ -97,7 +97,7 @@ export default function SessionDocked() {
     handleRestart,
     handlePause,
     handleDetach,
-    handleCreateDump,
+    handleCreateDump: createDump,
     handleAttach,
     canStep,
     canStop,
@@ -106,6 +106,12 @@ export default function SessionDocked() {
     canDetach,
     canDump,
   } = useDebugSession(sessionId);
+  const platform = useSessionTarget(!!session?.linux_guest);
+  const visibleTabs = useMemo(() => visibleSessionTabs(platform), [platform]);
+  const allowsTab = React.useCallback((id: string) => {
+    const def = sessionTabDefFor(id);
+    return !!def && visibleTabs.includes(def);
+  }, [visibleTabs]);
 
   // Function to sync window states with backend
   const syncWindowStates = async (activeTabIds: string[]) => {
@@ -309,6 +315,13 @@ export default function SessionDocked() {
   const processId = session?.current_event?.process_id;
   const graphScope = session && session.id === sessionId && canUseMemoryOps
     ? `session:${session.id}:${processGeneration}` : null;
+  const [guestDump, setGuestDump] = useState<{ scope: string; full: boolean } | null>(null);
+  const handleCreateDump = React.useCallback((full: boolean) => {
+    if (!canDump) return;
+    if (platform.managed) {
+      if (graphScope) setGuestDump({ scope: graphScope, full });
+    } else void createDump(full);
+  }, [canDump, createDump, graphScope, platform.managed]);
   const pauseLocation = graphScope && isPausedSession(session?.status) ? lastPause : null;
   // A partial graph decodes forward. Start at the stopping instruction so a
   // program-owned INT3 includes the trap as well as its resume successor.
@@ -326,7 +339,7 @@ export default function SessionDocked() {
       // Panel chords mean "go there", never "close" — same as the palette. Ctrl+W
       // (panel.closeTab) is the affordance for dismissing the tab you're on.
       const tabDef = SESSION_TAB_BY_ACTION.get(action);
-      if (tabDef) {
+      if (tabDef && allowsTab(tabDef.id)) {
         event.preventDefault();
         event.stopPropagation();
         goToTab(tabDef.id);
@@ -427,7 +440,7 @@ export default function SessionDocked() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleGo, handleGoPassException, handlePause, handleStart, handleStop, handleRestart, handleDetach, handleCreateDump, canStep, canPassException, canPause, canStart, canStop, canDetach, canDump, handleStepIn, handleStepOver, handleStepOut, goToTab, handleAddNewMemoryTab, handleCloseActiveTab, reverseLookup, setOpen, enterSubInput, handleNavigateToDisassembly, handleNavigateToMemory, canUseMemoryOps]);
+  }, [handleGo, handleGoPassException, handlePause, handleStart, handleStop, handleRestart, handleDetach, handleCreateDump, canStep, canPassException, canPause, canStart, canStop, canDetach, canDump, handleStepIn, handleStepOver, handleStepOut, goToTab, handleAddNewMemoryTab, handleCloseActiveTab, reverseLookup, setOpen, enterSubInput, handleNavigateToDisassembly, handleNavigateToMemory, canUseMemoryOps, allowsTab]);
 
 
   // ── Command palette registration ──────────────────────────────────────────
@@ -547,7 +560,7 @@ export default function SessionDocked() {
       // category order so the palette's first-seen-order grouping yields the
       // right section order. Never closes a tab; the Windows menu does that.
       ...SESSION_TAB_CATEGORIES.flatMap((category) =>
-        visibleSessionTabs(platform.features).filter((d) => d.category === category).map((d): PaletteCommand => ({
+        visibleTabs.filter((d) => d.category === category).map((d): PaletteCommand => ({
           id: `panel.${d.id}`,
           label: `Go to ${tabTitle(d, platform.os)}`,
           group: `Windows · ${d.category}`,
@@ -607,7 +620,7 @@ export default function SessionDocked() {
 
     return registerCommands(commands);
   }, [
-    canStart, canStop, canPause, canStep, canDump, canUseMemoryOps, session?.current_event?.event_type, platform.os,
+    canStart, canStop, canPause, canStep, canDump, canUseMemoryOps, session?.current_event?.event_type, platform.os, visibleTabs,
     handleStart, handleStop, handleRestart, handlePause, handleCreateDump,
     handleGo, handleGoPassException, handleStepIn, handleStepOver, handleStepOut,
     handleNavigateToDisassembly, handleNavigateToMemory,
@@ -616,9 +629,10 @@ export default function SessionDocked() {
   ]);
 
   const breakpointState = useBreakpoints(session?.id, canUseMemoryOps, session?.breakpoints);
-  const patchState = usePatches(session?.id, canUseMemoryOps, session?.patches);
-  const bookmarkState = useBookmarks(session?.id, canUseMemoryOps, session?.bookmarks, isTargetLive(displayStatus));
-  const watchpointState = useWatchpointTrace(session?.id, breakpointState.breakpoints, isTargetLive(displayStatus));
+  const mutationSession = platform.managed ? undefined : session?.id;
+  const patchState = usePatches(mutationSession, canUseMemoryOps, session?.patches);
+  const bookmarkState = useBookmarks(mutationSession, canUseMemoryOps, session?.bookmarks, isTargetLive(displayStatus));
+  const watchpointState = useWatchpointTrace(mutationSession, breakpointState.breakpoints, isTargetLive(displayStatus));
 
   // "Find what reads/writes this address": arm a watchpoint access trace and open
   // the Access Trace panel to watch accessors accumulate.
@@ -660,7 +674,7 @@ export default function SessionDocked() {
     onNavigateToMemoryRegion: handleNavigateToMemoryRegion,
     onNavigateToSource: handleNavigateToSource,
     onNavigateToType: handleNavigateToType,
-    onFindAccesses: handleFindAccesses,
+    onFindAccesses: session?.linux_guest ? undefined : handleFindAccesses,
   }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, pauseLocation, modules, threads, symbolStatuses, symbolStates, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
   
   // Static tab content - components will update via context.
@@ -706,27 +720,28 @@ export default function SessionDocked() {
   // Create docking configuration with dynamic content  
   const dockingConfig = useMemo(() => {
     const sessionTabContents: { [key: string]: TabData } = Object.fromEntries(
-      SESSION_TAB_DEFS.map((d) => [
+      visibleTabs.map((d) => [
         d.id,
         { id: d.id, title: tabTitle(d, platform.os), content: dynamicTabContent[d.id as SessionTabId], closable: true },
       ]),
     );
 
     return {
-      storagePrefix: "session-debugger-dock", // Shared prefix for all sessions to preserve layout
+      storagePrefix: platform.managed ? "session-linux-guest-dock" : "session-debugger-dock",
+      allowsTab,
       initialLayout: DebuggerDockingConfig.initialLayout,
       initialTabContents: sessionTabContents,
       tabContentMap: { ...DebuggerDockingConfig.tabContentMap, ...dynamicTabContent },
       tabContentFactory,
       placement,
     };
-  }, [sessionId, dynamicTabContent, tabContentFactory, placement]);
+  }, [platform, visibleTabs, allowsTab, dynamicTabContent, tabContentFactory, placement]);
 
   const getStatusBadge = (status: SessionStatus) => (
     <SessionStatusBadge status={status} openLabel="Open (non-invasive)" />
   );
 
-  if (isLoading) {
+  if (isLoading || (session && session.id !== sessionId)) {
     return (
       <div className="h-screen flex items-center justify-center">
         <div className="flex items-center gap-2">
@@ -756,7 +771,7 @@ export default function SessionDocked() {
   }
 
   return (
-    <SessionContext.Provider value={contextValue}>
+    <SessionTargetContext.Provider value={platform}><SessionContext.Provider value={contextValue}>
       {/* A normal flex child of App's <main>, so the session view is no longer
           coupled to the app header's height (this used to be absolutely
           positioned at top: 80 to clear a 64px header). */}
@@ -801,9 +816,17 @@ export default function SessionDocked() {
           </p>
         )}
 
+        {guestDump && guestDump.scope === graphScope && canDump && <GuestPathDialog
+          title="Write a guest core dump" action="Write core dump"
+          description="Choose a new file inside the guest. The core dump is not saved on the desktop."
+          onClose={() => setGuestDump(null)}
+          onSubmit={path => { setGuestDump(null); void createDump(guestDump.full, path); }}
+        />}
+
         {/* Docking Layout */}
         <div className="relative flex-1">
           <DockingLayout
+            key={dockingConfig.storagePrefix}
             ref={dockingRef}
             {...dockingConfig}
             className="absolute inset-0"
@@ -812,6 +835,6 @@ export default function SessionDocked() {
           />
         </div>
       </div>
-    </SessionContext.Provider>
+    </SessionContext.Provider></SessionTargetContext.Provider>
   );
 } 

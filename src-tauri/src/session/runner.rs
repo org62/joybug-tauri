@@ -9,7 +9,7 @@ use super::bookmarks::reapply_bookmarks_for_module;
 use super::breakpoints::{apply_auto_module_breakpoints, deactivate_breakpoints_for_module, emit_breakpoints_event, reapply_breakpoints_for_module};
 use super::patches::{deactivate_patches_for_module, emit_patches_event, reapply_patches_for_module};
 use super::dispatch::handle_ui_commands;
-use super::helpers::{module_short_name, update_session_from_event};
+use super::helpers::update_session_from_event;
 use super::module_breakpoints::{self, Instance, Pass};
 use super::symbols::{override_for_image, reapply_symbols_for_module};
 use super::types::DebugSession;
@@ -51,10 +51,16 @@ fn handle_event_breakpoints(
                 return None;
             }
             let unloaded = get_unloaded_module_name(&state, event);
+            if let (Some(app), Ok(Some(mapping))) = (app_handle_clone, crate::guest_files::Mapping::for_base(&state, *base_of_dll)) {
+                let _ = app.emit("guest-module-unloaded", serde_json::json!({
+                    "session_id":state.id,"base":format!("{:#x}",base_of_dll),"scope":mapping.scope()
+                }));
+            }
             state.breakpoint_modules.unloaded(*base_of_dll);
             let mut changed = deactivate_breakpoints_for_module(&mut state, *base_of_dll);
             if let Some(name) = &unloaded {
-                deactivate_patches_for_module(&mut state, &module_short_name(name));
+                let short = state.module_names().basename(name);
+                deactivate_patches_for_module(&mut state, short);
             }
             state.current_event = Some(event.clone());
             update_session_from_event(&mut state, event);
@@ -76,12 +82,16 @@ fn handle_event_breakpoints(
         _ => return None,
     };
     let pid = event.pid();
-    let short = module_short_name(name.unwrap_or("<unknown>"));
+    let (names, managed) = {
+        let state = session.state.lock().unwrap();
+        (state.module_names(), state.linux_guest.is_some())
+    };
+    let short = names.basename(name.unwrap_or("<unknown>"));
     // Capture the server token while this exact loader event holds the target.
     // A later OOB lookup must not adopt a reused base, even for the same file.
-    let server_mapping = session.get_module_mapping(pid, base).unwrap_or_else(|error| {
+    let (server_mapping, file_identity) = session.get_module_mapping_and_file(pid, base).unwrap_or_else(|error| {
         debug!("Could not identify module mapping at {base:#x}: {error}");
-        None
+        (None, None)
     });
     let attached = matches!(event, DebugEvent::ProcessCreated { .. }) && {
         let state = session.state.lock().unwrap();
@@ -106,18 +116,24 @@ fn handle_event_breakpoints(
         let path = server_mapping.as_ref().map(|(module, _, _)| module.name.as_str()).or(name);
         let windows = server_mapping.as_ref().map(|(_, _, windows)| *windows)
             .or_else(|| module_breakpoints::target_windows(&state)).unwrap_or(cfg!(windows));
-        let manual = path.and_then(|path| override_for_image(&state, path, &short, windows));
+        let manual = path.and_then(|path| override_for_image(&state, path, short, windows));
         let instance = state.breakpoint_modules.loaded(pid, base, name, manual.is_some(), server_mapping);
+        state.breakpoint_modules.set_file_identity(instance, file_identity);
         (instance, manual)
     };
     // Patches read real binary bytes; traps must save the patched instruction.
-    reapply_patches_for_module(session, pid, &short, base);
-    let changed = reapply_breakpoints_for_module(session, app_handle_clone, pid, &short, base);
+    let changed = if managed {
+        // Only the mapping-checked named reconciliation below arms guest traps.
+        false
+    } else {
+        reapply_patches_for_module(session, pid, short, base);
+        reapply_breakpoints_for_module(session, app_handle_clone, pid, short, base)
+    };
     drop(guard);
 
     let mut pass = module_breakpoints::on_load(session, app_handle_clone.as_ref(), instance);
     pass.changed |= changed;
-    {
+    if !managed {
         let _guard = gate.lock().unwrap();
         if module_breakpoints::is_current(&session.state, instance) {
             if pass.unresolved_enabled_name.is_some() && (pass.loading || manual.is_some()) {
@@ -127,7 +143,7 @@ fn handle_event_breakpoints(
             }
         }
     }
-    reapply_bookmarks_for_module(session, pid, &short);
+    if !managed { reapply_bookmarks_for_module(session, pid, short); }
     Some(ModuleEventBreakpoints { pass, unloaded: None, follow_up: Some((instance, manual)) })
 }
 
@@ -319,7 +335,7 @@ pub fn run_debug_session(
     session_state: Arc<Mutex<SessionStateUI>>,
     app_handle: Option<AppHandle>,
 ) -> Result<()> {
-    let (session_id, server_url, launch_command, working_directory, environment, attach_pid, jit_launch, sandbox_etw, host_etw) = {
+    let (session_id, connector, launch_command, working_directory, environment, attach_pid, jit_launch, sandbox_etw, host_etw) = {
         let state = session_state.lock().unwrap();
         // Sandbox runs debug the guest-path-rewritten command; the effective
         // overlay is set by provisioning and takes precedence when present.
@@ -329,10 +345,10 @@ pub fn run_debug_session(
         };
         // Host (non-sandbox) ETW: a session-level `etw` config on a local/remote
         // debug session. The elevated host tracer attaches to the debugged pid.
-        let host_etw = if state.sandbox.is_none() { state.etw.clone() } else { None };
+        let host_etw = if state.sandbox.is_none() && state.linux_guest.is_none() { state.etw.clone() } else { None };
         (
             state.id.clone(),
-            state.server_url.clone(),
+            crate::commands::SessionConnector::for_state(&state)?,
             launch_command,
             working_directory,
             state.environment.clone(),
@@ -342,6 +358,7 @@ pub fn run_debug_session(
             host_etw,
         )
     };
+    let managed = matches!(&connector, crate::commands::SessionConnector::Guest(_));
 
     info!("Starting debug session: {}", session_id);
     // This thread is the session's debug loop for as long as the run lasts.
@@ -349,18 +366,16 @@ pub fn run_debug_session(
 
     let ui_receiver = {
         let mut state = session_state.lock().unwrap();
-        match state.ui_receiver.take() {
-            Some(rx) => rx,
-            None => {
-                return Err(Error::InternalCommunication("UI receiver not available (session already running?)".to_string()));
-            }
+        if managed && state.guest_lifecycle.active_run().is_none() {
+            return Ok(());
         }
+        let receiver = state.ui_receiver.take().ok_or_else(|| {
+            Error::InternalCommunication("UI receiver not available (session already running?)".into())
+        })?;
+        state.status = SessionStatusUI::Running;
+        receiver
     };
 
-    {
-        let mut state = session_state.lock().unwrap();
-        state.status = SessionStatusUI::Running;
-    }
     if let Some(ref handle) = app_handle {
         emit_session_event(&session_state, handle);
     }
@@ -386,8 +401,7 @@ pub fn run_debug_session(
     let tracer_session_id = session_id.clone();
     let host_etw_for_closure = host_etw.clone();
 
-    let mut session_builder = joybug_core::protocol_io::DebugSession::new(session_state.clone(), Some(&server_url))
-        .map_err(|e| Error::ConnectionFailed(e.to_string()))?
+    let mut session_builder = connector.primary(&session_state)?
         .on_exception(move |session, _pid, _tid, code, _address, first_chance, _parameters| {
             // Read and clear pass_exception_on_continue flag from state
             let pass = {
@@ -419,6 +433,25 @@ pub fn run_debug_session(
             // Stop is published before terminating the target/VM. Ignore the
             // resulting exit/connection unwind instead of reporting a failure.
             if matches!(session.state.lock().unwrap().status, SessionStatusUI::Stopped) {
+                return Ok(false);
+            }
+            if let joybug_core::protocol_io::DebugEvent::ProcessDetached { pid, reason, .. } = event {
+                // This is confirmation from the tracer, not a new debug stop.
+                // No inspection, finalization or Continue may target this PID.
+                let gate = module_breakpoints::gate(&session.state);
+                let _guard = gate.lock().unwrap();
+                let id = {
+                    let mut state = session.state.lock().unwrap();
+                    state.guest_lifecycle.acknowledge_detach();
+                    state.breakpoint_modules.clear();
+                    state.status = SessionStatusUI::Stopped;
+                    state.id.clone()
+                };
+                if let Some(handle) = app_handle_clone.as_ref() {
+                    let message = format!("Automatically detached from PID {pid}: {reason}");
+                    crate::ui_logger::log_info(handle, &message, Some(id));
+                    crate::ui_logger::toast_info(handle, &message);
+                }
                 return Ok(false);
             }
             debug!("📥 Received debug event from server: {}", event);
@@ -526,23 +559,24 @@ pub fn run_debug_session(
             // A loader status can arrive as an exception before ProcessExited.
             // Decode the observed status without treating a first-chance
             // exception as a terminal failure or changing exception policy.
-            if let Some(detail) = &mut exception_detail {
+            if let Some(detail) = exception_detail.as_mut().filter(|_| !managed) {
                 if let Some(description) = joybug_core::formatting::loader_failure(detail.code) {
                     detail.message.push_str(" — ");
                     detail.message.push_str(description);
                 }
             }
             let session_id = session.state.lock().unwrap().id.clone();
-            let loader_exit = loader_exit_message(event);
+            let loader_exit = if managed { None } else { loader_exit_message(event) };
             if let joybug_core::protocol_io::DebugEvent::ProcessExited { pid, exit_code, .. } = event {
                 if let Some(message) = &loader_exit {
                     crate::ui_logger::log_error(handle, message, Some(session_id));
                     crate::ui_logger::toast_error(handle, message);
                 } else {
-                    let message = format!(
-                        "Process {pid} exited with code {}",
-                        joybug_core::formatting::process_exit_status(*exit_code),
-                    );
+                    let message = if managed {
+                        format!("Process {pid} exited with code {exit_code}")
+                    } else {
+                        format!("Process {pid} exited with code {}", joybug_core::formatting::process_exit_status(*exit_code))
+                    };
                     crate::ui_logger::log_info(handle, &message, Some(session_id));
                     crate::ui_logger::toast_info(handle, &message);
                 }
@@ -581,7 +615,7 @@ pub fn run_debug_session(
                         None => format!("{}", event),
                     },
                 };
-                if exception_detail.as_ref().is_some_and(|detail| {
+                if !managed && exception_detail.as_ref().is_some_and(|detail| {
                     joybug_core::formatting::loader_failure(detail.code).is_some()
                 }) {
                     crate::ui_logger::toast_error(handle, &msg);
@@ -628,7 +662,7 @@ pub fn run_debug_session(
             // Apply "PEB Normalization" at the initial breakpoint, before the target's
             // main() runs. This happens regardless of whether the initial breakpoint
             // is configured to pause, so the target always sees non-debugged values.
-            if matches!(event, joybug_core::protocol_io::DebugEvent::InitialBreakpoint { .. }) {
+            if !managed && matches!(event, joybug_core::protocol_io::DebugEvent::InitialBreakpoint { .. }) {
                 apply_peb_normalize(session, event.pid(), handle);
             }
 
@@ -824,7 +858,7 @@ pub fn run_debug_session(
                         update_session_from_event(&mut state, event);
                     }
                 }
-                module_breakpoints::apply_ready_auto(session, &app_handle_clone, event.pid());
+                if !managed { module_breakpoints::apply_ready_auto(session, &app_handle_clone, event.pid()); }
 
                 let session_id = session.state.lock().unwrap().id.clone();
                 emit_dll_events(handle, &session_id, event, unloaded_module_name, deferred_pause.is_some());
@@ -877,7 +911,7 @@ pub fn run_debug_session(
     // Suppress auto-download for modules whose symbol download failed in a
     // previous run: a restart must never re-try them on its own — only an
     // explicit user retry does (which also clears the persisted entry).
-    {
+    if !managed {
         let denied = crate::symbol_store::load_failed_symbols(&launch_command);
         if !denied.is_empty() {
             if let Err(e) = session_builder.set_symbol_deny_list(denied) {
@@ -903,6 +937,9 @@ pub fn run_debug_session(
     }
 
     // Attach to an existing process, or launch the configured command.
+    if managed && session_state.lock().unwrap().guest_lifecycle.active_run().is_none() {
+        return Ok(());
+    }
     let _final_state = match attach_pid {
         Some(stored_pid) => {
             // The stored PID may be stale (target restarted → new PID). Resolve
@@ -961,6 +998,7 @@ pub(crate) fn emit_session_event(
     let _span = crate::telemetry::span("app.emit.session_updated");
     let debug_session = {
         let state = session_state.lock().unwrap();
+        if state.guest_lifecycle.deleted() { return; }
         state.to_debug_session()
     };
 

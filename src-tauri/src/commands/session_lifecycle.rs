@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::session::{run_debug_session, emit_session_event, LocalServer, UICommand};
 use crate::state::{
     DebugSessionUI, EmbeddedServersMap, SandboxHandlesMap, SandboxSettings, SessionInit,
-    SessionStateUI, SessionStatesMap, SessionStatusUI,
+    LinuxGuest, SessionStateUI, SessionStatesMap, SessionStatusUI,
 };
 use joybug_core::protocol::{DebuggerRequest, MinidumpKind};
 use std::sync::{Arc, Mutex};
@@ -75,6 +75,22 @@ fn effective_working_directory(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn validate_guest_mode(
+    guest: Option<&LinuxGuest>, command: &str, local: bool, url: &str,
+    attach: Option<u32>, non_invasive: bool, jit: Option<u64>, sandbox: bool, etw: bool,
+) -> std::result::Result<(), String> {
+    let Some(selector) = guest else { return Ok(()) };
+    selector.validate()?;
+    if local || !url.is_empty() || attach.is_some() || non_invasive || jit.is_some() || sandbox || etw {
+        return Err("Managed Linux guests support launch only, without a server URL, Sandbox, JIT or ETW".into());
+    }
+    if command.trim().is_empty() {
+        return Err("Enter a command to launch in the guest".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn create_debug_session(
     name: String,
@@ -88,10 +104,13 @@ pub async fn create_debug_session(
     jit_event_handle: Option<u64>,
     sandbox: Option<SandboxSettings>,
     etw: Option<crate::state::EtwConfig>,
+    linux_guest: Option<LinuxGuest>,
     session_states: State<'_, SessionStatesMap>,
     app_handle: tauri::AppHandle,
 ) -> std::result::Result<String, String> {
     let non_invasive = non_invasive.unwrap_or(false);
+    validate_guest_mode(linux_guest.as_ref(), &launch_command, is_local_run, &server_url,
+        attach_pid, non_invasive, jit_event_handle, sandbox.is_some(), etw.is_some())?;
 
     // The working-directory default stats the launch-command path, which can
     // block for seconds on slow media (UNC share, unplugged drive) — resolve
@@ -110,16 +129,16 @@ pub async fn create_debug_session(
     // Sandbox sessions all carry an empty server_url (the guest address is only
     // known after provisioning), so they can't be de-duplicated by URL here —
     // skip the check for them (and for local/attach sessions, as before).
-    if !is_local_run && attach_pid.is_none() && sandbox.is_none() {
+    if !is_local_run && attach_pid.is_none() && sandbox.is_none() && linux_guest.is_none() {
         for session_state in states.values() {
             let state = session_state.lock().unwrap();
-            if state.sandbox.is_none() && !state.is_local_run && state.server_url == server_url && state.launch_command == launch_command {
+            if state.sandbox.is_none() && state.linux_guest.is_none() && !state.is_local_run && state.server_url == server_url && state.launch_command == launch_command {
                 return Err(Error::SessionAlreadyExists.to_string());
             }
         }
     }
 
-    let session_id = format!("session_{}", chrono::Utc::now().timestamp_millis());
+    let session_id = format!("session_{}", uuid::Uuid::new_v4());
 
     // Local and sandbox sessions have no user-supplied server_url; sandbox
     // provisioning fills it in at start with the guest address.
@@ -142,15 +161,10 @@ pub async fn create_debug_session(
         jit_event_handle,
         sandbox,
         etw,
+        linux_guest,
     })));
 
-    {
-        let mut state = session_state_arc.lock().unwrap();
-        state.breakpoints = crate::breakpoint_store::load_breakpoints(&state.launch_command);
-        state.patches = crate::patch_store::load_patches(&state.launch_command);
-        state.symbol_overrides = crate::symbol_store::load_symbol_overrides(&state.launch_command);
-        state.bookmarks = crate::bookmark_store::load_bookmarks(&state.launch_command);
-    }
+    session_state_arc.lock().unwrap().reload_target_stores();
 
     states.insert(session_id.clone(), session_state_arc.clone());
 
@@ -168,6 +182,55 @@ pub async fn create_debug_session(
     Ok(session_id)
 }
 
+/// An edit into a managed guest has to retire a *different* transport. Reserve
+/// the stopped desktop definition before releasing its resources: restart
+/// workers, the old loop and ordinary desktop commands may still be unwinding.
+async fn retire_desktop_for_guest(
+    session: Arc<Mutex<SessionStateUI>>, app: tauri::AppHandle,
+) -> std::result::Result<Option<Arc<()>>, String> {
+    super::run_blocking(move || {
+        let (id, ticket, old_loop) = {
+            let mut state = session.lock().unwrap();
+            if state.linux_guest.is_some() { return Ok(None); }
+            if !matches!(state.status, SessionStatusUI::Stopped | SessionStatusUI::Error(_)) ||
+                state.debug_loop_handle.as_ref().is_some_and(|h| !h.is_finished()) {
+                return Err(Error::InvalidSessionState("Wait for the desktop debug loop to finish before converting the session".into()));
+            }
+            if state.jit_event_handle.is_some() {
+                return Err(Error::InvalidSessionState("A pending JIT attach cannot be converted to a managed launch".into()));
+            }
+            let ticket = state.guest_lifecycle.begin_conversion()?;
+            (state.id.clone(), ticket, state.debug_loop_handle.take())
+        };
+        if let Some(handle) = old_loop {
+            let _ = handle.join();
+        }
+        retire_desktop_resources(&id, &app.state::<super::OobPool>(), &app.state::<EmbeddedServersMap>(),
+            &app.state::<SandboxHandlesMap>(), &app.state::<crate::state::HostTracersMap>());
+        Ok(Some(ticket))
+    }).await.map_err(|e| e.to_string())
+}
+
+fn retire_desktop_resources(
+    id: &str, oob: &super::OobPool, servers: &EmbeddedServersMap,
+    sandboxes: &SandboxHandlesMap, tracers: &crate::state::HostTracersMap,
+) {
+    oob.remove(id);
+    let server = servers.lock().unwrap().remove(id);
+    let sandbox = sandboxes.lock().unwrap().remove(id);
+    drop((server, sandbox));
+    crate::etw::stop_host_tracer(tracers, id);
+    super::etw_trace::evict_cursors(id);
+}
+
+fn desktop_work(session: &Arc<Mutex<SessionStateUI>>) -> Result<Arc<()>> {
+    let mut state = session.lock().unwrap();
+    if state.linux_guest.is_some() {
+        return Err(Error::InvalidSessionState("Session mode changed before the desktop operation started".into()));
+    }
+    state.guest_lifecycle.desktop_use()
+}
+
 #[tauri::command]
 pub async fn update_debug_session(
     session_id: String,
@@ -181,10 +244,13 @@ pub async fn update_debug_session(
     non_invasive: Option<bool>,
     sandbox: Option<SandboxSettings>,
     etw: Option<crate::state::EtwConfig>,
+    linux_guest: Option<LinuxGuest>,
     session_states: State<'_, SessionStatesMap>,
     app_handle: tauri::AppHandle,
 ) -> std::result::Result<(), String> {
     let non_invasive = non_invasive.unwrap_or(false);
+    validate_guest_mode(linux_guest.as_ref(), &launch_command, is_local_run, &server_url,
+        attach_pid, non_invasive, None, sandbox.is_some(), etw.is_some())?;
 
     // See create_debug_session: the default-cwd stats must stay off the
     // async runtime workers and the main thread.
@@ -197,13 +263,18 @@ pub async fn update_debug_session(
         .map_err(|e| e.to_string())?
     };
 
+    let original = super::get_session_arc(&session_id, &session_states).map_err(|e| e.to_string())?;
+    let conversion = if linux_guest.is_some() {
+        retire_desktop_for_guest(original.clone(), app_handle.clone()).await?
+    } else { None };
+
     let states = session_states.lock().unwrap();
 
-    if !is_local_run && attach_pid.is_none() && sandbox.is_none() {
+    if !is_local_run && attach_pid.is_none() && sandbox.is_none() && linux_guest.is_none() {
         for (id, session_state) in states.iter() {
             if id != &session_id {
                 let state = session_state.lock().unwrap();
-                if state.sandbox.is_none() && !state.is_local_run && state.server_url == server_url && state.launch_command == launch_command {
+                if state.sandbox.is_none() && state.linux_guest.is_none() && !state.is_local_run && state.server_url == server_url && state.launch_command == launch_command {
                     return Err(Error::SessionAlreadyExists.to_string());
                 }
             }
@@ -212,12 +283,25 @@ pub async fn update_debug_session(
 
     if let Some(session_state) = states.get(&session_id) {
         let mut state = session_state.lock().unwrap();
+        if !Arc::ptr_eq(session_state, &original) || !state.guest_lifecycle.owns_conversion(conversion.as_ref())
+            || (linux_guest.is_some() && state.linux_guest.is_none() && conversion.is_none())
+        {
+            return Err("Session changed while preparing the edit".into());
+        }
 
+        if state.guest_lifecycle.busy() || state.guest_lifecycle.deleted() {
+            return Err("Wait for the managed guest session to finish before editing it".into());
+        }
+        if linux_guest.is_some() && state.jit_event_handle.is_some() {
+            return Err("A pending JIT attach cannot be converted to a managed launch".into());
+        }
         if !matches!(state.status, SessionStatusUI::Stopped | SessionStatusUI::Error(_)) {
             return Err("Session can only be edited when in 'Stopped' or 'Error' state.".to_string());
         }
 
         state.name = name;
+        state.guest_lifecycle.cancel_pending_start();
+        let previous_key = state.target_store_key().into_owned();
         state.is_local_run = is_local_run;
         state.server_url = if is_local_run || sandbox.is_some() { String::new() } else { server_url };
         state.working_directory = working_directory;
@@ -229,7 +313,12 @@ pub async fn update_debug_session(
         state.etw = etw;
 
         let session_state_arc = session_state.clone();
+        state.linux_guest = linux_guest;
+        if state.target_store_key() != previous_key {
+            state.reload_target_stores();
+        }
 
+        drop(conversion);
         drop(state);
         drop(states);
 
@@ -294,7 +383,11 @@ pub fn start_debug_session(
             .cloned()
             .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?
     };
+    if super::guest_lifecycle::start(&session_state, &app_handle)? {
+        return Ok(());
+    }
 
+    let desktop = desktop_work(&session_state)?;
     {
         let gate = crate::session::module_breakpoints::gate(&session_state);
         let _guard = gate.lock().unwrap();
@@ -405,6 +498,7 @@ pub fn start_debug_session(
                     working_directory,
                     symbol_cfg,
                     app_handle,
+                    desktop,
                 );
             });
             return Ok(());
@@ -477,7 +571,7 @@ pub fn start_debug_session(
         Some(session_id.clone()),
     );
 
-    spawn_debug_loop(session_state, app_handle, session_id);
+    spawn_debug_loop(session_state, app_handle, session_id, desktop);
 
     Ok(())
 }
@@ -488,10 +582,15 @@ fn spawn_debug_loop(
     session_state: Arc<Mutex<SessionStateUI>>,
     app_handle: tauri::AppHandle,
     session_id: String,
+    desktop: Arc<()>,
 ) {
+    // Publish the handle before the worker can change status, including a
+    // fast connection failure followed immediately by Edit.
+    let mut state = session_state.lock().unwrap();
     let handle = thread::spawn({
         let session_state = session_state.clone();
         move || {
+            let _desktop = desktop;
             let result = run_debug_session(session_state.clone(), Some(app_handle.clone()));
 
             {
@@ -538,7 +637,7 @@ fn spawn_debug_loop(
             crate::sandbox::teardown(&app_handle.state::<SandboxHandlesMap>(), &session_id);
         }
     });
-    session_state.lock().unwrap().debug_loop_handle = Some(handle);
+    state.debug_loop_handle = Some(handle);
 }
 
 /// Provision a Windows Sandbox for `session_id`, then either start the debug loop
@@ -555,6 +654,7 @@ fn provision_sandbox_and_start(
     working_directory: Option<String>,
     symbol_cfg: joybug_core::SymbolConfig,
     app_handle: tauri::AppHandle,
+    desktop: Arc<()>,
 ) {
     info!("Provisioning Windows Sandbox for session: {}", session_id);
     let handle = match crate::sandbox::provision(
@@ -635,6 +735,7 @@ fn provision_sandbox_and_start(
             let app_handle = app_handle.clone();
             let session_id = session_id.clone();
             thread::spawn(move || {
+                let _desktop = desktop;
                 // Blocks for the target's whole lifetime. ExistingLogin so the
                 // target is visible on the desktop the viewer shows.
                 let result = crate::sandbox::exec_blocking(
@@ -679,7 +780,7 @@ fn provision_sandbox_and_start(
         &format!("Starting debug session: {}", session_id),
         Some(session_id.clone()),
     );
-    spawn_debug_loop(session_state, app_handle, session_id);
+    spawn_debug_loop(session_state, app_handle, session_id, desktop);
 }
 
 /// Prove that the collector ran before attributing its exit code to the target.
@@ -747,6 +848,7 @@ pub fn attach_open_session(
         states.get(&session_id).cloned().ok_or_else(|| Error::SessionNotFound(session_id.clone()))?
     };
 
+    let desktop = desktop_work(&session_state)?;
     let (server_url, pid) = {
         let state = session_state.lock().unwrap();
         if !state.non_invasive || !matches!(state.status, SessionStatusUI::Open) {
@@ -774,7 +876,7 @@ pub fn attach_open_session(
     emit_session_event(&session_state, &app_handle);
     crate::ui_logger::log_info(&app_handle, &format!("Attaching to process {}", pid), Some(session_id.clone()));
 
-    spawn_debug_loop(session_state, app_handle, session_id);
+    spawn_debug_loop(session_state, app_handle, session_id, desktop);
     Ok(())
 }
 
@@ -790,7 +892,13 @@ pub fn stop_debug_session(
         let states = session_states.lock().unwrap();
         states.get(&session_id).cloned()
     };
+    if session_state.as_ref().is_some_and(|session| {
+        super::guest_lifecycle::stop(session, &app_handle, super::guest_lifecycle::Stop::User)
+    }) {
+        return Ok(());
+    }
 
+    let _desktop = session_state.as_ref().map(desktop_work).transpose()?;
     // Drop any pooled live-poll connection so its socket and server-side
     // connection are released along with the session.
     oob_pool.remove(&session_id);
@@ -880,7 +988,11 @@ pub fn restart_debug_session(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_state = super::get_session_arc(&session_id, &session_states)?;
+    if super::guest_lifecycle::stop(&session_state, &app_handle, super::guest_lifecycle::Stop::Restart) {
+        return Ok(());
+    }
 
+    let desktop = desktop_work(&session_state)?;
     stop_debug_session(
         session_id.clone(),
         session_states,
@@ -894,6 +1006,7 @@ pub fn restart_debug_session(
     let old_loop = session_state.lock().unwrap().debug_loop_handle.take();
 
     thread::spawn(move || {
+        let _desktop = desktop;
         if let Some(handle) = old_loop {
             // Join with a deadline: a helper thread joins the loop and signals
             // by dropping its channel end (no polling). If the loop hangs past
@@ -929,66 +1042,79 @@ pub fn restart_debug_session(
     Ok(())
 }
 
-#[tauri::command]
-pub fn terminate_debug_session(
-    session_id: String,
-    session_states: State<'_, SessionStatesMap>,
-    app_handle: tauri::AppHandle,
-) -> Result<()> {
-    let session_state = {
-        let states = session_states.lock().unwrap();
-        states.get(&session_id).cloned()
-    };
-
-    if let Some(session_state) = session_state {
-        let (pid, server_url) = {
-            let state = session_state.lock().unwrap();
-            let pid = state.current_event.as_ref().map(|ev| ev.pid()).unwrap_or(0);
-            (pid, state.server_url.clone())
-        };
-
-        if pid != 0 {
-            if let Err(e) = send_out_of_band_request(&server_url, DebuggerRequest::TerminateProcess { pid }) {
-                crate::ui_logger::log_error(&app_handle, &format!("Failed to terminate: {}", e), Some(session_id.clone()));
-            } else {
-                crate::ui_logger::log_info(&app_handle, "Terminate signal sent", Some(session_id.clone()));
-            }
-        }
-
-        emit_session_event(&session_state, &app_handle);
-    }
-    Ok(())
+// These two handlers are called *directly* by debugger_ipc. A generated
+// async command defers argument parsing and admission alike to its first poll.
+pub(crate) fn pause_debug_session(invoke: tauri::ipc::Invoke) -> bool {
+    event_control(invoke, ProcessControl::Pause, "pause_debug_session")
 }
 
-#[tauri::command]
-pub fn pause_debug_session(
-    session_id: String,
-    session_states: State<'_, SessionStatesMap>,
-    app_handle: tauri::AppHandle,
-) -> Result<()> {
-    let session_state = {
-        let states = session_states.lock().unwrap();
-        states.get(&session_id).cloned()
+pub(crate) fn terminate_debug_session(invoke: tauri::ipc::Invoke) -> bool {
+    event_control(invoke, ProcessControl::Terminate, "terminate_debug_session")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessControl { Pause, Terminate }
+
+fn event_control(invoke: tauri::ipc::Invoke, action: ProcessControl, command: &'static str) -> bool {
+    let id = match super::ingress_arg::<String>(&invoke, command, "sessionId") {
+        Ok(id) => id,
+        Err(e) => { invoke.resolver.invoke_error(e); return true; }
+    };
+    let app = invoke.message.webview_ref().app_handle().clone();
+    let session = app.state::<SessionStatesMap>().lock().unwrap().get(&id).cloned();
+    let Some(session) = session else {
+        match action {
+            ProcessControl::Pause => invoke.resolver.reject(Error::SessionNotFound(id)),
+            ProcessControl::Terminate => invoke.resolver.resolve(()),
+        }
+        return true;
     };
 
-    if let Some(session_state) = session_state {
-        let (pid, server_url) = {
-            let state = session_state.lock().unwrap();
-            let pid = state.current_event.as_ref().map(|ev| ev.pid()).unwrap_or(0);
-            (pid, state.server_url.clone())
-        };
-
-        if pid == 0 {
-            return Err(Error::InvalidSessionState("No active process to pause".to_string()));
+    let mut state = session.lock().unwrap();
+    if action == ProcessControl::Terminate && state.linux_guest.is_some() {
+        let work = super::guest_lifecycle::terminate_on_ingress(&mut state);
+        drop(state);
+        emit_session_event(&session, &app);
+        if let Some(retired) = work {
+            invoke.resolver.respond_async(async move {
+                super::run_blocking(move || { retired.finish(); Ok(()) }).await.map_err(Into::into)
+            });
+        } else {
+            invoke.resolver.resolve(());
         }
-
-        send_out_of_band_request(&server_url, DebuggerRequest::BreakInto { pid })?;
-
-        crate::ui_logger::log_info(&app_handle, "Pause signal sent", Some(session_id.clone()));
-        Ok(())
-    } else {
-        Err(Error::SessionNotFound(session_id))
+        return true;
     }
+
+    let target = super::PinnedConnector::for_event(&mut state);
+    drop(state);
+    let (target, pid) = match target {
+        Ok(Some(target)) => target,
+        Ok(None) => {
+            match action {
+                ProcessControl::Pause => invoke.resolver.reject(Error::InvalidSessionState("No active process to pause".into())),
+                ProcessControl::Terminate => invoke.resolver.resolve(()),
+            }
+            return true;
+        }
+        Err(e) => { invoke.resolver.reject(e); return true; }
+    };
+    invoke.resolver.respond_async(async move {
+        super::run_blocking(move || {
+            let request = match action {
+                ProcessControl::Pause => DebuggerRequest::BreakInto { pid },
+                ProcessControl::Terminate => DebuggerRequest::TerminateProcess { pid },
+            };
+            let result = target.open(&session).and_then(|mut client| control_request(&mut client, request));
+            match (action, result) {
+                (ProcessControl::Pause, Err(e)) => return Err(e),
+                (ProcessControl::Pause, Ok(())) => crate::ui_logger::log_info(&app, "Pause signal sent", Some(id)),
+                (ProcessControl::Terminate, Err(e)) => crate::ui_logger::log_error(&app, &format!("Failed to terminate: {e}"), Some(id)),
+                (ProcessControl::Terminate, Ok(())) => crate::ui_logger::log_info(&app, "Terminate signal sent", Some(id)),
+            }
+            Ok(())
+        }).await.map_err(Into::into)
+    });
+    true
 }
 
 /// Detach the debugger from the target, leaving it running. Requires the session
@@ -1001,8 +1127,11 @@ pub fn detach_debug_session(
     oob_pool: State<'_, super::OobPool>,
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
-    // Release any pooled live-poll connection before the session ends.
-    oob_pool.remove(&session_id);
+    // A managed run owns its own slots: keep them until the tracer confirms
+    // detach. A refused detach leaves a usable paused session.
+    if super::get_session_arc(&session_id, &session_states)?.lock().unwrap().linux_guest.is_none() {
+        oob_pool.remove(&session_id);
+    }
 
     super::send_paused_command(&session_id, &session_states, UICommand::Detach)?;
 
@@ -1074,6 +1203,7 @@ fn connect_temp_client(server_url: &str) -> Result<crate::session::types::DebugS
         jit_event_handle: None,
         sandbox: None,
         etw: None,
+        linux_guest: None,
     })));
     joybug_core::protocol_io::DebugSession::new(tmp_state, Some(server_url))
         .map_err(|e| Error::ConnectionFailed(e.to_string()))
@@ -1096,24 +1226,16 @@ fn resolve_open_pid(
 
 fn send_out_of_band_request(server_url: &str, req: DebuggerRequest) -> Result<()> {
     let mut client = connect_temp_client(server_url)?;
-    match req {
-        DebuggerRequest::BreakInto { pid } => {
-            client
-                .send_and_receive(&DebuggerRequest::BreakInto { pid })
-                .map_err(|e| Error::InternalCommunication(e.to_string()))?;
-        }
-        DebuggerRequest::TerminateProcess { pid } => {
-            client
-                .send_and_receive(&DebuggerRequest::TerminateProcess { pid })
-                .map_err(|e| Error::InternalCommunication(e.to_string()))?;
-        }
-        _ => return Err(Error::InvalidSessionState("Unsupported OOB request".to_string())),
-    }
-    Ok(())
+    control_request(&mut client, req)
+}
+
+fn control_request(client: &mut crate::session::types::DebugSession, req: DebuggerRequest) -> Result<()> {
+    let response = client.send_and_receive(&req).map_err(|e| Error::ConnectionFailed(e.to_string()))?;
+    joybug_core::protocol_io::expect_ack("Debugger control", response).map_err(|e| Error::TargetOperation(e.to_string()))
 }
 
 #[tauri::command]
-pub fn delete_debug_session(
+pub async fn delete_debug_session(
     session_id: String,
     session_states: State<'_, SessionStatesMap>,
     embedded_servers: State<'_, EmbeddedServersMap>,
@@ -1121,7 +1243,19 @@ pub fn delete_debug_session(
     oob_pool: State<'_, super::OobPool>,
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
-    let _ = stop_debug_session(session_id.clone(), session_states.clone(), embedded_servers.clone(), oob_pool.clone(), app_handle.clone());
+    let session = { session_states.lock().unwrap().get(&session_id).cloned() };
+    let Some(session) = session else { return Ok(()) };
+    let app = app_handle.clone();
+    let owned = session.clone();
+    let guest = super::run_blocking(move || {
+        Ok(super::guest_lifecycle::stop(&owned, &app, super::guest_lifecycle::Stop::Delete))
+    }).await?;
+    // Keep the source mode pinned through registry removal; an edit must
+    // not convert and launch a managed target between desktop Stop and Delete.
+    let _desktop = if guest { None } else { Some(desktop_work(&session)?) };
+    if !guest {
+        stop_debug_session(session_id.clone(), session_states.clone(), embedded_servers.clone(), oob_pool.clone(), app_handle.clone())?;
+    }
 
     // A plain stop keeps the resident host-ETW tracer alive (restart reuses it);
     // deleting the session is the point to actually shut it down.
@@ -1137,6 +1271,50 @@ pub fn delete_debug_session(
     } else {
         info!("Attempted to delete a session that was not found: {}", session_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod managed_mode_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_retires_only_the_previous_desktop_resources() {
+        let servers = EmbeddedServersMap::default();
+        let server = LocalServer::start().unwrap();
+        let address = server.address().to_owned();
+        servers.lock().unwrap().insert("converted".into(), server);
+        let pool = super::super::OobPool::default();
+        for slots in [&pool.live, &pool.scan, &pool.snapshot] {
+            let mut slots = slots.lock().unwrap();
+            slots.insert("converted".into(), Default::default());
+            slots.insert("other".into(), Default::default());
+        }
+        retire_desktop_resources("converted", &pool, &servers, &Default::default(), &Default::default());
+        assert!(servers.lock().unwrap().is_empty());
+        assert!(std::net::TcpStream::connect(address).is_err());
+        for slots in [&pool.live, &pool.scan, &pool.snapshot] {
+            let slots = slots.lock().unwrap();
+            assert!(!slots.contains_key("converted"));
+            assert!(slots.contains_key("other"));
+        }
+    }
+
+    #[test]
+    fn managed_modes_accept_only_guest_launch_intent() {
+        let guest = LinuxGuest::Wsl { distribution: "Test Distro".into() };
+        let validate = |local, url, attach, open, jit, sandbox, etw| {
+            validate_guest_mode(Some(&guest), "./hello", local, url, attach, open, jit, sandbox, etw)
+        };
+        assert!(validate(false, "", None, false, None, false, false).is_ok());
+        assert!(validate(true, "", None, false, None, false, false).is_err());
+        assert!(validate(false, "localhost:1000", None, false, None, false, false).is_err());
+        assert!(validate(false, "", Some(17), false, None, false, false).is_err());
+        assert!(validate(false, "", None, true, None, false, false).is_err());
+        assert!(validate(false, "", None, false, Some(1), false, false).is_err());
+        assert!(validate(false, "", None, false, None, true, false).is_err());
+        assert!(validate(false, "", None, false, None, false, true).is_err());
+        assert!(validate_guest_mode(Some(&guest), "  ", false, "", None, false, None, false, false).is_err());
     }
 }
 

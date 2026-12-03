@@ -66,6 +66,8 @@ export function SourceView({
     fileList,
     followPc,
     fileMissing,
+    unavailable,
+    listenerError,
     checksumMismatch,
     noLineInfo,
     lineInfoLoading,
@@ -231,7 +233,7 @@ export function SourceView({
   );
 
   return (
-    <DockPanel>
+    <DockPanel data-testid="source-panel">
       <PanelToolbar overflow="scroll">
         {/* Source file picker. The wrapper shrinks (to its min width) before the
             toolbar starts scrolling horizontally; the trigger itself truncates. */}
@@ -289,7 +291,7 @@ export function SourceView({
         </div>
       </PanelToolbar>
 
-      {items.length > 0 ? (
+      {items.length > 0 && !listenerError ? (
         // --src-ln-w: single definition of the line-number column width; rows
         // consume it via a static class instead of per-row style objects.
         <div className="flex-1 min-h-0" style={{ "--src-ln-w": `${numDigits}ch` } as React.CSSProperties}>
@@ -315,7 +317,7 @@ export function SourceView({
                 hasBreakpoint={breakpointLines.has(item.n)}
                 onClick={setSelectedLine}
                 onDoubleClick={goToDisassembly}
-                onGutterClick={toggleBreakpoint}
+                onGutterClick={onToggleBreakpoint && toggleBreakpoint}
                 onContextMenu={openLineMenu}
               />
             )}
@@ -326,7 +328,13 @@ export function SourceView({
           <div className="flex flex-col items-center justify-center h-full text-muted-foreground p-4">
             <div className="text-center">
               <FileCode className="h-12 w-12 mx-auto mb-4 opacity-50" />
-              {sessionId && lineInfoLoading ? (
+              {listenerError ? (
+                <>
+                  <p className="text-base font-medium">Source updates unavailable</p>
+                  <p className="text-sm mt-1">{listenerError}</p>
+                  <Button size="sm" variant="outline" className="mt-3" onClick={refresh}>Refresh</Button>
+                </>
+              ) : sessionId && lineInfoLoading ? (
                 // Before the empty state: there is no file to show *yet*.
                 <>
                   <p className="text-base font-medium" data-testid="source-line-info-loading">Loading line information...</p>
@@ -335,12 +343,13 @@ export function SourceView({
               ) : showEmptyState ? (
                 <>
                   <p className="text-base font-medium">No source available</p>
-                  <p className="text-sm mt-1">Step or navigate to code with source line info</p>
+                  <p className="text-sm mt-1">{unavailable ?? 'Step or navigate to code with source line info'}</p>
                 </>
               ) : fileMissing ? (
                 <>
                   <p className="text-base font-medium">Source file not found</p>
                   <p className="text-sm mt-1 font-mono break-all max-w-md">{filePath}</p>
+                  {unavailable && <p className="text-sm mt-1 break-words max-w-md">{unavailable}</p>}
                   <Button variant="outline" size="sm" className="mt-3" onClick={locateFile}>
                     <FolderSearch className="h-4 w-4" />
                     Locate file...

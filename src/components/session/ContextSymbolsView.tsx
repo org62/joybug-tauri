@@ -107,7 +107,7 @@ export const ContextSymbolsView = () => {
         resetKey={`${sessionId ?? ""}:${isActive}`}
         focusTabId="symbols"
         fetchPreviews={fetchPreviews}
-        selectable
+        selectable={!sessionData.session?.linux_guest}
         renderBulkBar={(selectedSymbols, { term, clear }) => (
           <div className="flex items-center gap-1.5">
             <Button
@@ -140,7 +140,7 @@ export const ContextSymbolsView = () => {
                 Go to Memory View
               </ContextMenuItem>
             )}
-            <ContextMenuItem disabled={!isActive} onClick={() => toggleBreakpoint(contextMenu.data.va)}>
+            <ContextMenuItem disabled={!isActive || !!sessionData.session?.linux_guest} onClick={() => toggleBreakpoint(contextMenu.data.va)}>
               Toggle Breakpoint
             </ContextMenuItem>
           </ContextMenu>

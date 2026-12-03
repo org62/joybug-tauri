@@ -160,14 +160,14 @@ pub struct ResolvedBookmark {
 pub(crate) fn bookmark_static_address(
     bm: &BookmarkInfo,
     modules: &[joybug_core::protocol_io::ModuleInfo],
+    names: crate::session::helpers::ModuleNames,
 ) -> Option<u64> {
     if let (Some(name), Some(offset)) = (&bm.module_name, bm.module_offset) {
         // Bookmarks store the module stem (no extension); match on that.
-        let want = name.to_lowercase();
         modules
             .iter()
-            .find(|m| crate::session::helpers::extract_module_name(&m.name).to_lowercase() == want)
-            .map(|m| m.base + offset)
+            .find(|m| names.equal(names.stem(&m.name), name))
+            .and_then(|m| m.base.checked_add(offset))
     } else if let Some(raw) = &bm.raw_address {
         u64::from_str_radix(raw.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
     } else {
@@ -216,12 +216,12 @@ impl BookmarkInfo {
     /// Build a snapshot ResolvedBookmark using only the module list (no memory
     /// reads). Value-kind addresses resolve here; pointer chains resolve later on
     /// a live refresh.
-    pub fn to_resolved_static(&self, modules: &[joybug_core::protocol_io::ModuleInfo]) -> ResolvedBookmark {
+    pub(crate) fn to_resolved_static(&self, state: &SessionStateUI) -> ResolvedBookmark {
         // Pointer bookmarks need a live chain walk, so they aren't "resolved" here.
         let resolved = if self.kind == "pointer" {
             None
         } else {
-            bookmark_static_address(self, modules)
+            bookmark_static_address(self, &state.modules, state.module_names())
         };
         ResolvedBookmark::build(self, resolved, None)
     }
@@ -288,6 +288,27 @@ pub struct SandboxSettings {
     pub etw: EtwConfig,
 }
 
+/// Stable identity for a launch in an existing Linux environment. The container
+/// name is for display only: Docker calls and persistence use its full ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxGuest {
+    Docker { context: String, container_id: String, container_name: String },
+    Wsl { distribution: String },
+}
+
+impl LinuxGuest {
+    fn store_key(&self, command: &str) -> String {
+        // NUL cannot start a real legacy command. Each variable selector field
+        // is byte-length-prefixed; the final field is the verbatim command.
+        match self {
+            Self::Docker { context, container_id, .. } =>
+                format!("\0docker:{}:{context}{}:{container_id}{command}", context.len(), container_id.len()),
+            Self::Wsl { distribution } => format!("\0wsl:{}:{distribution}{command}", distribution.len()),
+        }
+    }
+}
+
 // Serializable snapshot of session state for frontend communication
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugSessionUI {
@@ -307,6 +328,8 @@ pub struct DebugSessionUI {
     pub non_invasive: bool,
     /// When set, this session launches/debugs its target inside a Windows Sandbox.
     pub sandbox: Option<SandboxSettings>,
+    #[serde(default)]
+    pub linux_guest: Option<LinuxGuest>,
     /// Session-level (host) ETW config; present ⇒ the ETW panel is active.
     pub etw: Option<EtwConfig>,
     pub status: SessionStatusUI,
@@ -338,10 +361,7 @@ pub struct DebugSessionUI {
 pub enum SessionStatusUI {
     Stopped,
     Running,
-    /// Sandbox session only: the Windows Sandbox VM is booting/provisioning
-    /// (share folders, open viewer, start the guest server) before the debug
-    /// loop begins. A distinct status so the badge doesn't read "Running" during
-    /// the ~8s boot, and so process-dependent UI stays gated off (no process yet).
+    /// The configured guest is being prepared; no debuggee exists yet.
     Provisioning,
     Paused,
     /// Non-invasive session: the target process is opened (by PID) for
@@ -530,6 +550,8 @@ pub struct SessionStateUI {
     /// (a joybug-core server is provisioned inside the sandbox and `server_url`
     /// is pointed at it). `None` for local/remote sessions.
     pub sandbox: Option<SandboxSettings>,
+    pub linux_guest: Option<LinuxGuest>,
+    pub(crate) guest_lifecycle: crate::commands::GuestLifecycle,
     /// Session-level ETW config (host ETW). Present ⇒ collect ETW for this target
     /// even outside a sandbox. `None` for sessions with no host ETW. (Sandbox
     /// sessions carry their ETW config inside `sandbox` for now.)
@@ -669,6 +691,7 @@ pub struct SessionInit {
     pub non_invasive: bool,
     pub jit_event_handle: Option<u64>,
     pub sandbox: Option<SandboxSettings>,
+    pub linux_guest: Option<LinuxGuest>,
     pub etw: Option<EtwConfig>,
 }
 
@@ -686,6 +709,7 @@ impl SessionStateUI {
             non_invasive,
             jit_event_handle,
             sandbox,
+            linux_guest,
             etw,
         } = init;
         let (step_sender, step_receiver) = mpsc::channel();
@@ -700,6 +724,8 @@ impl SessionStateUI {
             attach_pid,
             non_invasive,
             sandbox,
+            linux_guest,
+            guest_lifecycle: Default::default(),
             etw,
             effective_launch_command: None,
             effective_working_directory: None,
@@ -739,6 +765,27 @@ impl SessionStateUI {
             region_annotation_cache: Default::default(),
             pe_anchor_cache: Default::default(),
         }
+    }
+
+    /// Unmanaged targets retain the exact keys used by older profiles.
+    pub(crate) fn target_store_key(&self) -> std::borrow::Cow<'_, str> {
+        match &self.linux_guest {
+            Some(guest) => guest.store_key(&self.launch_command).into(),
+            None => self.launch_command.as_str().into(),
+        }
+    }
+
+    pub(crate) fn reload_target_stores(&mut self) {
+        self.breakpoint_modules.clear_target();
+        let key = self.target_store_key();
+        let breakpoints = crate::breakpoint_store::load_breakpoints(&key);
+        let patches = crate::patch_store::load_patches(&key);
+        let symbol_overrides = crate::symbol_store::load_symbol_overrides(&key);
+        self.bookmarks = crate::bookmark_store::load_bookmarks(&key);
+        self.breakpoints = breakpoints;
+        self.patches = patches;
+        self.symbol_overrides = symbol_overrides;
+        self.failed_symbols_cache = None;
     }
 
     /// Free every per-run runtime resource: event/module/thread lists, the
@@ -851,6 +898,7 @@ impl SessionStateUI {
             attach_pid: self.attach_pid,
             non_invasive: self.non_invasive,
             sandbox: self.sandbox.clone(),
+            linux_guest: self.linux_guest.clone(),
             etw: self.etw.clone(),
             status: self.status.clone(),
             stop_address: match (&self.status, self.current_event.as_ref()) {
@@ -903,7 +951,7 @@ impl SessionStateUI {
             bookmarks: self
                 .bookmarks
                 .iter()
-                .map(|bm| bm.to_resolved_static(&self.modules))
+                .map(|bm| bm.to_resolved_static(self))
                 .collect(),
         }
     }
@@ -949,5 +997,25 @@ impl LogEntry {
             session_id,
             exception: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod guest_identity_tests {
+    use super::LinuxGuest;
+
+    #[test]
+    fn store_namespaces_follow_identity_not_display_name_or_delimiters() {
+        let guest = |context: &str, id: &str, name: &str| LinuxGuest::Docker {
+            context: context.into(), container_id: id.into(), container_name: name.into(),
+        };
+        let first = guest("dev", "a", "worker");
+        assert_eq!(first.store_key("./hello"), guest("dev", "a", "renamed").store_key("./hello"));
+        assert_ne!(first.store_key("./hello"), guest("dev", "b", "worker").store_key("./hello"));
+        assert_ne!(first.store_key("./hello"), guest("other", "a", "worker").store_key("./hello"));
+        assert_ne!(first.store_key("./hello"), first.store_key("./other"));
+        let distro = |d: &str| LinuxGuest::Wsl { distribution: d.into() };
+        assert_ne!(distro("one:two").store_key("three"), distro("one").store_key("two:three"));
+        assert_ne!(first.store_key("./hello"), distro("worker").store_key("./hello"));
     }
 }

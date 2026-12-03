@@ -13,11 +13,12 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { DockWindowsMenu, DockWindowsMenuGroup } from '@/components/DockWindowsMenu';
 import { visibleSessionTabs, tabTitle, SESSION_TAB_CATEGORIES } from '@/lib/sessionTabs';
-import { usePlatform } from '@/hooks/usePlatform';
+import { useTargetPlatform } from '@/contexts/SessionTarget';
 import { DebugEventInfo, DebugSession, ExceptionDetail, SessionContext, SessionStatus } from '@/contexts/SessionContext';
 import { useHoverPopup } from '@/hooks/useHoverPopup';
 import { ExceptionHoverPopup } from '@/components/ExceptionDetailBlock';
 import { shortHex } from '@/lib/hexUtils';
+import { guestLabel } from '@/lib/linuxGuest';
 import { sessionDisplayName, dumpMenuLabels } from '@/lib/sessionHelpers';
 import { useKeybindingContext } from '@/contexts/KeybindingContext';
 import { useDebugSettings } from '@/hooks/useDebugSettings';
@@ -215,16 +216,16 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
 
   // Non-invasive Open session: no debug loop, so no stepping/pause. The single
   // Attach/Detach button becomes "Attach" here and "Detach" once attached.
-  const isOpen = session.status === 'Open';
+  const isOpen = !session.linux_guest && session.status === 'Open';
 
   // One submenu per category — twenty windows are too many to scan flat.
   // "Add Memory Window" lives inside the Memory submenu, next to the tabs it
   // creates, rather than at the top level.
-  const platform = usePlatform();
+  const platform = useTargetPlatform();
   const dumpLabels = dumpMenuLabels(platform.os);
   const windowGroups: DockWindowsMenuGroup[] = SESSION_TAB_CATEGORIES.map((category) => ({
     label: category,
-    tabs: visibleSessionTabs(platform.features)
+    tabs: visibleSessionTabs(platform)
       .filter((d) => d.category === category)
       .map((d) => ({
         id: d.id,
@@ -255,6 +256,11 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
             {sessionDisplayName(session)}
           </h1>
           {getStatusBadge(session.status)}
+          {session.linux_guest && session.status === "Provisioning" && (
+            <span role="status" className="text-sm text-muted-foreground">
+              Starting {session.linux_guest.kind === "docker" ? "Docker" : "WSL"} debugger in {guestLabel(session.linux_guest)}…
+            </span>
+          )}
           <ArchBadge session={session} />
           <ExceptionBadge event={session.current_event} />
           <DiagnosticsBadges />

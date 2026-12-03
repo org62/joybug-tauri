@@ -9,10 +9,11 @@ export function ContextImagePatchesView() {
   // — not a pause. displayStatus is debounced, so rapid stepping doesn't
   // trigger a scan per step.
   const isPaused = sessionData.isPaused;
-  const { patches, capped, scanning, scanned, scan } = useImagePatches(
+  const { patches, capped, scanning, scanned, scanError, scan } = useImagePatches(
     sessionData.session?.id,
     sessionData.canUseMemoryOps,
     isPaused,
+    !!sessionData.session?.linux_guest,
   );
 
   return (
@@ -21,9 +22,10 @@ export function ContextImagePatchesView() {
       capped={capped}
       scanning={scanning}
       scanned={scanned}
+      scanError={scanError}
       canScan={sessionData.canUseMemoryOps}
       onScan={scan}
-      onRestore={sessionData.patchState.restoreImageBytes}
+      onRestore={sessionData.session?.linux_guest ? undefined : sessionData.patchState.restoreImageBytes}
       onNavigateToDisassembly={sessionData.onNavigateToDisassembly}
     />
   );

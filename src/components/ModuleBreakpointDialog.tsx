@@ -1,5 +1,6 @@
 import { useId, useState, type FormEvent } from "react";
 import type { ModuleBreakpointTarget } from "@/contexts/SessionContext";
+import { useTargetPlatform } from "@/contexts/SessionTarget";
 import { formatTauriError } from "@/lib/sessionHelpers";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
@@ -13,6 +14,7 @@ interface ModuleBreakpointDialogProps {
 }
 
 export function ModuleBreakpointDialog({ onClose, onAdd }: ModuleBreakpointDialogProps) {
+  const { managed } = useTargetPlatform();
   const id = useId();
   const [moduleName, setModuleName] = useState("");
   const [kind, setKind] = useState<ModuleBreakpointTarget["kind"]>("symbol");
@@ -72,14 +74,14 @@ export function ModuleBreakpointDialog({ onClose, onAdd }: ModuleBreakpointDialo
                 setValue("");
                 setError(null);
               }}
-              disabled={submitting}
+              disabled={submitting || managed}
             >
               <SelectTrigger id={`${id}-kind`} aria-labelledby={`${id}-kind-label`} className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="symbol">Symbol</SelectItem>
-                <SelectItem value="rva">Hex offset (RVA)</SelectItem>
+                {!managed && <SelectItem value="rva">Hex offset (RVA)</SelectItem>}
               </SelectContent>
             </Select>
           </div>

@@ -227,6 +227,18 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
             exception_first_chance: None,
             exception: None,
         },
+        DebugEvent::ProcessDetached { pid, tid, reason } => DebugEventInfo {
+            event_type: "ProcessDetached".to_string(),
+            process_id: *pid,
+            thread_id: *tid,
+            details: format!("Detached from PID {pid}: {reason}"),
+            can_continue: false,
+            address: None,
+            context: None,
+            exception_code: None,
+            exception_first_chance: None,
+            exception: None,
+        },
         DebugEvent::ProcessExited { pid, tid, exit_code } => DebugEventInfo {
             event_type: "ProcessExited".to_string(),
             process_id: *pid,
