@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { LinuxGuest } from '../../src/lib/linuxGuest';
 import { expect, navigateTo, test, type Page } from '../helpers/test-fixtures';
-import { chooseLinuxGuest, cleanupSession, goToWindow, invoke, moduleBase, openCreateProcessDialog } from '../helpers/session-helpers';
+import { chooseLinuxGuest, cleanupSession, closeWindow, createAndStartSession, fixtureExe, goToWindow, invoke, moduleBase, openCreateProcessDialog } from '../helpers/session-helpers';
+import { getCapturedEvents, installEventCapture } from '../helpers/event-helpers';
 import { configureMinimalStopSettings, continueSession, stepAndWaitForNewPc, waitForPauseOn, waitForStatus, waitForSymbolVa } from '../helpers/wait-helpers';
-import { PSEUDOCODE_FUNCTION, PSEUDOCODE_PC_ROW, PSEUDOCODE_ROW } from '../helpers/selectors';
+import { PC_ROW, PSEUDOCODE_FUNCTION, PSEUDOCODE_PC_ROW, PSEUDOCODE_ROW } from '../helpers/selectors';
 
 const poll = { timeout: 30_000, intervals: [50, 100, 250] };
 const fixtures = new URL('../fixtures/src/', import.meta.url);
@@ -78,6 +79,24 @@ async function hitCompute(page: Page, sessionId: string, first: boolean) {
   expect(BigInt(hit.address)).toBe(BigInt(va));
 }
 
+/** A click publishes passive Source navigation even when no Source tab is
+ * mounted. Leave a real desktop instruction pending across a SPA route change. */
+async function leavePriorSourceSelection(page: Page): Promise<string> {
+  const id = await createAndStartSession(page, 'Previous source target', `"${fixtureExe('hello_c')}" --single-thread`);
+  try {
+    await waitForPauseOn(page, id, 'InitialBreakpoint');
+    if (await page.locator('.dock-tab', { hasText: /^Source$/ }).count()) await closeWindow(page, 'Source');
+    await goToWindow(page, 'Disassembly');
+    await expect(page.getByTestId('source-panel')).toHaveCount(0);
+    const row = page.locator(PC_ROW).first();
+    await expect(row).toBeVisible(poll);
+    const address = await row.getAttribute('data-address');
+    if (!address) throw new Error('Desktop PC row has no address');
+    await row.click();
+    return address;
+  } finally { await cleanupSession(page, id); }
+}
+
 // Check the actual lease directory of this target, not a before/after glob in
 // a borrowed environment which may contain other, concurrent Joybug runs.
 function ownerDirectory(guest: LinuxGuest, pid: number): string {
@@ -108,6 +127,8 @@ for (const [kind, variable] of [['docker', 'JOYBUG_E2E_DOCKER_CONTAINER'], ['wsl
           const source = readFileSync(new URL('hello_c.c', fixtures), 'utf8');
           compile(guest, dir, source);
           await configureMinimalStopSettings(page);
+          const priorAddress = await leavePriorSourceSelection(page);
+          await installEventCapture(page, ['source-line-resolved']);
           let sessionId = await start(page, guest, dir, command);
           try {
             const event = await waitForPauseOn(page, sessionId, 'InitialBreakpoint');
@@ -126,19 +147,24 @@ for (const [kind, variable] of [['docker', 'JOYBUG_E2E_DOCKER_CONTAINER'], ['wsl
             await expect(page.getByRole('option').filter({ hasText: 'Go to ETW Events' })).toHaveCount(0);
             await page.keyboard.press('Escape');
             await hitCompute(page, sessionId, true);
-            await stepAndWaitForNewPc(page, sessionId, 'step_in_debug_session');
+            const guestPc = BigInt(await stepAndWaitForNewPc(page, sessionId, 'step_in_debug_session'));
+            expect(guestPc).not.toBe(BigInt(priorAddress));
             await goToWindow(page, 'Source');
             try {
-              await expect(page.getByText('acc += i * 2;', { exact: false }).last()).toBeVisible(poll);
+              await expect(page.getByTestId('source-panel').getByText('acc += i * 2;', { exact: false }).last()).toBeVisible(poll);
             } catch (cause) {
               // finally stops the process before WDIO saves its normal snapshot.
               const panel = await page.getByTestId('source-panel').innerText();
-              throw new Error(`${cause}\nSource panel before cleanup:\n${panel}`);
+              const replies = await getCapturedEvents(page, 'source-line-resolved');
+              throw new Error(`${cause}\nSource panel before cleanup:\n${panel}\nGuest PC ${guestPc.toString(16)}, prior ${priorAddress}, replies ${JSON.stringify(replies)}`);
             }
             await goToWindow(page, 'Pseudocode');
             await expect(page.locator(PSEUDOCODE_FUNCTION)).toHaveText('compute', poll);
             await expect(page.locator(PSEUDOCODE_PC_ROW)).toHaveCount(1, poll);
             await expect.poll(async () => (await page.locator(PSEUDOCODE_ROW).allTextContents()).join('\n'), poll).toContain('above_threshold');
+            const replies = (await getCapturedEvents(page, 'source-line-resolved')).filter(r => r.session_id === sessionId);
+            expect(replies.some(r => BigInt(r.address) === guestPc && r.info?.file_path.endsWith('/hello_c.c'))).toBe(true);
+            expect(replies.some(r => BigInt(r.address) === BigInt(priorAddress))).toBe(false);
             // A clean result is distinct from a missing original image. Filter
             // out runtime linker breakpoints in other modules, if present.
             await goToWindow(page, 'Image Patches');

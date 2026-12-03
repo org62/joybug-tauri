@@ -90,13 +90,12 @@ export const disassemblyNavigation = new NavigationChannel();
 // region containing this address (hex string).
 export const memoryRegionsNavigation = new NavigationChannel<string>();
 export const memoryNavigation = new NavigationChannel<string | MemoryNavRequest>();
-// Disassembly row click → source view scrolls/highlights the matching line
-// (passive sync; does not steal the active tab).
-export const sourceNavigation = new NavigationChannel();
-// Disassembly row click → the pseudocode view reveals the line of that
-// instruction, decompiling its function if another one is on screen (passive
-// sync, like the source view's).
-export const pseudocodeNavigation = new NavigationChannel<{ scope: string; address: string }>();
+/** An address has meaning only within the process or static image that issued it. */
+type ScopedAddress = { scope: string; address: string };
+// Passive row selection may outlive a dock tab. Both consumers must claim
+// only their own target's last request, even across a same-session restart.
+export const sourceNavigation = new NavigationChannel<ScopedAddress>();
+export const pseudocodeNavigation = new NavigationChannel<ScopedAddress>();
 // "Go to X" → focus the primary input of tab X. Payload is the dock tab id
 // (including dynamic ones like "memory-2"), so every subscribed view shares this
 // one channel and claims the payload via consumeIf. See hooks/usePanelFocus.

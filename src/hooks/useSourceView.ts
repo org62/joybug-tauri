@@ -89,6 +89,7 @@ function fileKey(moduleBase: string, filePath: string, grant?: string): string {
 
 export interface UseSourceViewOptions {
   sessionId: string | undefined;
+  processScope: string | null;
   isPaused?: boolean;
   /** False when the session has no process (Stopped): the view clears. */
   canUseMemoryOps?: boolean;
@@ -146,7 +147,7 @@ interface OpenFile {
 }
 
 export function useSourceView(options: UseSourceViewOptions): SourceViewState & SourceViewActions {
-  const { sessionId, isPaused, canUseMemoryOps, pcAddress: pcAddressProp, symbolsRefreshKey } = options;
+  const { sessionId, processScope, isPaused, canUseMemoryOps, pcAddress: pcAddressProp, symbolsRefreshKey } = options;
 
   const [filePath, setFilePath] = useState<string | null>(null);
   const [moduleBase, setModuleBase] = useState<string | null>(null);
@@ -663,13 +664,13 @@ export function useSourceView(options: UseSourceViewOptions): SourceViewState & 
   }, [sessionId, moduleBase, filePath, fileMissing, windowStart, windowLines.length]);
 
   // Disassembly → source navigation channel (passive; does not steal focus).
-  useNavigationChannel(sourceNavigation, (addr) => {
+  useNavigationChannel(sourceNavigation, ({ address }) => {
     try {
-      resolveAddress(BigInt(addr), false);
+      resolveAddress(BigInt(address), false);
     } catch {
       /* ignore malformed address */
     }
-  }, undefined, ready);
+  }, target => target.scope === processScope, ready && !!processScope);
 
   // Reset all state when the session ends or its process goes away. While the
   // target merely runs, keep the file in view (like the disassembly) and only

@@ -29,6 +29,7 @@ interface SourceLine {
 
 interface SourceViewProps {
   sessionId?: string;
+  processScope: string | null;
   isPaused?: boolean;
   /** False when the session has no process (Stopped). */
   canUseMemoryOps?: boolean;
@@ -46,6 +47,7 @@ const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
 export function SourceView({
   sessionId,
+  processScope,
   isPaused,
   canUseMemoryOps = true,
   address,
@@ -80,7 +82,7 @@ export function SourceView({
     extendUp,
     extendDown,
     lineToAddress,
-  } = useSourceView({ sessionId, isPaused, canUseMemoryOps, pcAddress: address, symbolsRefreshKey });
+  } = useSourceView({ sessionId, processScope, isPaused, canUseMemoryOps, pcAddress: address, symbolsRefreshKey });
 
   const virtualizerRef = useRef<Virtualizer<HTMLDivElement, Element>>(null);
   const [selectedLine, setSelectedLine] = useState<number | null>(null);

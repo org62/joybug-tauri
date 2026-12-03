@@ -215,12 +215,6 @@ export default function SessionDocked() {
     disassemblyNavigation.request(address);
   }, []);
 
-  // Activate the Source tab and reveal an address's source line.
-  const handleNavigateToSource = React.useCallback((address: string) => {
-    dockingRef.current?.showTab('source');
-    sourceNavigation.request(address);
-  }, []);
-
   // Navigate to memory view at a specific address, reusing an existing tab if open.
   // initialViewMode is used only when creating a new tab (no existing memory tab).
   const navigateToMemoryTab = React.useCallback((address: string, initialViewMode?: ViewMode) => {
@@ -313,8 +307,17 @@ export default function SessionDocked() {
   // scoped views and their pending navigation, not the status badge.
   const canUseMemoryOps = isProcessAvailable(session?.status) && !isRunOnlySandbox;
   const processId = session?.current_event?.process_id;
+  // processGeneration is local to this hook instance. A route remount must
+  // not recreate an old address scope if the saved session restarted off-page.
+  const dockInstance = React.useId();
   const graphScope = session && session.id === sessionId && canUseMemoryOps
-    ? `session:${session.id}:${processGeneration}` : null;
+    ? `session:${session.id}:${dockInstance}:${processGeneration}` : null;
+  // Explicit reveal and passive listing clicks use the same process scope.
+  const handleNavigateToSource = React.useCallback((address: string) => {
+    if (!graphScope) return;
+    dockingRef.current?.showTab('source');
+    sourceNavigation.request({ scope: graphScope, address });
+  }, [graphScope]);
   const [guestDump, setGuestDump] = useState<{ scope: string; full: boolean } | null>(null);
   const handleCreateDump = React.useCallback((full: boolean) => {
     if (!canDump) return;

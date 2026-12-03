@@ -311,8 +311,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
   // graph follows the branch destination through the listing's navigation.
   const handleRowClick = useCallback((addr: string, followsOperand = false) => {
     if (!followsOperand) graphTarget.select(BigInt(addr));
-    if (!disassemble) sourceNavigation.request(addr);
-    pseudocodeNavigation.request({ scope: pseudocodeScope, address: addr });
+    const target = { scope: pseudocodeScope, address: addr };
+    if (!disassemble) sourceNavigation.request(target);
+    pseudocodeNavigation.request(target);
   }, [pseudocodeScope, disassemble, graphTarget]);
 
   // Right-click keeps an existing multi-selection (so the menu can act on it)
