@@ -5,6 +5,8 @@ use joybug_core::protocol_io::{EmulateResult, EmulationMode};
 use tauri::{AppHandle, Emitter};
 use tracing::{debug, error};
 
+use crate::state::SessionStatusUI;
+
 use super::helpers::{
     effective_op_str, find_module_for_address, format_symbol, get_modules_snapshot, module_offset_label,
     symbolize_address,
@@ -12,17 +14,11 @@ use super::helpers::{
 use super::types::{DebugSession, EmulationInstructionInfo, EmulationResultPayload, MemorySnapshotEntry};
 
 /// Extracts PC addresses from Tenet trace text (first key=value on each line is always the PC)
-fn extract_pcs_from_tenet(trace_text: &str) -> Vec<u64> {
-    trace_text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|line| {
-            let first_comma = line.find(',').unwrap_or(line.len());
-            let first_field = &line[..first_comma];
-            let eq_pos = first_field.find('=')?;
-            let hex_val = first_field[eq_pos + 1..].trim_start_matches("0x").trim_start_matches("0X");
-            u64::from_str_radix(hex_val, 16).ok()
-        })
-        .collect()
+fn pc_from_tenet_line(line: &str) -> Option<u64> {
+    let first_field = line.split(',').next()?;
+    let (_, hex) = first_field.split_once('=')?;
+    let hex_val = hex.trim_start_matches("0x").trim_start_matches("0X");
+    u64::from_str_radix(hex_val, 16).ok()
 }
 
 /// What one emulation run produced, before it is shaped for the frontend —
@@ -45,14 +41,21 @@ impl EmulationOutcome {
     /// The addresses the run touched that the footer's trace/block rows show,
     /// deduplicated in first-seen order: every traced PC, or every basic-block
     /// start. Empty in the other modes.
-    pub(crate) fn enrichment_addresses(&self, mode: EmulationMode) -> Vec<u64> {
-        let raw: Vec<u64> = match mode {
-            EmulationMode::InstructionTrace => self.trace_text.as_deref().map(extract_pcs_from_tenet).unwrap_or_default(),
-            EmulationMode::BasicBlock => self.basic_blocks.clone(),
-            _ => return Vec::new(),
-        };
-        let mut seen = HashSet::new();
-        raw.into_iter().filter(|a| seen.insert(*a)).collect()
+    pub(crate) fn enrichment_addresses(&self, mode: EmulationMode, active: impl Fn() -> bool) -> Vec<u64> {
+        fn unique(pcs: impl Iterator<Item = u64>, active: impl Fn() -> bool) -> Vec<u64> {
+            let mut seen = HashSet::new();
+            pcs.enumerate()
+                .take_while(|(i, _)| i % 256 != 0 || active())
+                .filter_map(|(_, pc)| seen.insert(pc).then_some(pc))
+                .collect()
+        }
+        match mode {
+            EmulationMode::InstructionTrace => unique(
+                self.trace_text.as_deref().unwrap_or_default().lines().filter_map(pc_from_tenet_line), active,
+            ),
+            EmulationMode::BasicBlock => unique(self.basic_blocks.iter().copied(), active),
+            _ => Vec::new(),
+        }
     }
 
     /// The `emulation-result` payload: addresses as hex strings, snapshots as
@@ -90,12 +93,12 @@ impl EmulationOutcome {
 /// Per-address instruction info for the footer rows: `disassemble_one` yields
 /// the instruction at an address and its symbol label, or `None` to skip it.
 pub(crate) fn instruction_info(
-    addresses: &[u64],
+    addresses: impl IntoIterator<Item = u64>,
     mut disassemble_one: impl FnMut(u64) -> Option<(Instruction, Option<String>)>,
 ) -> Vec<EmulationInstructionInfo> {
     addresses
-        .iter()
-        .filter_map(|&addr| {
+        .into_iter()
+        .filter_map(|addr| {
             let (inst, symbol) = disassemble_one(addr)?;
             Some(EmulationInstructionInfo {
                 address: format!("0x{:X}", inst.address),
@@ -113,9 +116,10 @@ fn disassemble_addresses(
     pid: u32,
     addresses: &[u64],
     arch: joybug_core::interfaces::Architecture,
+    active: impl Fn() -> bool,
 ) -> Vec<EmulationInstructionInfo> {
     let modules = get_modules_snapshot(session);
-    instruction_info(addresses, |addr| {
+    instruction_info(addresses.iter().copied().take_while(|_| active()), |addr| {
         let inst = session.disassemble_memory(pid, addr, 1, arch).ok()?.into_iter().next()?;
         let symbol = if let Some(ref sym) = inst.symbol_info {
             Some(format_symbol(&sym.module_name, &sym.symbol_name, sym.offset))
@@ -177,14 +181,23 @@ pub(crate) fn process_emulation_request(
 ) {
     let pid = event.pid();
     let tid = event.tid();
+    // Stop publishes Stopped before terminating out of band. A subsequent
+    // Start can reuse the session id, but not the old loop's thread handle.
+    let owner = std::thread::current().id();
+    let shared = session.state.clone();
+    let active = || {
+        let state = shared.lock().unwrap();
+        !matches!(state.status, SessionStatusUI::Stopped)
+            && state.debug_loop_handle.as_ref().is_some_and(|h| h.thread().id() == owner)
+    };
+    if !active() { return; }
     debug!("📤 Processing emulation request: pid={}, tid={}, max_instructions={}, mode={:?}", pid, tid, max_instructions, mode);
 
-    let session_id = {
-        let state = session.state.lock().unwrap();
-        state.id.clone()
-    };
+    let result = session.emulate_instructions(pid, tid, max_instructions, mode, exit_condition, memory_reads);
+    if !active() { return; }
+    let session_id = session.state.lock().unwrap().id.clone();
 
-    match session.emulate_instructions(pid, tid, max_instructions, mode, exit_condition, memory_reads) {
+    match result {
         Ok(result) => {
             debug!("📥 Received emulation result");
 
@@ -215,16 +228,17 @@ pub(crate) fn process_emulation_request(
             };
             outcome.stop_reason = symbolize_stop_reason(session, pid, &outcome.stop_reason);
 
-            let unique_addrs = outcome.enrichment_addresses(mode);
+            let unique_addrs = outcome.enrichment_addresses(mode, active);
             let instruction_info = if !unique_addrs.is_empty() {
                 debug!("📤 Disassembling {} unique addresses for emulation enrichment", unique_addrs.len());
-                disassemble_addresses(session, pid, &unique_addrs, arch)
+                disassemble_addresses(session, pid, &unique_addrs, arch, active)
             } else {
                 Vec::new()
             };
 
             if let Some(ref handle) = app_handle_clone {
                 let payload = outcome.into_payload(session_id, request_id, mode, instruction_info);
+                if !active() { return; }
                 if let Err(e) = handle.emit("emulation-result", &payload) {
                     error!("Failed to emit emulation-result event: {}", e);
                 } else {

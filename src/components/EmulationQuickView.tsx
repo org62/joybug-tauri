@@ -476,6 +476,7 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
                         onMouseLeave={stats.leave}
                       >
                         trace {formatTimingUs(traceResult.emulation_time_us)}
+                        {traceResult.stop_reason === "TraceStalled" && " (partial: no instruction progress)"}
                       </span>
                     ),
                   ].filter(Boolean).reduce<React.ReactNode[]>((acc, el, i) => {

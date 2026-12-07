@@ -458,7 +458,7 @@ pub async fn pe_emulate(
             memory_snapshots: result.memory_snapshots,
         };
         // Per-address enrichment for the footer's trace/block rows.
-        let info = instruction_info(&outcome.enrichment_addresses(mode), |addr| {
+        let info = instruction_info(outcome.enrichment_addresses(mode, || true), |addr| {
             let inst = file.disassemble(addr, 1).ok()?.into_iter().next()?;
             let symbol = file.resolve_va(inst.address).map(|s| s.format_symbol());
             Some((inst, symbol))
