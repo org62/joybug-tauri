@@ -78,6 +78,7 @@ pub(super) fn run(shared: &'static Shared, rx: Receiver<PerfRecord>, app: AppHan
     let mut spans: Vec<PendingSpan> = Vec::new();
     let mut described = Described::default();
     let mut last_flush = Instant::now();
+    super::thread_cpu::register(super::anonymize::ThreadRole::Telemetry);
 
     loop {
         if shared.shutdown_deadline.borrow().is_some() {
@@ -139,8 +140,11 @@ struct Described {
 }
 
 fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, described: &mut Described, spans: Vec<PendingSpan>) {
-    let config = shared.delivery();
-    let pending = std::mem::take(&mut *shared.pending.lock().unwrap());
+    let (config, epoch, pending) = {
+        let state = shared.config.lock().unwrap();
+        let (config, epoch) = state.delivery();
+        (config.clone(), epoch, std::mem::take(&mut *shared.pending.lock().unwrap()))
+    };
     if !config.active() {
         return;
     }
@@ -159,6 +163,11 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
         for item in pending {
             match item {
                 Pending::Settings(settings) => lines.push(Line::Settings(settings)),
+                Pending::Cpu { epoch: sampled, line } => {
+                    // Never deliver a window from before this destination was enabled.
+                    if sampled == epoch { lines.push(Line::ThreadCpu(line)); }
+                    else { shared.dropped.fetch_add(1, Ordering::Relaxed); }
+                }
                 Pending::Ui(record) => match anonymizer.ui_span(record) {
                     Some(span) => lines.push(Line::Span(span)),
                     None => {

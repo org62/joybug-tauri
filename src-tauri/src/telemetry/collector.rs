@@ -18,7 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::anonymize::{ndjson, Batch, Line, ModuleLine, RunInfo, SpanLine};
+use super::anonymize::{ndjson, Batch, Line, ModuleLine, RunInfo, SpanLine, ThreadCpuLine, ThreadRole};
 use crate::commands::IndexSource;
 
 /// Where batches are POSTed.
@@ -166,6 +166,7 @@ struct Report {
     settings: Vec<super::anonymize::SettingsLine>,
     modules: BTreeMap<u32, ModuleLine>,
     spans: Vec<SpanLine>,
+    thread_cpu: Vec<ThreadCpuLine>,
     dropped: u64,
     unreadable: u64,
 }
@@ -187,6 +188,7 @@ fn read_report(path: &Path) -> std::io::Result<Report> {
                 report.modules.insert(m.i, m);
             }
             Ok(Line::Span(span)) => report.spans.push(span),
+            Ok(Line::ThreadCpu(interval)) => report.thread_cpu.push(interval),
             Ok(Line::Dropped { count, .. }) => report.dropped += count,
             Err(_) => report.unreadable += 1,
         }
@@ -247,6 +249,68 @@ const ASM_LOAD_PREFIX: &str = "ui.asm.load.";
 /// The requests that wait for the target, not for us.
 const WAITING_REQUESTS: [&str; 3] = ["Continue", "Launch", "Attach"];
 
+// A short final window may contain a whole OS accounting tick. Keep its
+// measured CPU, but do not amplify that tick into a misleading peak.
+const MIN_PEAK_WINDOW_US: u64 = 1_000_000;
+
+#[derive(Default)]
+struct CpuTotals {
+    cpu_us: u64,
+    peak: Option<f64>,
+    role: Option<ThreadRole>,
+    th: Option<u64>,
+}
+
+fn summarize_cpu<'a>(samples: impl Iterator<Item = &'a ThreadCpuLine>, out: &mut String) {
+    let mut threads = BTreeMap::<u64, CpuTotals>::new();
+    let mut intervals = 0;
+    let mut peak_intervals = 0;
+    let mut elapsed = 0_u64;
+    for sample in samples.filter(|s| s.d > 0) {
+        intervals += 1;
+        elapsed = elapsed.saturating_add(sample.d);
+        let rate_eligible = sample.d >= MIN_PEAK_WINDOW_US;
+        if rate_eligible {
+            peak_intervals += 1;
+        }
+        for thread in &sample.threads {
+            let row = threads.entry(thread.i).or_default();
+            row.cpu_us = row.cpu_us.saturating_add(thread.cpu_us);
+            if rate_eligible {
+                let rate = 100.0 * thread.cpu_us as f64 / sample.d as f64;
+                row.peak = Some(row.peak.unwrap_or_default().max(rate));
+            }
+            row.role = thread.role.or(row.role);
+            row.th = thread.th.or(row.th);
+        }
+    }
+    if intervals == 0 {
+        let _ = writeln!(out, "  no CPU sampling coverage");
+        return;
+    }
+    let _ = writeln!(out, "  {intervals} sampled interval(s), {} measured wall time", ms(elapsed));
+    let _ = writeln!(out, "  peak = thread CPU / interval wall time; {peak_intervals} interval(s) at least {} long qualify", ms(MIN_PEAK_WINDOW_US));
+    if threads.is_empty() {
+        let _ = writeln!(out, "  no observed CPU delta for matched threads");
+    }
+    let mut hottest: Vec<_> = threads.into_iter().collect();
+    hottest.sort_by_key(|(id, row)| (std::cmp::Reverse(row.cpu_us), *id));
+    for (id, row) in hottest.iter().take(10) {
+        let _ = write!(out, "  thread #{id}: {} CPU", ms(row.cpu_us));
+        match row.peak {
+            Some(rate) => { let _ = write!(out, ", peak {rate:.1}% of one core"); }
+            None => { let _ = write!(out, ", peak unavailable"); }
+        }
+        if let Some(role) = row.role {
+            let _ = write!(out, ", role={role:?}");
+        }
+        if let Some(th) = row.th {
+            let _ = write!(out, ", th={th}");
+        }
+        let _ = writeln!(out);
+    }
+}
+
 fn summarize_report(name: &str, report: &Report, out: &mut String) {
     let spans = &report.spans;
     let _ = writeln!(out, "== {name}");
@@ -290,6 +354,21 @@ fn summarize_report(name: &str, report: &Report, out: &mut String) {
         let reloads = steps.iter().filter(|s| attr(s, "reloaded") > 0).count();
         let _ = writeln!(out, "  {reloads} of {} steps left the loaded listing and reloaded it", steps.len());
         let _ = writeln!(out, "  of which the target ran: {}", Stat::of(named(spans, "app.target_run").map(|s| s.d)).line());
+    }
+
+    let _ = writeln!(out, "\n-- native Joybug process CPU: hottest threads");
+    summarize_cpu(report.thread_cpu.iter(), out);
+    // A response completed the protocol request; it does not establish that
+    // the response was an Ack or that this (let alone every) session stopped.
+    let termination = spans.iter()
+        .filter(|s| matches!(s.n.as_str(), "server.request" | "client.request")
+            && s.req == "TerminateProcess" && attr(s, "resp_bytes") != 0)
+        .map(|s| s.t.saturating_add(s.d))
+        .max();
+    if let Some(end) = termination {
+        let _ = writeln!(out, "\n-- native Joybug process CPU after the last recorded termination request completed (TerminateProcess)");
+        let _ = writeln!(out, "  whole intervals only; this does not establish that all sessions stopped");
+        summarize_cpu(report.thread_cpu.iter().filter(|s| s.t >= end), out);
     }
 
     // --- every span -------------------------------------------------------
@@ -634,12 +713,43 @@ mod tests {
 
         let report = summarize(dir).unwrap();
         assert!(report.contains("5 spans"), "{report}");
+        assert!(report.contains("no CPU sampling coverage"), "{report}");
         assert!(report.contains("(1 hit the wait timeout)"), "{report}");
         assert!(report.contains("patches_updated 1"), "{report}");
         assert!(report.contains("file open, as the view saw it:        n=1"), "{report}");
         assert!(report.contains("2 dropped"), "{report}");
         assert!(report.contains("ntdll.dll"), "{report}");
         assert!(report.contains("p50=  40.00ms"), "{report}");
+    }
+
+    #[test]
+    fn termination_report_excludes_straddling_windows_and_ranks_measured_cpu() {
+        let dir = TempDir::new("joybug-telemetry-test");
+        let path = dir.0.join("cpu.ndjson");
+        fs::write(&path, r#"{"kind":"span","n":"client.request","req":"TerminateProcess","t":10,"d":90,"a":{"resp_bytes":4}}
+{"kind":"span","n":"server.request","req":"TerminateProcess","t":5,"d":10,"a":{"resp_bytes":4}}
+{"kind":"span","n":"client.request","req":"TerminateProcess","t":9000000,"d":10}
+{"kind":"thread_cpu","t":50,"d":51,"threads":[{"i":9,"cpu_us":40}]}
+{"kind":"thread_cpu","t":110,"d":2000000,"threads":[{"i":1,"cpu_us":1000000,"role":"session","th":7},{"i":2,"cpu_us":1900000}]}
+{"kind":"thread_cpu","t":2000110,"d":1000000,"threads":[{"i":1,"cpu_us":800000}]}
+{"kind":"thread_cpu","t":3000110,"d":1000,"threads":[{"i":1,"cpu_us":10000},{"i":3,"cpu_us":10000}]}
+"#).unwrap();
+        let report = summarize(&path).unwrap();
+        let (_, post) = report.split_once("after the last recorded termination request completed").unwrap();
+        assert!(post.contains("3 sampled interval(s), 3001.00ms measured wall time"), "{post}");
+        assert!(post.contains("2 interval(s) at least 1000.00ms long qualify"), "{post}");
+        let hot = post.find("thread #2: 1900.00ms CPU, peak 95.0% of one core").unwrap();
+        let next = post.find("thread #1: 1810.00ms CPU, peak 80.0% of one core, role=Session, th=7").unwrap();
+        assert!(post.contains("thread #3: 10.00ms CPU, peak unavailable"), "{post}");
+        assert!(hot < next && !post.contains("thread #9:"), "{post}");
+    }
+
+    #[test]
+    fn an_idle_cpu_interval_is_coverage() {
+        let mut out = String::new();
+        let interval = ThreadCpuLine { t: 1, d: 1000, threads: vec![] };
+        summarize_cpu(std::iter::once(&interval), &mut out);
+        assert!(out.contains("1 sampled interval(s)") && out.contains("no observed CPU delta for matched threads"));
     }
 
     #[test]

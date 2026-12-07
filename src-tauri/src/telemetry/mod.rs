@@ -15,6 +15,7 @@
 pub(crate) mod anonymize;
 pub mod collector;
 mod sender;
+mod thread_cpu;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -89,14 +90,44 @@ pub(crate) fn endpoint_url(address: &str) -> Option<String> {
 enum Pending {
     Ui(UiRecord),
     Settings(SettingsLine),
+    Cpu { epoch: u64, line: anonymize::ThreadCpuLine },
+}
+
+#[derive(Default)]
+struct Recording {
+    current: Config,
+    epoch: u64,
+    draining: Option<(Config, Instant)>,
+    closing: bool,
+}
+
+impl Recording {
+    fn set(&mut self, config: Config) -> bool {
+        if self.current == config { return false; }
+        let previous = std::mem::replace(&mut self.current, config);
+        self.draining = (!self.current.active() && previous.active())
+            .then(|| (previous, Instant::now() + DRAIN_GRACE));
+        self.epoch += 1;
+        true
+    }
+
+    fn delivery(&self) -> (&Config, u64) {
+        if let Some((dest, until)) = &self.draining {
+            if self.closing || Instant::now() < *until { return (dest, self.epoch - 1); }
+        }
+        (&self.current, self.epoch)
+    }
+}
+
+struct Workers {
+    sender: std::thread::JoinHandle<()>,
+    cpu: Option<std::thread::JoinHandle<()>>,
 }
 
 struct Shared {
     /// The recorder's sink; installed in core only while a switch is on.
     tx: SyncSender<PerfRecord>,
-    config: Mutex<Config>,
-    /// The last active config and until when it still applies (see `DRAIN_GRACE`).
-    draining: Mutex<Option<(Config, Instant)>>,
+    config: Mutex<Recording>,
     anonymizer: Mutex<Anonymizer>,
     pending: Mutex<Vec<Pending>>,
     sent_records: AtomicU64,
@@ -109,7 +140,7 @@ struct Shared {
     file: Mutex<Option<PathBuf>>,
     /// A single deadline for best-effort HTTP on exit. Local writes have no deadline.
     shutdown_deadline: tokio::sync::watch::Sender<Option<Instant>>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: Mutex<Option<Workers>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -125,8 +156,7 @@ pub fn init(app: AppHandle, settings: &DebugSettings) {
     let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_CAPACITY);
     let shared = SHARED.get_or_init(|| Shared {
         tx,
-        config: Mutex::new(Config::default()),
-        draining: Mutex::new(None),
+        config: Mutex::new(Recording::default()),
         anonymizer: Mutex::new(Anonymizer::new()),
         pending: Mutex::new(Vec::new()),
         sent_records: AtomicU64::new(0),
@@ -139,11 +169,12 @@ pub fn init(app: AppHandle, settings: &DebugSettings) {
         shutdown_deadline: tokio::sync::watch::Sender::new(None),
         worker: Mutex::new(None),
     });
+    thread_cpu::register(anonymize::ThreadRole::Main);
     let worker = std::thread::Builder::new()
         .name("telemetry".into())
         .spawn(move || sender::run(shared, rx, app))
         .expect("spawn telemetry worker");
-    *shared.worker.lock().unwrap() = Some(worker);
+    *shared.worker.lock().unwrap() = Some(Workers { sender: worker, cpu: None });
     apply_settings(settings);
 }
 
@@ -151,19 +182,20 @@ pub fn init(app: AppHandle, settings: &DebugSettings) {
 /// the settings that shape the measured paths on record.
 pub fn apply_settings(settings: &DebugSettings) {
     let Some(shared) = SHARED.get() else { return };
-    let worker = shared.worker.lock().unwrap();
-    let Some(worker) = worker.as_ref() else { return };
+    let mut worker = shared.worker.lock().unwrap();
+    let Some(worker) = worker.as_mut() else { return };
     let config = Config::from_settings(settings);
     let active = config.active();
-    {
-        let mut current = shared.config.lock().unwrap();
-        if current.active() && !active {
-            *shared.draining.lock().unwrap() = Some((current.clone(), Instant::now() + DRAIN_GRACE));
+    if shared.config.lock().unwrap().set(config) {
+        if let Some(cpu) = &worker.cpu {
+            cpu.thread().unpark();
+        } else if active {
+            worker.cpu = Some(std::thread::Builder::new().name("telemetry-cpu".into())
+                .spawn(move || thread_cpu::run(shared)).expect("spawn CPU sampler"));
         }
-        *current = config;
     }
     perf::set_sink(active.then(|| shared.tx.clone()));
-    worker.thread().unpark();
+    worker.sender.thread().unpark();
     if active {
         push_pending(shared, Pending::Settings(SettingsLine {
             t: perf::now_us(),
@@ -186,14 +218,7 @@ impl Shared {
     /// Where a report goes right now: the configured destinations, or for a
     /// moment after switching off, the ones that were configured.
     fn delivery(&self) -> Config {
-        let config = self.config.lock().unwrap().clone();
-        if config.active() {
-            return config;
-        }
-        match &*self.draining.lock().unwrap() {
-            Some((previous, until)) if Instant::now() < *until => previous.clone(),
-            _ => config,
-        }
+        self.config.lock().unwrap().delivery().0.clone()
     }
 }
 
@@ -210,6 +235,7 @@ fn push_pending(shared: &Shared, item: Pending) {
 /// The debug-loop thread calls this once; it lives exactly as long as its run.
 pub fn bind_session(session_id: &str) {
     if let Some(shared) = SHARED.get() {
+        thread_cpu::register(anonymize::ThreadRole::Session);
         shared.anonymizer.lock().unwrap().bind_thread(perf::thread_no(), Some(session_id));
     }
 }
@@ -266,7 +292,7 @@ pub struct TelemetryStatus {
 
 pub fn status() -> TelemetryStatus {
     let Some(shared) = SHARED.get() else { return TelemetryStatus::default() };
-    let config = shared.config.lock().unwrap().clone();
+    let config = shared.config.lock().unwrap().current.clone();
     TelemetryStatus {
         active: config.active(),
         connected: config.url.as_deref().and_then(|url| shared.connected_to(url)),
@@ -293,11 +319,20 @@ pub(crate) fn shutdown() {
     perf::set_sink(None);
     // Keep the destination stable even if a switch-off's drain grace expires
     // while a previous POST is in flight.
-    let destination = shared.delivery();
-    *shared.config.lock().unwrap() = destination;
+    {
+        let mut config = shared.config.lock().unwrap();
+        if !config.delivery().0.active() { config.draining = None; }
+        config.closing = true;
+    }
+    if let Some(cpu) = worker.cpu {
+        cpu.thread().unpark();
+        if cpu.join().is_err() {
+            tracing::error!("CPU sampler panicked before shutdown completed");
+        }
+    }
     shared.shutdown_deadline.send_replace(Some(Instant::now() + Duration::from_secs(2)));
-    worker.thread().unpark();
-    if worker.join().is_err() {
+    worker.sender.thread().unpark();
+    if worker.sender.join().is_err() {
         tracing::error!("telemetry worker panicked before shutdown completed");
     }
 }

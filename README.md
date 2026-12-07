@@ -178,6 +178,15 @@ other module — including the program you are debugging — appears as a random
 changes on every run. It never contains paths, addresses, symbol names, command lines, register
 or memory contents.
 
+To diagnose CPU use after **Stop**, leave Joybug open for at least two sampling intervals
+  (about five seconds), then close it and run `--telemetry-summarize` on the recording. On
+  Windows and Linux the report ranks native Joybug threads by measured CPU time, including
+  a section for whole intervals after the last recorded `TerminateProcess` reply. Peak usage
+  is relative to one core. Known roles and span thread numbers help identify work; unknown
+  threads have run-local numbers only. Sampling does not collect call stacks, WebView child
+  processes, or the debuggee. Threads that start and exit between samples can be missed.
+  Use a collector from this build or newer for the new `thread_cpu` records.
+
 The same page has two diagnostic switches, *Disassemble without symbols* and *Naive
 disassembly*, which trade detail for speed so you can see for yourself whether symbols or
 function analysis are what slows a listing down.

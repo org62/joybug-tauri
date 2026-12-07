@@ -4,7 +4,7 @@ import { browser } from "@wdio/globals";
 import type { AddressInfo } from "net";
 import { test, expect } from "../helpers/test-fixtures";
 import { createAndStartSession, cleanupSession, invoke } from "../helpers/session-helpers";
-import { waitForPaused, waitForDisassemblyLoaded, configureMinimalStopSettings, getPcAddress } from "../helpers/wait-helpers";
+import { waitForPaused, waitForStopped, waitForDisassemblyLoaded, configureMinimalStopSettings, getPcAddress } from "../helpers/wait-helpers";
 import { ASM_PANEL } from "../helpers/selectors";
 import { IS_WINDOWS, SYSTEM_MODULE_FILE } from "../helpers/launch-commands";
 
@@ -122,6 +122,39 @@ test.describe("Telemetry", () => {
     } finally {
       await collector.close();
       await browser.reloadSession();
+    }
+  });
+
+  test("keeps sampling native CPU after the local session stops", async ({ tauriPage: page }) => {
+    const collector = await startCollector();
+    try {
+      await configureMinimalStopSettings(page, { telemetry_record_to_file: true });
+      const sessionId = await createAndStartSession(page, "CPU after stop");
+      try {
+        await waitForPaused(page, sessionId);
+        const consentUs = Date.now() * 1000;
+        await configureMinimalStopSettings(page, {
+          telemetry_record_to_file: true, telemetry_enabled: true, telemetry_endpoint: collector.address,
+        });
+        await invoke(page, "stop_debug_session", { sessionId });
+        await waitForStopped(page, sessionId);
+        // Both clocks are on this host. Round past the last status read so
+        // even an interval straddling the stop cannot satisfy this assertion.
+        const afterStopUs = (Date.now() + 1) * 1000;
+        await expect(async () => {
+          // Poll the collector, not the app: sampling needs no further command.
+          const sample = collector.lines().find(l => l.kind === "thread_cpu" && l.t >= afterStopUs);
+          expect(sample, "a complete CPU sampling window after stop").toBeTruthy();
+          expect(sample.d).toBeGreaterThan(0);
+          expect(Array.isArray(sample.threads)).toBe(true); // An idle window may have no deltas.
+        }).toPass({ timeout: 20_000, intervals: [100, 250] });
+        expect(collector.lines().filter(l => l.kind === "thread_cpu").every(l => l.t >= consentUs)).toBe(true);
+      } finally {
+        await cleanupSession(page, sessionId);
+      }
+    } finally {
+      await configureMinimalStopSettings(page);
+      await collector.close();
     }
   });
 

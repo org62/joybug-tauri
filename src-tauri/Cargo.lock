@@ -2362,6 +2362,7 @@ dependencies = [
  "flate2",
  "fs4",
  "joybug-core",
+ "libc",
  "md-5",
  "reqwest",
  "semver",

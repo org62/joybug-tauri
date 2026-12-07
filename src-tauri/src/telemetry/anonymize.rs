@@ -22,13 +22,13 @@ use sha2::{Digest, Sha256};
 
 use joybug_core::perf::PerfRecord;
 
-pub const WIRE_VERSION: u32 = 1;
+pub const WIRE_VERSION: u32 = 2;
 
 /// What the app's spans measure. Bump it with every change to the
 /// instrumentation (a new span, a new attribute), so a recording says whether
 /// the client already has it. The frontend has its own (`UI_INSTRUMENTATION`
 /// in `src/lib/perf.ts`): in a dev build the UI is served live and can be newer.
-pub const INSTRUMENTATION: u32 = 3;
+pub const INSTRUMENTATION: u32 = 4;
 
 /// Core's attribute naming the module a span was about (see `perf::path_key`).
 /// Translated to `module` (a table index) or dropped; never forwarded.
@@ -43,6 +43,7 @@ pub enum Line {
     Settings(SettingsLine),
     Module(ModuleLine),
     Span(SpanLine),
+    ThreadCpu(ThreadCpuLine),
     /// Spans lost because the recorder's queue was full.
     Dropped { t: u64, count: u64 },
 }
@@ -92,6 +93,32 @@ pub struct ModuleLine {
     pub system: bool,
     pub size: u64,
 }
+
+/// CPU consumed between two observations of Joybug's native threads. An empty
+/// list is a measured interval with no positive deltas, not a missing sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadCpuLine {
+    pub t: u64,
+    pub d: u64,
+    pub threads: Vec<ThreadCpu>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadCpu {
+    /// Run-local sampling index. Never an OS thread ID.
+    pub i: u64,
+    pub cpu_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<ThreadRole>,
+    /// Existing span thread number, when Joybug registered the thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub th: Option<u64>,
+}
+
+/// Only roles assigned by the app; never serialize an OS thread description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadRole { Main, Session, Telemetry, CpuSampler }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpanLine {
