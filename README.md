@@ -117,7 +117,7 @@ npm run tauri dev      # or: npm run tauri build
 - **`LIBCLANG_PATH` must point at the libclang matching your host architecture** — the core's `build.rs` panics outright without it, and an ARM64 libclang on an x64 host fails with "invalid DLL".
 - Build from an MSVC developer shell (`Launch-VsDevShell.ps1 -Arch amd64 -HostArch amd64 -SkipAutomaticLocation` for x64, `-Arch arm64` for ARM64, or `vcvars64.bat`). This also exposes Visual Studio's bundled Ninja on `PATH`; without it Unicorn fails with `CMAKE_MAKE_PROGRAM is not set`.
 - **On ARM64:** Keystone's bundled CMakeLists requires CMake < 4, which modern Visual Studio no longer ships. Install one alongside (`pip install cmake==3.31.6`), put it first on `PATH`, and set `CMAKE_GENERATOR=Ninja`.
-- A Unicorn fork, a pelite fork, and the upstream Kuna decompiler are pulled from GitHub rather than crates.io, so the build needs network access.
+- Joybug core includes the pinned Unicorn source and its bulk memory-release fix. The pelite fork and upstream Kuna decompiler are still pulled from GitHub on a cold build.
 
 The decompiler uses **unmodified upstream Kuna**, pinned by revision in `external/joybug-core/Cargo.toml`; no local Kuna checkout or Cargo patch overrides are needed. When updating that revision, run `cargo run --example update_kuna_specs` from `external/joybug-core` to regenerate the embedded processor specifications.
 
