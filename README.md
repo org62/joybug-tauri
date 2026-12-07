@@ -180,6 +180,17 @@ other module — including the program you are debugging — appears as a random
 changes on every run. The collector receives no paths, addresses, symbol names, command lines,
 registers or memory contents.
 
+To compare live emulation limits, enable recording, run the same target from the same starting
+state and in the same mode with each limit, then summarize the recording. Under **live emulation
+runs**, compare setup, the latest execution checkpoint, and cleanup for each numbered invocation.
+Only trace mode enforces the requested instruction limit. Its row count is not a count of
+retired guest instructions. Compare whole page-load time with time inside native mapping
+calls, and match the run's `th` to sampled native CPU. Engine cleanup is separate from the
+enclosing server request (which may still be formatting the result). A missing completion
+is not proof of a hang. `TerminateProcess` intervals share the time axis but are not
+attributed to individual runs. No guest code, disassembly or instruction addresses are
+stored in emulator telemetry, locally or at the collector.
+
 To diagnose CPU use after **Stop**, leave Joybug open for at least two sampling intervals
   (about five seconds), then close it and run `--telemetry-summarize` on the recording. On
   Windows and Linux the report ranks native Joybug threads by measured CPU time, including

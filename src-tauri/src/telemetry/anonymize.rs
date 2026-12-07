@@ -28,7 +28,7 @@ pub const WIRE_VERSION: u32 = 2;
 /// instrumentation (a new span, a new attribute), so a recording says whether
 /// the client already has it. The frontend has its own (`UI_INSTRUMENTATION`
 /// in `src/lib/perf.ts`): in a dev build the UI is served live and can be newer.
-pub const INSTRUMENTATION: u32 = 5;
+pub const INSTRUMENTATION: u32 = 6;
 
 /// Core's attribute naming the module a span was about (see `perf::path_key`).
 /// Translated to `module` (a table index) or dropped; never forwarded.
@@ -306,29 +306,47 @@ impl Anonymizer {
         &self.module_lines
     }
 
+    /// Emulator traces contain guest code. Only fixed aggregate measurements
+    /// cross this boundary, identically for disk and network. Never forward
+    /// a PC, trace row, operand, symbol, error string, or module identifier.
+    fn emulator_attrs(name: &str) -> Option<&'static [&'static str]> {
+        Some(match name {
+            "emu.start" => &["run", "limit", "mode"],
+            "emu.setup" => &["run", "context_us", "pages"],
+            "emu.setup_error" => &["run", "context_us"],
+            "emu.preload" | "emu.hooks" | "emu.teardown" => &["run"],
+            "emu.progress" => &["run", "seq", "slices", "loop_exit", "trace_rows", "faults", "maps", "pages",
+                "page_load_us", "map_us", "map_max_us", "exec_us", "final"],
+            "emu.teardown_start" => &["run", "pages", "outcome"],
+            _ => return None,
+        })
+    }
+
     /// A span from the in-process recorder (core's and the app's own).
-    pub fn core_span(&self, record: PerfRecord) -> PendingSpan {
+    pub fn core_span(&self, record: PerfRecord) -> Option<PendingSpan> {
+        let emulator = if record.name.starts_with("emu.") { Some(Self::emulator_attrs(record.name)?) } else { None };
         let mut module_key = None;
         let mut a = BTreeMap::new();
         for (key, value) in record.attrs {
+            if emulator.is_some_and(|allowed| !allowed.contains(&key)) { continue; }
             if key == MODULE_KEY_ATTR {
                 module_key = Some(value);
             } else {
                 a.insert(key.to_string(), value);
             }
         }
-        PendingSpan {
+        Some(PendingSpan {
             line: SpanLine {
                 t: record.start_us,
                 d: record.dur_us,
                 n: record.name.to_string(),
-                req: record.request.to_string(),
+                req: if emulator.is_some() && record.request != "EmulateInstructions" { String::new() } else { record.request.to_string() },
                 th: record.thread,
                 s: self.threads.get(&record.thread).cloned(),
                 a,
             },
             module_key,
-        }
+        })
     }
 
     /// Resolve a pending span's module against the table as it stands now. A
@@ -416,13 +434,13 @@ mod tests {
         };
 
         // Not in the table: the key is dropped, not forwarded.
-        let line = anon.finish(anon.core_span(record()));
+        let line = anon.finish(anon.core_span(record()).unwrap());
         assert_eq!(line.a.keys().collect::<Vec<_>>(), vec!["instructions"]);
         assert!(!json(&line).contains(&key.to_string()));
 
         anon.module(r"C:\Windows\System32\ntdll.dll", 0, true);
         let index = anon.module(SECRET_PATH, 0, false).i;
-        let line = anon.finish(anon.core_span(record()));
+        let line = anon.finish(anon.core_span(record()).unwrap());
         assert_eq!(line.a.get("module"), Some(&(index as u64)));
         assert!(!line.a.contains_key("module_key"));
     }
@@ -434,9 +452,25 @@ mod tests {
         let token = anon.session_token(SECRET_ID);
         assert!(!token.contains(&SECRET_ID[..8]));
         let record = PerfRecord { name: "app.command", request: "", start_us: 0, dur_us: 0, thread: 7, attrs: vec![] };
-        assert_eq!(anon.core_span(record.clone()).line.s, Some(token));
+        assert_eq!(anon.core_span(record.clone()).unwrap().line.s, Some(token));
         anon.bind_thread(7, None);
-        assert_eq!(anon.core_span(record).line.s, None);
+        assert_eq!(anon.core_span(record).unwrap().line.s, None);
+    }
+
+    #[test]
+    fn emulator_records_cannot_smuggle_guest_code_or_addresses() {
+        let mut anon = Anonymizer::new();
+        anon.module(SECRET_PATH, 4096, false);
+        let record = |name| PerfRecord {
+            name, request: "mov eax, [private_symbol]", start_us: 10, dur_us: 0, thread: 1,
+            attrs: vec![("run", 1), ("trace_rows", 20), ("pc", 0x7ff600001000),
+                ("opcode", 0x4889), ("memory_word", 0x90909090), ("private_symbol", 1),
+                ("module_key", joybug_core::perf::path_key(SECRET_PATH))],
+        };
+        assert!(anon.core_span(record("emu.mov_eax_private_symbol")).is_none());
+        let line = anon.finish(anon.core_span(record("emu.progress")).unwrap());
+        assert!(line.req.is_empty());
+        assert_eq!(line.a, BTreeMap::from([("run".into(), 1), ("trace_rows".into(), 20)]));
     }
 
     #[test]

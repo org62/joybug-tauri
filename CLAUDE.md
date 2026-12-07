@@ -222,6 +222,13 @@ With neither destination active no recorder sink is installed and a span costs o
   Only Joybug RVAs and external-frame markers persist. The summarizer, not the sampler,
   resolves them offline against the byte-identical executable and matching debug symbols.
 
+- **Live emulator diagnostics**: `emu.*` spans correlate by an app-local sequence, not target
+  identity. Record the requested mode/limit before setup, cumulative progress at native
+  execution boundaries, and entry into destruction before dropping Unicorn. A missing terminal
+  span is not a zero duration. `Anonymizer::emulator_attrs` restricts both destinations to
+  aggregate counters and timings; never put a guest trace, opcode, PC, operand or error text
+  in these records.
+
 - **One recorder, one clock.** Spans go through `joybug_core::perf` (`perf::span("name")`,
   `.attr(key, number)`), from the app (`app.*`), the embedded debug server and the symbol
   workers (core: `server.request`, `client.request`, `disasm.*`, `symbols.*`), and the frontend

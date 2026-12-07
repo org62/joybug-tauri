@@ -30,7 +30,7 @@ struct Reading {
     cpu_us: u64,
 }
 
-struct Tag { since: Instant, role: ThreadRole, th: u64 }
+struct Tag { since: Instant, role: Option<ThreadRole>, th: u64 }
 static TAGS: LazyLock<Mutex<HashMap<u64, Tag>>> = LazyLock::new(Mutex::default);
 
 struct Registration(u64);
@@ -40,14 +40,30 @@ impl Drop for Registration {
 thread_local! { static REGISTERED: OnceCell<Registration> = const { OnceCell::new() }; }
 
 pub(super) fn register(role: ThreadRole) {
+    register_thread(Some(role));
+}
+
+pub(super) fn register_worker() {
+    register_thread(None);
+}
+
+fn register_thread(role: Option<ThreadRole>) {
     REGISTERED.with(|slot| {
-        slot.get_or_init(|| {
+        if let Some(registration) = slot.get() {
+            // An already-named thread keeps its role when it does worker work.
+            // Conversely, a worker may acquire a named role later.
+            if role.is_some() {
+                if let Some(tag) = TAGS.lock().unwrap().get_mut(&registration.0) {
+                    tag.role = tag.role.or(role);
+                }
+            }
+        } else {
             let tid = platform::current_tid();
             if tid != 0 {
                 TAGS.lock().unwrap().insert(tid, Tag { since: Instant::now(), role, th: perf::thread_no() });
             }
-            Registration(tid)
-        });
+            let _ = slot.set(Registration(tid));
+        }
     });
 }
 
@@ -181,7 +197,7 @@ impl Sampler {
                 // A registration newer than the snapshot could belong to a reused TID.
                 let tag = tags.get(&reading.tid).filter(|tag| tag.since <= now);
                 threads.push(ThreadCpu { i: counter.index, cpu_us: reading.cpu_us - old,
-                    role: tag.map(|t| t.role), th: tag.map(|t| t.th) });
+                    role: tag.and_then(|t| t.role), th: tag.map(|t| t.th) });
             }
         }
         drop(tags);

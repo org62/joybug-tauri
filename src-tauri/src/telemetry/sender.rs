@@ -96,7 +96,7 @@ pub(super) fn run(shared: &'static Shared, rx: Receiver<PerfRecord>, app: AppHan
         if shared.shutdown_deadline.borrow().is_some() {
             // The sink is detached: producers cannot extend this drain.
             let anonymizer = shared.anonymizer.lock().unwrap();
-            spans.extend(rx.try_iter().map(|record| anonymizer.core_span(record)));
+            spans.extend(rx.try_iter().filter_map(|record| anonymizer.core_span(record)));
             drop(anonymizer);
             flush(shared, &app, &run, &mut file, &mut described, spans);
             return;
@@ -125,11 +125,11 @@ pub(super) fn run(shared: &'static Shared, rx: Receiver<PerfRecord>, app: AppHan
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(record) => {
-                spans.push(shared.anonymizer.lock().unwrap().core_span(record));
+                spans.extend(shared.anonymizer.lock().unwrap().core_span(record));
                 // Take what else is already queued before looking at the clock.
                 while spans.len() < FLUSH_LINES {
                     match rx.try_recv() {
-                        Ok(record) => spans.push(shared.anonymizer.lock().unwrap().core_span(record)),
+                        Ok(record) => spans.extend(shared.anonymizer.lock().unwrap().core_span(record)),
                         Err(_) => break,
                     }
                 }

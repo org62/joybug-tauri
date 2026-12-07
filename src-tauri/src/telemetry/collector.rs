@@ -324,6 +324,123 @@ fn summarize_cpu<'a>(samples: impl Iterator<Item = &'a ThreadCpuLine>, out: &mut
     }
 }
 
+#[derive(Default)]
+struct EmulationRun<'a> {
+    start: Option<&'a SpanLine>,
+    setup: Option<&'a SpanLine>,
+    setup_error: Option<&'a SpanLine>,
+    preload: Option<&'a SpanLine>,
+    hooks: Option<&'a SpanLine>,
+    progress: Option<&'a SpanLine>,
+    teardown_start: Option<&'a SpanLine>,
+    teardown: Option<&'a SpanLine>,
+}
+
+/// These are observations, not a reconstruction from elapsed wall time: a
+/// missing final checkpoint or teardown may just be a dropped record.
+fn summarize_emulation(spans: &[SpanLine], out: &mut String) {
+    let mut runs = BTreeMap::<u64, EmulationRun>::new();
+    for span in spans.iter().filter(|s| s.n.starts_with("emu.")) {
+        let Some(&id) = span.a.get("run") else { continue };
+        let slot = match span.n.as_str() {
+            "emu.start" => &mut runs.entry(id).or_default().start,
+            "emu.setup" => &mut runs.entry(id).or_default().setup,
+            "emu.preload" => &mut runs.entry(id).or_default().preload,
+            "emu.hooks" => &mut runs.entry(id).or_default().hooks,
+            "emu.progress" => &mut runs.entry(id).or_default().progress,
+            "emu.teardown_start" => &mut runs.entry(id).or_default().teardown_start,
+            "emu.teardown" => &mut runs.entry(id).or_default().teardown,
+            "emu.setup_error" => &mut runs.entry(id).or_default().setup_error,
+            _ => continue,
+        };
+        // File order is not event order. The final snapshot wins over any
+        // periodic snapshot (including one with the same timestamp).
+        let order = |s: &SpanLine| (s.a.get("final") == Some(&1), attr(s, "seq"), s.t);
+        if slot.is_none_or(|previous| order(span) > order(previous)) {
+            *slot = Some(span);
+        }
+    }
+
+    if runs.is_empty() { return; }
+    let origin = spans.iter().map(|s| s.t).min().unwrap();
+    // A server lane handles one request at a time. Only show a response whose
+    // recorded span encloses this engine on that same anonymous thread.
+    let requests: BTreeMap<_, _> = named(spans, "server.request")
+        .filter(|s| s.req == "EmulateInstructions" && s.th != 0 && attr(s, "resp_bytes") != 0)
+        .map(|s| ((s.th, s.t), s.t.saturating_add(s.d))).collect();
+    out.push_str("\n-- live emulation runs (? = not recorded; times relative to first recorded span)\n");
+    let stops = named(spans, "server.request").filter(|s| s.req == "TerminateProcess");
+    let mut stops: Vec<_> = stops.map(|s| (s.t, s.d)).collect();
+    if !stops.is_empty() {
+        stops.sort_unstable();
+        let recent = &stops[stops.len().saturating_sub(8)..];
+        let _ = write!(out, "  server TerminateProcess requests (last {} of {}; not attributed to runs):", recent.len(), stops.len());
+        for &(t, duration) in recent {
+            let _ = write!(out, " {}..{}", ms(t - origin), ms((t - origin).saturating_add(duration)));
+        }
+        out.push('\n');
+    }
+    for (id, run) in runs {
+        let field = |span: Option<&SpanLine>, key: &str| span.and_then(|s| s.a.get(key).copied());
+        let number = |value: Option<u64>| value.map_or_else(|| "?".into(), |n| n.to_string());
+        let time = |value: Option<u64>| value.map_or_else(|| "?".into(), ms);
+        let mode = match field(run.start, "mode") {
+            Some(0) => "basic", Some(1) => "trace", Some(2) => "block", Some(3) => "module", Some(4) => "syscall", _ => "?",
+        };
+        let outcome = match field(run.teardown_start, "outcome") {
+            _ if run.setup_error.is_some() => "setup error",
+            Some(0) => "returned", Some(1) => "cancelled", Some(2) => "error", _ => "?",
+        };
+        let p = |key: &str| field(run.progress, key);
+        let state = if run.setup_error.is_some() {
+            "setup failed"
+        } else if run.teardown.is_some() {
+            "engine destroyed"
+        } else if run.teardown_start.is_some() {
+            "incomplete: last observed teardown start"
+        } else if p("slices").is_some_and(|s| s > 0) {
+            "incomplete: observed native execution"
+        } else if run.progress.is_some() {
+            "incomplete: counters without observed native execution"
+        } else if run.hooks.is_some() {
+            "incomplete: last observed hook installation"
+        } else if run.preload.is_some() {
+            "incomplete: last observed preload"
+        } else if run.setup.is_some() {
+            "incomplete: last observed setup completion"
+        } else {
+            "incomplete: last observed run start"
+        };
+        let events = [run.start, run.setup, run.setup_error, run.preload, run.hooks, run.progress, run.teardown_start, run.teardown];
+        let last = events.iter().flatten().map(|s| s.t.saturating_add(s.d)).max();
+        let th = events.into_iter().flatten().map(|s| s.th).find(|&t| t != 0);
+        let server_end = run.start.zip(th).and_then(|(start, th)| {
+            requests.range((th, 0)..=(th, start.t)).next_back().map(|(_, &end)| end)
+                .filter(|&end| last.is_some_and(|last| end >= last))
+        });
+        let exit_at = run.progress.filter(|s| s.a.contains_key("loop_exit")).map(|s| s.t - origin);
+        let _ = writeln!(out, "  run #{id} mode={mode} requested_limit={} engine_outcome={outcome} ({state}) th={} start={} loop_exit_at={} teardown_start={} last_seen={} enclosing_server_end={}",
+            number(field(run.start, "limit")), number(th), time(run.start.map(|s| s.t - origin)), time(exit_at),
+            time(run.teardown_start.map(|s| s.t - origin)), time(last.map(|t| t - origin)), time(server_end.map(|t| t - origin)));
+        let checkpoint = match p("final") { Some(1) => "final", Some(0) => "periodic", _ => "?" };
+        let _ = write!(out, "    setup={} context={} initial_pages={} preload={} hooks={} checkpoint={checkpoint}",
+            time(run.setup.or(run.setup_error).map(|s| s.d)), time(field(run.setup.or(run.setup_error), "context_us")), number(field(run.setup, "pages")),
+            time(run.preload.map(|s| s.d)), time(run.hooks.map(|s| s.d)));
+        if mode == "trace" || p("trace_rows").is_some() {
+            let _ = write!(out, " trace_rows={}", number(p("trace_rows")));
+        }
+        let exit = match p("loop_exit") {
+            Some(0) => "instruction_limit", Some(1) => "time_budget", Some(2) => "stalled",
+            Some(3) => "unmapped", Some(4) => "error", Some(5) => "condition", Some(6) => "module_transition",
+            Some(7) => "block_end", Some(8) => "syscall", Some(9) => "stopped", Some(10) => "exit_address",
+            Some(11) => "import", Some(12) => "returned_to_caller", Some(13) => "cancelled", _ => "?",
+        };
+        let _ = writeln!(out, " faults={} maps={} pages={} demand_load={} map_time={} map_max={} slices={} completed_slices_time={} loop_exit={exit} teardown_pages={} cleanup={}",
+            number(p("faults")), number(p("maps")), number(p("pages")), time(p("page_load_us")), time(p("map_us")),
+            time(p("map_max_us")), number(p("slices")), time(p("exec_us")), number(field(run.teardown_start, "pages")), time(run.teardown.map(|s| s.d)));
+    }
+}
+
 fn summarize_report(name: &str, report: &Report, out: &mut String) {
     let spans = &report.spans;
     let _ = writeln!(out, "== {name}");
@@ -368,6 +485,7 @@ fn summarize_report(name: &str, report: &Report, out: &mut String) {
         let _ = writeln!(out, "  {reloads} of {} steps left the loaded listing and reloaded it", steps.len());
         let _ = writeln!(out, "  of which the target ran: {}", Stat::of(named(spans, "app.target_run").map(|s| s.d)).line());
     }
+    summarize_emulation(spans, out);
 
     let _ = writeln!(out, "\n-- native Joybug process CPU: hottest threads");
     summarize_cpu(report.thread_cpu.iter(), out);
@@ -763,8 +881,10 @@ mod tests {
         assert_eq!(text.lines().count(), 1 + 3 + 4);
         assert_eq!(text.matches(r#""kind":"run""#).count(), 1);
 
+        // Older recordings have no emulation section.
         let report = summarize(dir).unwrap();
         assert!(report.contains("5 spans"), "{report}");
+        assert!(!report.contains("-- live emulation runs"), "{report}");
         assert!(report.contains("no CPU sampling coverage"), "{report}");
         assert!(report.contains("(1 hit the wait timeout)"), "{report}");
         assert!(report.contains("patches_updated 1"), "{report}");
@@ -772,6 +892,39 @@ mod tests {
         assert!(report.contains("2 dropped"), "{report}");
         assert!(report.contains("ntdll.dll"), "{report}");
         assert!(report.contains("p50=  40.00ms"), "{report}");
+    }
+
+    #[test]
+    fn emulation_compares_observed_snapshots_without_pairing_runs_by_time() {
+        let dir = TempDir::new("joybug-telemetry-test");
+        let path = dir.0.join("emu.ndjson");
+        fs::write(&path, r#"{"kind":"span","n":"emu.start","th":5,"t":10000,"d":0,"a":{"run":1,"mode":1,"limit":200}}
+{"kind":"span","n":"emu.start","t":11000,"d":0,"a":{"run":2,"mode":0,"limit":20000}}
+{"kind":"span","n":"emu.progress","t":14000,"d":0,"a":{"run":1,"seq":3,"final":1,"trace_rows":200,"loop_exit":0,"faults":5,"maps":6,"pages":18,"map_us":1000,"map_max_us":900,"exec_us":3000}}
+{"kind":"span","n":"emu.progress","t":12000,"d":0,"a":{"run":1,"seq":1,"final":0,"trace_rows":2,"faults":1,"maps":1,"pages":13}}
+{"kind":"span","n":"emu.setup","t":10000,"d":100,"a":{"run":1,"context_us":20,"pages":12}}
+{"kind":"span","n":"emu.teardown","t":15000,"d":1500,"a":{"run":1}}
+{"kind":"span","n":"emu.teardown_start","t":15000,"d":0,"a":{"run":1,"pages":18,"outcome":0}}
+{"kind":"span","n":"emu.progress","t":13000,"d":0,"a":{"run":2,"seq":2,"final":0,"slices":7,"faults":9}}
+{"kind":"span","n":"emu.progress","t":13500,"d":0,"a":{"run":2,"seq":1,"final":0,"slices":3,"faults":4}}
+{"kind":"span","n":"emu.progress","t":18900,"d":0,"a":{"run":5,"seq":1,"final":1,"slices":0}}
+{"kind":"span","n":"server.request","req":"EmulateInstructions","th":5,"t":10000,"d":8500,"a":{"resp_bytes":1}}
+{"kind":"span","n":"emu.teardown_start","t":18000,"d":0,"a":{"run":3,"outcome":1}}
+{"kind":"span","n":"emu.setup_error","t":20000,"d":780,"a":{"run":4,"context_us":500}}
+{"kind":"span","n":"client.request","req":"TerminateProcess","t":17000,"d":3000}
+{"kind":"span","n":"server.request","req":"TerminateProcess","t":17500,"d":1000}
+"#).unwrap();
+        let report = summarize(&path).unwrap();
+        assert!(report.contains("last 1 of 1; not attributed to runs): 7.50ms..8.50ms"), "{report}");
+        let section = |id| report.split(&format!("  run #{id} ")).nth(1).unwrap().split("\n  run #").next().unwrap();
+        let completed = section(1);
+        assert!(completed.contains("requested_limit=200 engine_outcome=returned (engine destroyed) th=5"), "{completed}");
+        assert!(completed.contains("enclosing_server_end=8.50ms") && completed.contains("cleanup=1.50ms"));
+        assert!(completed.contains("trace_rows=200 faults=5 maps=6 pages=18") && completed.contains("loop_exit=instruction_limit"));
+        assert!(section(2).contains("checkpoint=periodic faults=9") && section(2).contains("observed native execution"));
+        assert!(section(3).contains("engine_outcome=cancelled (incomplete: last observed teardown start)"));
+        assert!(section(4).contains("setup=0.78ms context=0.50ms"));
+        assert!(section(5).contains("counters without observed native execution"));
     }
 
     #[test]

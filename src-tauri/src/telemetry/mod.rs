@@ -179,6 +179,7 @@ pub fn init(app: AppHandle, settings: &DebugSettings) {
         shutdown_deadline: tokio::sync::watch::Sender::new(None),
         worker: Mutex::new(None),
     });
+    perf::set_worker_registration_hook(thread_cpu::register_worker);
     thread_cpu::register(anonymize::ThreadRole::Main);
     let worker = std::thread::Builder::new()
         .name("telemetry".into())
