@@ -12,7 +12,7 @@ use joybug_core::perf::{self, PerfRecord};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
 
-use super::anonymize::{ndjson, Batch, Line, PendingSpan, RunInfo, SessionLine, SpanLine, INSTRUMENTATION, WIRE_VERSION};
+use super::anonymize::{ndjson, Batch, Line, LocalLine, PendingSpan, RunInfo, SessionLine, SpanLine, INSTRUMENTATION, WIRE_VERSION};
 use super::{take_log_stats, Pending, Shared};
 use crate::state::{EmbeddedServersMap, SessionStatesMap};
 
@@ -45,28 +45,40 @@ struct FileSink {
     path: PathBuf,
     file: Option<File>,
     written: u64,
+    image_described: bool,
 }
 
 impl FileSink {
     fn new(run: &RunInfo) -> Self {
-        Self { path: super::folder().join(format!("{}.ndjson", run.run)), file: None, written: 0 }
+        Self { path: super::folder().join(format!("{}.ndjson", run.run)), file: None, written: 0, image_described: false }
     }
 
-    fn append(&mut self, run: &RunInfo, lines: &[Line]) -> std::io::Result<()> {
+    fn append(&mut self, run: &RunInfo, lines: &[Line], local: &[LocalLine]) -> std::io::Result<()> {
         if self.written >= MAX_FILE_BYTES {
             return Err(std::io::Error::other("the recording reached its size limit; restart the app to start a new one"));
         }
         let starting = self.file.is_none();
         if starting {
-            let folder = super::folder();
-            fs::create_dir_all(&folder)?;
+            let folder = self.path.parent().expect("recording is inside the telemetry folder");
+            fs::create_dir_all(folder)?;
             // Leave room for the recording about to be created.
-            crate::data_dir::prune_oldest(&folder, "ndjson", MAX_FILES - 1);
+            crate::data_dir::prune_oldest(folder, "ndjson", MAX_FILES - 1);
             self.file = Some(OpenOptions::new().create(true).append(true).open(&self.path)?);
         }
-        let text = ndjson(starting.then_some(run), lines).map_err(std::io::Error::other)?;
+        let mut text = ndjson(starting.then_some(run), lines).map_err(std::io::Error::other)?.into_bytes();
+        if !local.is_empty() && !self.image_described {
+            if let Some(sha256) = super::collector::image_sha256() {
+                serde_json::to_writer(&mut text, &LocalLine::StackImage { sha256 })?;
+                text.push(b'\n');
+            }
+        }
+        for line in local {
+            serde_json::to_writer(&mut text, line)?;
+            text.push(b'\n');
+        }
         let file = self.file.as_mut().expect("opened above");
-        file.write_all(text.as_bytes())?;
+        file.write_all(&text)?;
+        self.image_described |= !local.is_empty();
         self.written += text.len() as u64;
         Ok(())
     }
@@ -94,14 +106,21 @@ pub(super) fn run(shared: &'static Shared, rx: Receiver<PerfRecord>, app: AppHan
             // of a newly enabled recording after observing the old config.
             let worker = shared.worker.lock().unwrap();
             if shared.delivery().active() || shared.shutdown_deadline.borrow().is_some() { continue; }
-            // Nothing is recording and nothing can arrive (the sink is only
-            // installed while a switch is on): drop what was left undelivered
-            // and sleep until the settings change.
+            // Already admitted stacks belong to this run's local file, even if
+            // the user switches off file recording while a POST is in flight.
             spans.clear();
             while rx.try_recv().is_ok() {}
-            shared.pending.lock().unwrap().clear();
+            let stacks_pending = {
+                let mut pending = shared.pending.lock().unwrap();
+                pending.retain(|p| matches!(p, Pending::HotStack(_)));
+                !pending.is_empty()
+            };
             drop(worker);
-            std::thread::park();
+            if stacks_pending {
+                flush(shared, &app, &run, &mut file, &mut described, Vec::new());
+            } else {
+                std::thread::park();
+            }
             continue;
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -145,7 +164,7 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
         let (config, epoch) = state.delivery();
         (config.clone(), epoch, std::mem::take(&mut *shared.pending.lock().unwrap()))
     };
-    if !config.active() {
+    if !config.active() && !pending.iter().any(|p| matches!(p, Pending::HotStack(_))) {
         return;
     }
 
@@ -154,6 +173,7 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
     }
 
     let mut lines: Vec<Line> = Vec::new();
+    let mut local = Vec::new();
     {
         let mut anonymizer = shared.anonymizer.lock().unwrap();
         // Sessions and modules first, so every span's module resolves.
@@ -168,6 +188,7 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
                     if sampled == epoch { lines.push(Line::ThreadCpu(line)); }
                     else { shared.dropped.fetch_add(1, Ordering::Relaxed); }
                 }
+                Pending::HotStack(stack) => local.push(LocalLine::HotStack(stack)),
                 Pending::Ui(record) => match anonymizer.ui_span(record) {
                     Some(span) => lines.push(Line::Span(span)),
                     None => {
@@ -200,23 +221,28 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
     // batch if need be, so Settings and the session header can say whether
     // it is reachable before anything was recorded.
     let probe = config.url.as_deref().is_some_and(|url| shared.connected_to(url).is_none());
-    if lines.is_empty() && !probe {
+    if lines.is_empty() && local.is_empty() && !probe {
         return;
     }
 
     let mut error = None;
     let mut reach_changed = false;
     let mut delivered = false;
-    if config.to_file {
-        match file.append(run, &lines) {
+    if config.to_file || !local.is_empty() {
+        let public = if config.to_file { &lines[..] } else { &[] };
+        match file.append(run, public, &local) {
             Ok(()) => {
                 delivered = true;
+                if file.written >= MAX_FILE_BYTES {
+                    shared.config.lock().unwrap().file_full = true;
+                }
+                shared.sent_records.fetch_add(local.len() as u64, Ordering::Relaxed);
                 *shared.file.lock().unwrap() = Some(file.path.clone());
             }
             Err(e) => error = Some(format!("recording to file: {e}")),
         }
     }
-    if let Some(url) = &config.url {
+    if let Some(url) = config.url.as_ref().filter(|_| !lines.is_empty() || probe) {
         let count = lines.len() as u64;
         let batch = Batch { run: run.clone(), lines };
         let result = post(app, url, &batch, shared.shutdown_deadline.subscribe());
@@ -239,7 +265,7 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
                 error = Some(format!("sending to {url}: {e}"));
             }
         }
-    } else if delivered {
+    } else if delivered && config.to_file {
         shared.sent_records.fetch_add(lines.len() as u64, Ordering::Relaxed);
     }
 
@@ -320,5 +346,27 @@ fn describe_sessions(app: &AppHandle, anonymizer: &mut super::anonymize::Anonymi
             let token = anonymizer.session_token(&id);
             lines.push(Line::Session(SessionLine { s: token, mode: mode.into(), arch }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::anonymize::HotStack;
+
+    #[test]
+    fn local_stack_is_written_but_rejected_as_a_network_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunInfo { v: WIRE_VERSION, run: "test".into(), app: "0".into(), os: "test".into(),
+            arch: "test".into(), cpus: 1, rev: INSTRUMENTATION, build: String::new() };
+        let mut sink = FileSink { path: dir.path().join("run.ndjson"), file: None, written: 0, image_described: false };
+        let stack = LocalLine::HotStack(HotStack { t: 123, end: 124, i: 7, frames: vec![Some(4096), None], error: None });
+        sink.append(&run, &[], &[stack]).unwrap();
+        let text = fs::read_to_string(&sink.path).unwrap();
+        let private = text.lines().last().unwrap();
+        let LocalLine::HotStack(saved) = serde_json::from_str(private).unwrap() else { panic!("expected a stack") };
+        assert_eq!((saved.i, saved.t, saved.frames), (7, 123, vec![Some(4096), None]));
+        let post = format!(r#"{{"run":{},"lines":[{private}]}}"#, serde_json::to_string(&run).unwrap());
+        assert!(serde_json::from_str::<Batch>(&post).is_err(), "collector must reject a private stack");
     }
 }

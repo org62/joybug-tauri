@@ -28,7 +28,7 @@ pub const WIRE_VERSION: u32 = 2;
 /// instrumentation (a new span, a new attribute), so a recording says whether
 /// the client already has it. The frontend has its own (`UI_INSTRUMENTATION`
 /// in `src/lib/perf.ts`): in a dev build the UI is served live and can be newer.
-pub const INSTRUMENTATION: u32 = 4;
+pub const INSTRUMENTATION: u32 = 5;
 
 /// Core's attribute naming the module a span was about (see `perf::path_key`).
 /// Translated to `module` (a table index) or dropped; never forwarded.
@@ -47,6 +47,33 @@ pub enum Line {
     /// Spans lost because the recorder's queue was full.
     Dropped { t: u64, count: u64 },
 }
+
+/// Private diagnostic records. Deliberately not a variant of `Line`: neither
+/// the network batch serializer nor the collector accepts stack samples.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum LocalLine {
+    StackImage { sha256: String },
+    HotStack(HotStack),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct HotStack {
+    pub t: u64,
+    /// The OS sampled somewhere inside [t, end]; don't guess on a Stop boundary.
+    #[serde(default)]
+    pub end: u64,
+    pub i: u64,
+    /// Leaf first. A Joybug image-relative lookup address, or null for a frame
+    /// outside the executable. No absolute addresses or stack memory.
+    pub frames: Vec<Option<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<StackError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StackError { Gone, Denied, NoSample, Unavailable }
 
 /// The app run a report belongs to. `run` is random per process start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

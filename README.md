@@ -167,25 +167,36 @@ on your machine and we cannot reproduce it. It is in Settings → Diagnostics:
 
 - **Send anonymous performance data** sends to the collector address you enter there. There is
   no built-in address: nothing leaves your machine until you turn the switch on *and* set one.
-- **Record performance data to a local file** writes the same data to a file instead (or as
-  well), so you can read exactly what would be sent, or hand the file over yourself.
+- **Record performance data to a local file** writes the same measurements to a file
+  instead (or as well), so you can inspect them or share the file yourself.
   On normal exit Joybug drains the recording to `telemetry/<run>.ndjson` in its data
   directory before quitting. An unavailable collector does not cancel the local write.
+- **Include hot-thread stacks in local recordings** adds private diagnostic records to that
+  file only. Neither the stacks nor the executable fingerprint are sent to the collector.
 
 What it contains: how long the debugger's own operations took (timings, counts, sizes), the app
 version, OS, CPU architecture and core count. System modules are named (`ntdll.dll`); every
 other module — including the program you are debugging — appears as a random-looking code that
-changes on every run. It never contains paths, addresses, symbol names, command lines, register
-or memory contents.
+changes on every run. The collector receives no paths, addresses, symbol names, command lines,
+registers or memory contents.
 
 To diagnose CPU use after **Stop**, leave Joybug open for at least two sampling intervals
   (about five seconds), then close it and run `--telemetry-summarize` on the recording. On
   Windows and Linux the report ranks native Joybug threads by measured CPU time, including
   a section for whole intervals after the last recorded `TerminateProcess` reply. Peak usage
   is relative to one core. Known roles and span thread numbers help identify work; unknown
-  threads have run-local numbers only. Sampling does not collect call stacks, WebView child
-  processes, or the debuggee. Threads that start and exit between samples can be missed.
-  Use a collector from this build or newer for the new `thread_cpu` records.
+  threads have run-local numbers only. Neither WebView child processes nor the debuggee are
+  sampled. Threads that start and exit between samples can be missed.
+
+With local stacks enabled, each full two-second window above 80% of one core triggers up to
+three stack samples from each of the two hottest qualifying threads. The local file contains
+Joybug executable-relative offsets only; frames outside Joybug are marked external. A thread
+may exit or cool down before capture. On Windows ARM64 the report shows the sampled instruction
+and saved ancestors, which can skip intervening callers. Linux perf permissions and missing
+unwind information can prevent or truncate a trace; a missing frame doesn't rule out a function.
+Use the **same executable that made the recording** with `--telemetry-summarize`. For a Windows
+release, unpack its matching `Joybug-UI-<arch>-symbols.zip` beside the executable first.
+Without matching symbols the report retains offsets, not guessed function names.
 
 The same page has two diagnostic switches, *Disassemble without symbols* and *Naive
 disassembly*, which trade detail for speed so you can see for yourself whether symbols or

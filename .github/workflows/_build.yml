@@ -154,6 +154,8 @@ jobs:
           # sha256sum-compatible sidecar: lowercase hash, two spaces, LF ending.
           $hash = (Get-FileHash "artifacts/$name" -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("$PWD/artifacts/$name.sha256", "$hash  $name`n")
+          # Keep the matching PDB available without increasing the app download.
+          Compress-Archive -LiteralPath "src-tauri/target/release/joybug_tauri.pdb" -DestinationPath "artifacts/Joybug-UI-$arch-symbols.zip"
         }
         Get-ChildItem artifacts | Format-Table Name, Length
 

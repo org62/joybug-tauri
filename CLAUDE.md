@@ -212,10 +212,15 @@ address as C-like text from `joybug_core::decompiler` — the Kuna engine, linke
 ### Telemetry & diagnostics
 
 Opt-in, off by default, for finding out where a slow UI spends its time on a machine we cannot
-see. Three switches in Settings → Diagnostics (`telemetry_enabled` + `telemetry_endpoint`,
-`telemetry_record_to_file`) and an unchecked checkbox in the welcome dialog. Nothing is sent
-until the switch is on **and** an address is set; the file switch stands on its own. With both
-off no recorder sink is installed and a span costs one atomic load.
+see. Settings → Diagnostics offers collector delivery (`telemetry_enabled` + `telemetry_endpoint`)
+and independent local recording (`telemetry_record_to_file`). The welcome checkbox is unchecked.
+With neither destination active no recorder sink is installed and a span costs one atomic load.
+
+- **Hot thread stacks are strictly local.** `telemetry_hot_stacks` additionally requires file
+  recording. `thread_cpu` selects native Joybug thread lifetimes from full CPU windows, even
+  with no session, and records bounded callchains as `LocalLine`, never `Line` or `Batch`.
+  Only Joybug RVAs and external-frame markers persist. The summarizer, not the sampler,
+  resolves them offline against the byte-identical executable and matching debug symbols.
 
 - **One recorder, one clock.** Spans go through `joybug_core::perf` (`perf::span("name")`,
   `.attr(key, number)`), from the app (`app.*`), the embedded debug server and the symbol

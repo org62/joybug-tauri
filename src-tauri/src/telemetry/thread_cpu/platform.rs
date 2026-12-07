@@ -2,6 +2,10 @@
 //! `birth` is an opaque, OS-local creation stamp; pair it with `tid` across samples.
 
 pub(super) use imp::current_tid;
+#[cfg(windows)]
+pub(super) use imp::thread_times;
+#[cfg(target_os = "linux")]
+pub(super) use imp::task_stat;
 
 pub(super) fn snapshot(out: &mut Vec<super::Reading>) -> std::io::Result<()> {
     imp::snapshot(out)?;
@@ -20,7 +24,7 @@ mod imp {
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE};
     use windows_sys::Win32::System::Diagnostics::ProcessSnapshotting::{
         PssCaptureSnapshot, PssFreeSnapshot, PssWalkMarkerCreate, PssWalkMarkerFree,
         PssWalkSnapshot, HPSS, HPSSWALK, PSS_CAPTURE_THREADS, PSS_THREAD_ENTRY, PSS_WALK_THREADS,
@@ -60,6 +64,15 @@ mod imp {
         (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
     }
 
+    pub(in super::super) fn thread_times(thread: HANDLE) -> Option<(u64, u64)> {
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut birth, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        if unsafe { GetThreadTimes(thread, &mut birth, &mut exit, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        Some((units(birth), (units(kernel) + units(user)) / 10)) // FILETIME to µs
+    }
+
     fn reading(tid: u32, pid: u32) -> Option<Reading> {
         // PSS_CAPTURE_THREADS only guarantees IDs. Open the thread for its times and
         // check the owner on that same handle: it may have exited and its TID been reused.
@@ -71,16 +84,8 @@ mod imp {
         if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
             return None;
         }
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut birth, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
-        if unsafe { GetThreadTimes(thread.as_raw_handle(), &mut birth, &mut exit, &mut kernel, &mut user) } == 0 {
-            return None;
-        }
-        Some(Reading {
-            tid: u64::from(tid),
-            birth: units(birth),
-            cpu_us: (units(kernel) + units(user)) / 10, // FILETIME counts 100 ns units.
-        })
+        let (birth, cpu_us) = thread_times(thread.as_raw_handle())?;
+        Some(Reading { tid: u64::from(tid), birth, cpu_us })
     }
 
     pub fn snapshot(out: &mut Vec<Reading>) -> io::Result<()> {
@@ -126,7 +131,13 @@ mod imp {
             .unwrap_or(0)
     }
 
-    fn stat(buf: &[u8], hz: u64) -> Option<Reading> {
+    pub(in crate::telemetry::thread_cpu) struct TaskStat {
+        pub(in crate::telemetry::thread_cpu) tid: u64,
+        pub(in crate::telemetry::thread_cpu) birth: u64,
+        cpu_ticks: u64,
+    }
+
+    pub(in crate::telemetry::thread_cpu) fn task_stat(buf: &[u8]) -> Option<TaskStat> {
         fn number(field: &[u8]) -> Option<u64> {
             std::str::from_utf8(field).ok()?.parse().ok()
         }
@@ -137,11 +148,7 @@ mod imp {
         let user = number(fields.nth(11)?)?; // field 14, starting from field 3
         let kernel = number(fields.next()?)?; // field 15 (exclude children's times)
         let birth = number(fields.nth(6)?)?; // field 22: start time in ticks since boot
-        Some(Reading {
-            tid,
-            birth,
-            cpu_us: user.checked_add(kernel)?.checked_mul(1_000_000)? / hz,
-        })
+        Some(TaskStat { tid, birth, cpu_ticks: user.checked_add(kernel)? })
     }
 
     pub fn snapshot(out: &mut Vec<Reading>) -> io::Result<()> {
@@ -165,7 +172,12 @@ mod imp {
                 }
                 return Err(err);
             }
-            out.push(stat(&buf, hz as u64).ok_or_else(|| {
+            let row = task_stat(&buf).and_then(|s| Some(Reading {
+                tid: s.tid,
+                birth: s.birth,
+                cpu_us: s.cpu_ticks.checked_mul(1_000_000)? / hz as u64,
+            }));
+            out.push(row.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid proc task stat")
             })?);
         }

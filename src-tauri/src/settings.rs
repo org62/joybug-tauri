@@ -134,6 +134,9 @@ pub struct DebugSettings {
     /// independently of sending them.
     #[serde(default)]
     pub telemetry_record_to_file: bool,
+    /// Sample hot native Joybug threads only while recording locally. Never sent.
+    #[serde(default)]
+    pub telemetry_hot_stacks: bool,
     /// Diagnostic: disassemble without symbols (no names, no source lines).
     #[serde(default)]
     pub diag_skip_symbolization: bool,
@@ -182,6 +185,7 @@ impl Default for DebugSettings {
             telemetry_enabled: false,
             telemetry_endpoint: String::new(),
             telemetry_record_to_file: false,
+            telemetry_hot_stacks: false,
             diag_skip_symbolization: false,
             diag_naive_disassembly: false,
             sandbox_default_memory_mb: 4096,
@@ -266,6 +270,7 @@ mod tests {
         // Telemetry and the diagnostic switches are opt-in: a payload that
         // does not mention them (every E2E settings reset) turns them off.
         assert!(!settings.telemetry_enabled && !settings.telemetry_record_to_file);
+        assert!(!settings.telemetry_hot_stacks && !DebugSettings::default().telemetry_hot_stacks);
         assert!(settings.telemetry_endpoint.is_empty());
         assert_eq!(settings.disasm_options(), joybug_core::protocol::DisasmOptions::default());
 

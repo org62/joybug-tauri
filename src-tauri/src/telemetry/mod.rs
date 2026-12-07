@@ -53,6 +53,7 @@ struct Config {
     /// The collector URL, when sending is on and an address is set.
     url: Option<String>,
     to_file: bool,
+    hot_stacks: bool,
 }
 
 impl Config {
@@ -60,6 +61,7 @@ impl Config {
         Self {
             url: settings.telemetry_enabled.then(|| endpoint_url(&settings.telemetry_endpoint)).flatten(),
             to_file: settings.telemetry_record_to_file,
+            hot_stacks: settings.telemetry_record_to_file && settings.telemetry_hot_stacks,
         }
     }
 
@@ -91,6 +93,7 @@ enum Pending {
     Ui(UiRecord),
     Settings(SettingsLine),
     Cpu { epoch: u64, line: anonymize::ThreadCpuLine },
+    HotStack(anonymize::HotStack),
 }
 
 #[derive(Default)]
@@ -99,9 +102,15 @@ struct Recording {
     epoch: u64,
     draining: Option<(Config, Instant)>,
     closing: bool,
+    /// The one file for this run stops accepting records at its size limit.
+    file_full: bool,
 }
 
 impl Recording {
+    fn can_capture_stacks(&self) -> bool {
+        self.current.hot_stacks && !self.closing && !self.file_full
+    }
+
     fn set(&mut self, config: Config) -> bool {
         if self.current == config { return false; }
         let previous = std::mem::replace(&mut self.current, config);
@@ -153,6 +162,7 @@ thread_local! {
 /// Start the worker and apply the saved settings. Called once, when the app
 /// has a handle.
 pub fn init(app: AppHandle, settings: &DebugSettings) {
+    collector::pin_stack_image();
     let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_CAPACITY);
     let shared = SHARED.get_or_init(|| Shared {
         tx,
@@ -402,6 +412,8 @@ mod tests {
         let mut settings = DebugSettings::default();
         assert!(!Config::from_settings(&settings).active());
 
+        settings.telemetry_hot_stacks = true;
+        assert!(!Config::from_settings(&settings).hot_stacks, "stacks alone must not enable recording");
         settings.telemetry_endpoint = "127.0.0.1:4318".into();
         assert!(!Config::from_settings(&settings).active(), "an address alone sends nothing");
 
@@ -412,6 +424,7 @@ mod tests {
         settings.telemetry_endpoint = "127.0.0.1:4318".into();
         let config = Config::from_settings(&settings);
         assert!(config.active() && config.url.is_some() && !config.to_file);
+        assert!(!config.hot_stacks, "collector consent is not local stack consent");
 
         // The file switch stands on its own.
         let mut settings = DebugSettings::default();

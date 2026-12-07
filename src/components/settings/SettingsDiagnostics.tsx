@@ -13,6 +13,7 @@ const SETTING_ITEMS: SettingItem[] = [
   { key: "telemetryEnabled", label: "Send anonymous performance data", keywords: ["telemetry", "performance", "anonymous", "usage", "data", "privacy", "slow", "collector", "send", "opt-in"] },
   { key: "telemetryEndpoint", label: "Collector address", keywords: ["telemetry", "collector", "address", "endpoint", "server", "port", "url", "host"] },
   { key: "telemetryFile", label: "Record performance data to a local file", keywords: ["telemetry", "performance", "record", "file", "offline", "local", "ndjson", "privacy"] },
+  { key: "telemetryHotStacks", label: "Include hot-thread stacks in local recordings", keywords: ["telemetry", "performance", "cpu", "profile", "sample", "stack", "native", "file", "offline", "privacy"] },
   { key: "skipSymbolization", label: "Disassemble without symbols", keywords: ["diagnostic", "disassembly", "symbol", "symbolize", "symbolization", "slow", "performance", "names"] },
   { key: "naiveDisassembly", label: "Naive disassembly (linear decode only)", keywords: ["diagnostic", "disassembly", "naive", "simple", "linear", "slow", "performance", "function", "bounds"] },
 ];
@@ -85,6 +86,15 @@ export function SettingsDiagnostics({ searchQuery }: SettingsDiagnosticsProps) {
                 data-testid="setting-telemetry-file"
               />
             )}
+            {item.key === "telemetryHotStacks" && (
+              <Switch
+                size="xs"
+                checked={settings.telemetry_hot_stacks}
+                onCheckedChange={() => toggle("telemetry_hot_stacks")}
+                aria-label={item.label}
+                aria-describedby="hot-stacks-description"
+              />
+            )}
             {item.key === "skipSymbolization" && (
               <Switch
                 size="xs"
@@ -123,11 +133,15 @@ export function SettingsDiagnostics({ searchQuery }: SettingsDiagnosticsProps) {
         </Button>
       </div>
       <SettingsNote>
-        Performance data is how long the debugger's own operations take: timings, counts and
-        sizes, plus this app's version, OS and CPU count. System modules are named (ntdll.dll);
-        every other module is a one-time code. Never included: paths, addresses, symbol names,
-        command lines, register or memory contents. The local file holds exactly what would be
-        sent.
+        Shared performance data includes timings, counts and sizes, plus the app version, OS and
+        CPU count. System modules are named; other modules use per-run codes. No paths, addresses,
+        symbol names, command lines, register values or memory contents are sent.
+      </SettingsNote>
+      <SettingsNote id="hot-stacks-description">
+        Hot-thread stacks require local file recording and are never sent to the collector.
+        Samples contain code offsets for busy native Joybug threads, not the debugged process or
+        WebView. {settings.telemetry_hot_stacks && !settings.telemetry_record_to_file
+          ? "Sampling is paused because local recording is off." : ""}
       </SettingsNote>
       <SettingsNote>
         The two disassembly switches trade detail for speed, to show whether symbols or function

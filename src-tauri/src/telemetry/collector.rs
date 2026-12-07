@@ -18,7 +18,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::anonymize::{ndjson, Batch, Line, ModuleLine, RunInfo, SpanLine, ThreadCpuLine, ThreadRole};
+mod stack_symbols;
+pub(super) use stack_symbols::{image_sha256, pin_stack_image};
+use super::anonymize::{ndjson, Batch, HotStack, Line, LocalLine, ModuleLine, RunInfo, SpanLine, ThreadCpuLine, ThreadRole};
 use crate::commands::IndexSource;
 
 /// Where batches are POSTed.
@@ -167,6 +169,9 @@ struct Report {
     modules: BTreeMap<u32, ModuleLine>,
     spans: Vec<SpanLine>,
     thread_cpu: Vec<ThreadCpuLine>,
+    stacks: Vec<HotStack>,
+    // An empty value marks conflicting image headers: don't symbolize either.
+    stack_image: Option<String>,
     dropped: u64,
     unreadable: u64,
 }
@@ -190,7 +195,15 @@ fn read_report(path: &Path) -> std::io::Result<Report> {
             Ok(Line::Span(span)) => report.spans.push(span),
             Ok(Line::ThreadCpu(interval)) => report.thread_cpu.push(interval),
             Ok(Line::Dropped { count, .. }) => report.dropped += count,
-            Err(_) => report.unreadable += 1,
+            Err(_) => match serde_json::from_str::<LocalLine>(text) {
+                Ok(LocalLine::HotStack(stack)) => report.stacks.push(stack),
+                Ok(LocalLine::StackImage { sha256 }) => match &mut report.stack_image {
+                    Some(old) if *old != sha256 => old.clear(),
+                    None => report.stack_image = Some(sha256),
+                    _ => {}
+                },
+                Err(_) => report.unreadable += 1,
+            },
         }
     }
     Ok(report)
@@ -369,6 +382,45 @@ fn summarize_report(name: &str, report: &Report, out: &mut String) {
         let _ = writeln!(out, "\n-- native Joybug process CPU after the last recorded termination request completed (TerminateProcess)");
         let _ = writeln!(out, "  whole intervals only; this does not establish that all sessions stopped");
         summarize_cpu(report.thread_cpu.iter().filter(|s| s.t >= end), out);
+    }
+    if !report.stacks.is_empty() {
+        let symbols = stack_symbols::Symbols::for_recording(report.stack_image.as_deref());
+        let _ = writeln!(out, "\n-- local hot native thread stacks (leaf -> root; {})", symbols.status);
+        let separator = if report.run.as_ref().is_some_and(|r| r.os == "windows" && r.arch == "aarch64") {
+            out.push_str("  ~> sampled PC then saved ancestors; intermediate frames may be missing\n");
+            " ~> "
+        } else { " -> " };
+        for stack in &report.stacks {
+            let _ = write!(out, "  t={}", stack.t);
+            if stack.end > stack.t { let _ = write!(out, "..{}", stack.end); }
+            let _ = write!(out, "us thread #{}", stack.i);
+            if let Some(end) = termination {
+                if stack.t >= end {
+                    out.push_str(" (after last termination response)");
+                } else if stack.end >= end {
+                    out.push_str(" (overlaps last termination response)");
+                }
+            }
+            out.push_str(": ");
+            for (depth, frame) in stack.frames.iter().enumerate() {
+                if depth != 0 { out.push_str(separator); }
+                match frame {
+                    Some(rva) => {
+                        let _ = write!(out, "Joybug RVA 0x{rva:x}");
+                        if let Some((name, offset)) = symbols.nearest(*rva) {
+                            let _ = write!(out, " ({name}+0x{offset:x})");
+                        }
+                    }
+                    None => out.push_str("[external/unmapped]"),
+                }
+            }
+            if let Some(error) = &stack.error {
+                let _ = write!(out, "[capture failed: {error:?}]");
+            } else if stack.frames.is_empty() {
+                out.push_str("[no frames]");
+            }
+            out.push('\n');
+        }
     }
 
     // --- every span -------------------------------------------------------
@@ -742,6 +794,34 @@ mod tests {
         let next = post.find("thread #1: 1810.00ms CPU, peak 80.0% of one core, role=Session, th=7").unwrap();
         assert!(post.contains("thread #3: 10.00ms CPU, peak unavailable"), "{post}");
         assert!(hot < next && !post.contains("thread #9:"), "{post}");
+    }
+
+    #[test]
+    fn local_stacks_preserve_thread_time_frame_order_and_failures() {
+        let dir = TempDir::new("joybug-local-stacks");
+        let path = dir.0.join("hot.ndjson");
+        let record = r#"{"kind":"hot_stack","t":101,"i":7,"frames":[512,null,256],"error":null}"#;
+        fs::write(&path, format!(
+            "{{\"kind\":\"span\",\"n\":\"server.request\",\"req\":\"TerminateProcess\",\"t\":10,\"d\":90,\"a\":{{\"resp_bytes\":1}}}}\n{record}\n\
+             {{\"kind\":\"hot_stack\",\"t\":99,\"i\":8,\"frames\":[],\"error\":\"gone\"}}\n\
+             {{\"kind\":\"hot_stack\",\"t\":98,\"end\":100,\"i\":9,\"frames\":[123],\"error\":null}}\n"
+        )).unwrap();
+        let report = summarize(&path).unwrap();
+        assert!(report.contains("t=101us thread #7 (after last termination response): Joybug RVA 0x200 -> [external/unmapped] -> Joybug RVA 0x100"), "{report}");
+        assert!(report.contains("t=99us thread #8: [capture failed: Gone]"), "{report}");
+        assert!(report.contains("t=98..100us thread #9 (overlaps last termination response): Joybug RVA 0x7b"), "{report}");
+        assert!(report.contains("image identity not recorded; RVAs only"), "{report}");
+        let batch = format!(r#"{{"run":{},"lines":[{record}]}}"#, serde_json::to_string(&run_info("0123456789abcdef")).unwrap());
+        assert!(serde_json::from_str::<Batch>(&batch).is_err());
+
+        let mut parsed = read_report(&path).unwrap();
+        let mut run = run_info("0123456789abcdef");
+        run.arch = "aarch64".into();
+        parsed.run = Some(run);
+        let mut arm = String::new();
+        summarize_report("arm", &parsed, &mut arm);
+        assert!(arm.contains("intermediate frames may be missing"), "{arm}");
+        assert!(arm.contains("Joybug RVA 0x200 ~> [external/unmapped] ~> Joybug RVA 0x100"), "{arm}");
     }
 
     #[test]

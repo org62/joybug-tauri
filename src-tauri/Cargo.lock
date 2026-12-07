@@ -2358,12 +2358,16 @@ name = "joybug-tauri"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "crc32fast",
  "dirs 6.0.0",
  "flate2",
  "fs4",
  "joybug-core",
  "libc",
  "md-5",
+ "object 0.36.7",
+ "pe-unwind-info",
+ "perf-event-open-sys",
  "reqwest",
  "semver",
  "serde",
@@ -3384,6 +3388,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pe-unwind-info"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e33c6dbf1a8fb7f71742cd70f5e9f0986e60b2d19dc0b28d9ca0d1323259274a"
+dependencies = [
+ "arrayvec",
+ "bitflags 2.9.1",
+ "thiserror 2.0.12",
+ "zerocopy 0.8.25",
+ "zerocopy-derive 0.8.25",
+]
+
+[[package]]
 name = "pelite"
 version = "0.10.0"
 source = "git+https://github.com/expend20/pelite?branch=eh_patching#ace61e92226d0c8b85a242a401fec3652b51bc28"
@@ -3405,6 +3422,15 @@ name = "percent-encoding"
 version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3148f5046208a5d56bcfc03053e3ca6334e51da8dfb19b6cdc8b306fae3283e"
+
+[[package]]
+name = "perf-event-open-sys"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53fa97b8f69404e792c384914dbe6ffc298586cca534e1c1c410e02f7cd13cfe"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "phf"

@@ -101,6 +101,16 @@ test.describe("Disassembly diagnostics", () => {
 
     const telemetry = page.getByRole("switch", { name: "Send anonymous performance data" });
     await expect(telemetry).toHaveAttribute("data-state", "unchecked");
+    const stacks = page.getByRole("switch", { name: "Include hot-thread stacks in local recordings" });
+    await expect(stacks).toHaveAttribute("data-state", "unchecked");
+    await stacks.click();
+    await expect(page.getByText("Sampling is paused because local recording is off.", { exact: false })).toBeVisible();
+    await expect(async () => {
+      const settings = await invoke(page, "get_debug_settings");
+      expect(settings.telemetry_hot_stacks).toBe(true);
+      expect(settings.telemetry_record_to_file).toBe(false);
+      expect(settings.telemetry_enabled).toBe(false);
+    }).toPass({ intervals: [50, 100], timeout: 5_000 });
     const naive = page.getByRole("switch", { name: "Naive disassembly (linear decode only)" });
     await expect(naive).toHaveAttribute("data-state", "unchecked");
 
@@ -120,10 +130,19 @@ test.describe("Disassembly diagnostics", () => {
       const s = await invoke(page, "get_debug_settings");
       expect(s.auto_update_check).toBe(false);
       expect(s.telemetry_record_to_file).toBe(true);
+      expect(s.telemetry_hot_stacks).toBe(true);
+      expect(s.telemetry_enabled).toBe(false);
       expect(s.diag_naive_disassembly).toBe(true);
     }).toPass({ intervals: [50, 100], timeout: 5_000 });
 
     // The status line says what is going on.
     await expect(page.getByTestId("telemetry-status")).toContainText("Recording to", { timeout: 10_000 });
+    await expect(stacks).toHaveAttribute("data-state", "checked");
+    await stacks.click();
+    await expect(async () => {
+      const settings = await invoke(page, "get_debug_settings");
+      expect(settings.telemetry_hot_stacks).toBe(false);
+      expect(settings.telemetry_record_to_file).toBe(true);
+    }).toPass({ intervals: [50, 100], timeout: 5_000 });
   });
 });

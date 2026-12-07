@@ -1,0 +1,8 @@
+# Linux perf's user callchain walker follows frame records, including callers
+# inside Rust dependencies. This does not affect Windows unwind metadata.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-Cforce-frame-pointers=yes"]
+
+# Windows ARM64 stack sampling follows saved x29 frame records.
+[target.'cfg(all(windows, target_arch = "aarch64"))']
+rustflags = ["-Cforce-frame-pointers=yes"]

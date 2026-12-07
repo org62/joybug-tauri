@@ -71,7 +71,7 @@ interface PerfRecord {
  * `src-tauri/src/telemetry/anonymize.rs`. Bump both with every change to the
  * instrumentation, so a recording says whether the client already has it.
  */
-const UI_INSTRUMENTATION = 4;
+const UI_INSTRUMENTATION = 5;
 
 const FLUSH_MS = 1000;
 const MAX_QUEUED = 4000;

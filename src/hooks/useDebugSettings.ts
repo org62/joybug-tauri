@@ -37,7 +37,8 @@ export interface DebugSettings {
   lightning_instructions: number; // instructions the always-on lightning emulation runs per pause
   telemetry_enabled: boolean; // send anonymized performance data to telemetry_endpoint (opt-in)
   telemetry_endpoint: string; // collector: host:port or an http(s) URL; empty = none
-  telemetry_record_to_file: boolean; // write the same data to a local file
+  telemetry_record_to_file: boolean;
+  telemetry_hot_stacks: boolean; // local recordings only
   diag_skip_symbolization: boolean; // diagnostic: disassemble without symbols
   diag_naive_disassembly: boolean; // diagnostic: plain linear decode, no function bounds
   sandbox_default_memory_mb: number; // default guest memory (MB) for new sandbox sessions
@@ -103,6 +104,7 @@ const DEFAULTS: DebugSettings = {
   telemetry_enabled: false,
   telemetry_endpoint: "",
   telemetry_record_to_file: false,
+  telemetry_hot_stacks: false,
   diag_skip_symbolization: false,
   diag_naive_disassembly: false,
   sandbox_default_memory_mb: 4096,
