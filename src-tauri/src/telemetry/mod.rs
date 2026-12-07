@@ -18,7 +18,7 @@ mod sender;
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -107,12 +107,9 @@ struct Shared {
     /// The collector URL last POSTed to and whether that POST went through.
     reached: Mutex<Option<(String, bool)>>,
     file: Mutex<Option<PathBuf>>,
-    /// Set to ask the worker for an immediate flush; `flushes` counts them.
-    flush_requested: AtomicBool,
-    flushes: AtomicU64,
-    /// The worker's thread: it parks while nothing is recording and is
-    /// unparked when the settings change.
-    worker: OnceLock<std::thread::Thread>,
+    /// A single deadline for best-effort HTTP on exit. Local writes have no deadline.
+    shutdown_deadline: tokio::sync::watch::Sender<Option<Instant>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -139,15 +136,14 @@ pub fn init(app: AppHandle, settings: &DebugSettings) {
         last_error: Mutex::new(None),
         reached: Mutex::new(None),
         file: Mutex::new(None),
-        flush_requested: AtomicBool::new(false),
-        flushes: AtomicU64::new(0),
-        worker: OnceLock::new(),
+        shutdown_deadline: tokio::sync::watch::Sender::new(None),
+        worker: Mutex::new(None),
     });
     let worker = std::thread::Builder::new()
         .name("telemetry".into())
         .spawn(move || sender::run(shared, rx, app))
         .expect("spawn telemetry worker");
-    let _ = shared.worker.set(worker.thread().clone());
+    *shared.worker.lock().unwrap() = Some(worker);
     apply_settings(settings);
 }
 
@@ -155,6 +151,8 @@ pub fn init(app: AppHandle, settings: &DebugSettings) {
 /// the settings that shape the measured paths on record.
 pub fn apply_settings(settings: &DebugSettings) {
     let Some(shared) = SHARED.get() else { return };
+    let worker = shared.worker.lock().unwrap();
+    let Some(worker) = worker.as_ref() else { return };
     let config = Config::from_settings(settings);
     let active = config.active();
     {
@@ -165,9 +163,7 @@ pub fn apply_settings(settings: &DebugSettings) {
         *current = config;
     }
     perf::set_sink(active.then(|| shared.tx.clone()));
-    if let Some(worker) = shared.worker.get() {
-        worker.unpark();
-    }
+    worker.thread().unpark();
     if active {
         push_pending(shared, Pending::Settings(SettingsLine {
             t: perf::now_us(),
@@ -234,6 +230,8 @@ pub fn target_stopped() {
 /// Measurements from the frontend.
 pub fn record_ui(records: Vec<UiRecord>) {
     let Some(shared) = SHARED.get() else { return };
+    let worker = shared.worker.lock().unwrap();
+    if worker.is_none() { return; }
     // Includes the frontend's last batch after a switch-off.
     if !shared.delivery().active() {
         return;
@@ -288,19 +286,19 @@ pub fn folder() -> PathBuf {
     crate::data_dir::joybug_data_dir().join("telemetry")
 }
 
-/// Deliver what is queued now and wait (briefly) for it. Used on exit and by
-/// anything that needs the report to be complete at a known point. Nothing to
-/// wait for when nothing is being delivered.
-pub fn flush(timeout: Duration) {
+/// Stop admitting core spans, then wait for the worker's final delivery.
+pub(crate) fn shutdown() {
     let Some(shared) = SHARED.get() else { return };
-    if !shared.delivery().active() {
-        return;
-    }
-    let before = shared.flushes.load(Ordering::Acquire);
-    shared.flush_requested.store(true, Ordering::Release);
-    let deadline = Instant::now() + timeout;
-    while shared.flushes.load(Ordering::Acquire) == before && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+    let Some(worker) = shared.worker.lock().unwrap().take() else { return };
+    perf::set_sink(None);
+    // Keep the destination stable even if a switch-off's drain grace expires
+    // while a previous POST is in flight.
+    let destination = shared.delivery();
+    *shared.config.lock().unwrap() = destination;
+    shared.shutdown_deadline.send_replace(Some(Instant::now() + Duration::from_secs(2)));
+    worker.thread().unpark();
+    if worker.join().is_err() {
+        tracing::error!("telemetry worker panicked before shutdown completed");
     }
 }
 

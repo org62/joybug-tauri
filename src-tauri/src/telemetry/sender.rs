@@ -80,16 +80,26 @@ pub(super) fn run(shared: &'static Shared, rx: Receiver<PerfRecord>, app: AppHan
     let mut last_flush = Instant::now();
 
     loop {
+        if shared.shutdown_deadline.borrow().is_some() {
+            // The sink is detached: producers cannot extend this drain.
+            let anonymizer = shared.anonymizer.lock().unwrap();
+            spans.extend(rx.try_iter().map(|record| anonymizer.core_span(record)));
+            drop(anonymizer);
+            flush(shared, &app, &run, &mut file, &mut described, spans);
+            return;
+        }
         if !shared.delivery().active() {
+            // Serialize discarding with switch-on: never clear the first batch
+            // of a newly enabled recording after observing the old config.
+            let worker = shared.worker.lock().unwrap();
+            if shared.delivery().active() || shared.shutdown_deadline.borrow().is_some() { continue; }
             // Nothing is recording and nothing can arrive (the sink is only
             // installed while a switch is on): drop what was left undelivered
             // and sleep until the settings change.
             spans.clear();
             while rx.try_recv().is_ok() {}
             shared.pending.lock().unwrap().clear();
-            if shared.flush_requested.swap(false, Ordering::AcqRel) {
-                shared.flushes.fetch_add(1, Ordering::Release);
-            }
+            drop(worker);
             std::thread::park();
             continue;
         }
@@ -108,22 +118,11 @@ pub(super) fn run(shared: &'static Shared, rx: Receiver<PerfRecord>, app: AppHan
             Err(RecvTimeoutError::Disconnected) => return,
         }
 
-        let requested = shared.flush_requested.load(Ordering::Acquire);
-        if !(requested || spans.len() >= FLUSH_LINES || last_flush.elapsed() >= FLUSH_INTERVAL) {
+        if spans.len() < FLUSH_LINES && last_flush.elapsed() < FLUSH_INTERVAL {
             continue;
-        }
-        if requested {
-            // Everything recorded before the request is part of this flush.
-            while let Ok(record) = rx.try_recv() {
-                spans.push(shared.anonymizer.lock().unwrap().core_span(record));
-            }
         }
         flush(shared, &app, &run, &mut file, &mut described, std::mem::take(&mut spans));
         last_flush = Instant::now();
-        if requested {
-            shared.flush_requested.store(false, Ordering::Release);
-            shared.flushes.fetch_add(1, Ordering::Release);
-        }
     }
 }
 
@@ -211,7 +210,7 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
     if let Some(url) = &config.url {
         let count = lines.len() as u64;
         let batch = Batch { run: run.clone(), lines };
-        let result = post(app, url, &batch);
+        let result = post(app, url, &batch, shared.shutdown_deadline.subscribe());
         let reached = Some((url.clone(), result.is_ok()));
         let previous = std::mem::replace(&mut *shared.reached.lock().unwrap(), reached.clone());
         if previous != reached {
@@ -246,21 +245,28 @@ fn flush(shared: &Shared, app: &AppHandle, run: &RunInfo, file: &mut FileSink, d
         *last_error = error;
     }
     drop(last_error);
-    if reach_changed {
+    if reach_changed && shared.shutdown_deadline.borrow().is_none() {
         let _ = app.emit("telemetry-status-changed", super::status());
     }
 }
 
 /// A failed batch is dropped, not retried: the data is a sample of what the
 /// app is doing, and a backlog growing behind a dead collector helps nobody.
-fn post(app: &AppHandle, url: &str, batch: &Batch) -> Result<(), String> {
+fn post(app: &AppHandle, url: &str, batch: &Batch, mut shutdown: tokio::sync::watch::Receiver<Option<Instant>>) -> Result<(), String> {
     let request = crate::commands::updates::http()
         .post(url)
         .header(reqwest::header::USER_AGENT, crate::commands::updates::user_agent(&app.package_info().version.to_string()))
         .timeout(POST_TIMEOUT)
         .json(batch);
     tauri::async_runtime::block_on(async move {
-        let response = request.send().await.map_err(|e| e.to_string())?;
+        let exit_budget = async {
+            let deadline = shutdown.wait_for(Option::is_some).await.expect("process-wide sender").unwrap();
+            tokio::time::sleep_until(deadline.into()).await;
+        };
+        let response = tokio::select! {
+            response = request.send() => response.map_err(|e| e.to_string())?,
+            _ = exit_budget => return Err("shutdown deadline reached".into()),
+        };
         let status = response.status();
         if status.is_success() { Ok(()) } else { Err(format!("collector answered {status}")) }
     })
@@ -271,12 +277,14 @@ fn post(app: &AppHandle, url: &str, batch: &Batch) -> Result<(), String> {
 fn describe_sessions(app: &AppHandle, anonymizer: &mut super::anonymize::Anonymizer, described: &mut HashSet<String>, lines: &mut Vec<Line>) {
     let sessions: Vec<_> = {
         let Some(states) = app.try_state::<SessionStatesMap>() else { return };
-        let map = states.lock().unwrap();
+        // Metadata is optional. A busy debugger must not block the recording
+        // of the very stall it is meant to diagnose.
+        let Ok(map) = states.try_lock() else { return };
         map.iter().map(|(id, state)| (id.clone(), state.clone())).collect()
     };
     for (id, state) in sessions {
         let (modules, sandbox, arch, windows) = {
-            let state = state.lock().unwrap();
+            let Ok(state) = state.try_lock() else { continue };
             (
                 state.modules.iter().map(|m| (m.name.clone(), m.size.unwrap_or(0))).collect::<Vec<_>>(),
                 state.sandbox.is_some(),
@@ -284,17 +292,24 @@ fn describe_sessions(app: &AppHandle, anonymizer: &mut super::anonymize::Anonymi
                 state.module_names().windows(),
             )
         };
-        // Until the target reports its architecture there is nothing to say yet.
-        let Some(arch) = arch else { continue };
-        if described.insert(id.clone()) {
-            let token = anonymizer.session_token(&id);
-            let embedded = app.try_state::<EmbeddedServersMap>().is_some_and(|servers| servers.lock().unwrap().contains_key(&id));
-            let mode = if sandbox { "sandbox" } else if embedded { "local" } else { "remote" };
-            lines.push(Line::Session(SessionLine { s: token, mode: mode.into(), arch }));
-        }
         for (path, size) in modules {
             let system = crate::session::helpers::is_system_module_path(&path, windows);
             anonymizer.module(&path, size, system);
+        }
+        // Until the target reports its architecture there is nothing to say yet.
+        let Some(arch) = arch else { continue };
+        if !described.contains(&id) {
+            let mode = if sandbox {
+                "sandbox"
+            } else if let Some(servers) = app.try_state::<EmbeddedServersMap>() {
+                let Ok(servers) = servers.try_lock() else { continue };
+                if servers.contains_key(&id) { "local" } else { "remote" }
+            } else {
+                "remote"
+            };
+            described.insert(id.clone());
+            let token = anonymizer.session_token(&id);
+            lines.push(Line::Session(SessionLine { s: token, mode: mode.into(), arch }));
         }
     }
 }

@@ -169,6 +169,8 @@ on your machine and we cannot reproduce it. It is in Settings → Diagnostics:
   no built-in address: nothing leaves your machine until you turn the switch on *and* set one.
 - **Record performance data to a local file** writes the same data to a file instead (or as
   well), so you can read exactly what would be sent, or hand the file over yourself.
+  On normal exit Joybug drains the recording to `telemetry/<run>.ndjson` in its data
+  directory before quitting. An unavailable collector does not cancel the local write.
 
 What it contains: how long the debugger's own operations took (timings, counts, sizes), the app
 version, OS, CPU architecture and core count. System modules are named (`ntdll.dll`); every

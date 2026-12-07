@@ -79,8 +79,10 @@ const MAX_QUEUED = 4000;
 const STALL_MS = 100;
 
 let active = false;
+let closing = false;
 let queue: PerfRecord[] = [];
 let flushTimer: ReturnType<typeof setInterval> | null = null;
+let sending: Promise<void> | null = null;
 let stopWatchingStalls: (() => void) | null = null;
 
 /** `performance.now()` as microseconds since the Unix epoch. */
@@ -88,20 +90,38 @@ const toEpochUs = (nowMs: number) => Math.round((performance.timeOrigin + nowMs)
 
 /** Record a span that started at `startMs` (a `performance.now()` value). */
 export function perfRecord(name: string, startMs: number, durationMs: number, attrs?: Record<string, number>, sessionId?: string | null): void {
-  if (!active || queue.length >= MAX_QUEUED) return;
+  if (!active || closing || queue.length >= MAX_QUEUED) return;
   const record: PerfRecord = { n: name, t: toEpochUs(startMs), d: Math.max(0, Math.round(durationMs * 1000)) };
   if (attrs) record.a = attrs;
   if (sessionId) record.s = sessionId;
   queue.push(record);
 }
 
-function flush(): void {
-  if (queue.length === 0) return;
+function flush(): Promise<void> | null {
+  if (sending || queue.length === 0) return sending;
   const records = queue;
   queue = [];
-  invoke("telemetry_record", { records }).catch(() => {
+  sending = invoke<void>("telemetry_record", { records }).catch(() => {
     // Telemetry never surfaces its own failures in the UI.
-  });
+  }).finally(() => { sending = null; });
+  return sending;
+}
+
+/** Hand the last queued batch to Rust, including records behind an in-flight send. */
+async function drainPerf(): Promise<void> {
+  if (sending) await sending;
+  await flush();
+}
+
+export async function closeWithPerf(close: () => Promise<void>): Promise<void> {
+  closing = true;
+  try {
+    await drainPerf();
+    await close();
+  } catch (error) {
+    closing = false;
+    throw error;
+  }
 }
 
 function setActive(next: boolean): void {
@@ -118,7 +138,7 @@ function setActive(next: boolean): void {
     stopWatchingStalls = null;
     // Recorded while it was on: still delivered (the backend takes it for a
     // moment after a switch-off).
-    flush();
+    void drainPerf();
     pendingStep = null;
     pendingAsmLoad = null;
   }

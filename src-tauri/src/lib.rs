@@ -329,9 +329,8 @@ pub fn run() {
             // On exit, stop any still-running sandboxes so a hard app close never
             // leaks a Windows Sandbox VM.
             if let tauri::RunEvent::Exit = event {
+                telemetry::shutdown();
                 commands::shutdown_guest_sessions(app_handle);
-                // Deliver what telemetry still holds before the process goes.
-                telemetry::flush(std::time::Duration::from_secs(2));
                 let handles = app_handle.state::<SandboxHandlesMap>();
                 let drained: Vec<_> = handles.lock().unwrap().drain().collect();
                 for (session_id, handle) in drained {

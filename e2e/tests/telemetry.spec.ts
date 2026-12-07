@@ -1,4 +1,6 @@
 import http from "http";
+import { readFile } from "node:fs/promises";
+import { browser } from "@wdio/globals";
 import type { AddressInfo } from "net";
 import { test, expect } from "../helpers/test-fixtures";
 import { createAndStartSession, cleanupSession, invoke } from "../helpers/session-helpers";
@@ -20,7 +22,7 @@ interface Collector {
   close: () => Promise<void>;
 }
 
-async function startCollector(): Promise<Collector> {
+async function startCollector(holdFirstResponse = false): Promise<Collector> {
   const batches: any[] = [];
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -28,6 +30,7 @@ async function startCollector(): Promise<Collector> {
     req.on("end", () => {
       if (req.method === "POST" && req.url === "/v1/records") {
         batches.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        if (holdFirstResponse && batches.length === 1) return;
         res.statusCode = 204;
       } else {
         res.statusCode = 404;
@@ -88,6 +91,37 @@ test.describe("Telemetry", () => {
       expect(collector.batches()).toHaveLength(0);
     } finally {
       await collector.close();
+    }
+  });
+
+  test("closing behind a stalled collector preserves the final local batch", async ({ tauriPage: page }) => {
+    const collector = await startCollector(true);
+    try {
+      await configureMinimalStopSettings(page, {
+        telemetry_enabled: true, telemetry_endpoint: collector.address, telemetry_record_to_file: true,
+      });
+      await expect.poll(() => collector.batches().length).toBe(1);
+      // Already recorded to disk, but the sender is still waiting for its HTTP response.
+      const { file } = await invoke(page, "telemetry_status");
+      const settings = await invoke(page, "get_debug_settings");
+      const instructions = settings.lightning_instructions + 1;
+      await invoke(page, "update_debug_settings", { newSettings: { ...settings, lightning_instructions: instructions } });
+      await page.getByRole("button", { name: "Close window", exact: true }).click();
+      await expect(async () => {
+        try {
+          expect(await browser.getWindowHandles()).toHaveLength(0);
+        } catch (error) {
+          // Some drivers end the session as soon as its last window closes.
+          if (!/invalid session id|no such window/i.test(String(error))) throw error;
+        }
+      }).toPass({ timeout: 10_000, intervals: [100] });
+      await expect(async () => {
+        const lines = (await readFile(file, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
+        expect(lines.some(line => line.kind === "settings" && line.lightning_instructions === instructions)).toBe(true);
+      }).toPass({ timeout: 12_000, intervals: [100] });
+    } finally {
+      await collector.close();
+      await browser.reloadSession();
     }
   });
 
