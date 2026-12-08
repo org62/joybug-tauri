@@ -17,7 +17,6 @@ interface Props {
   targetSequence?: number;
   targetSelected: boolean;
   pc: string | null;
-  stopAddress?: string | null;
   onSelectInstruction?: (address: string) => void;
   symbolStates?: ReadonlyMap<string, string>;
   annotationRevision?: string | number;
@@ -31,7 +30,7 @@ export default function DisassemblyGraphView(props: Props) {
   return <ScopedGraph key={props.scope} {...props} />;
 }
 
-function ScopedGraph({ target, targetSequence, targetSelected, pc, stopAddress, onSelectInstruction, symbolStates, annotationRevision, revision, load, formatAddress }: Props) {
+function ScopedGraph({ target, targetSequence, targetSelected, pc, onSelectInstruction, symbolStates, annotationRevision, revision, load, formatAddress }: Props) {
   const overview = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -82,7 +81,7 @@ function ScopedGraph({ target, targetSequence, targetSelected, pc, stopAddress, 
         className={`font-mono text-data ${scene ? "[&_[data-slot=scroll-area-viewport]]:cursor-grab [&_[data-graph-block]]:cursor-text [&_[data-graph-panning]]:cursor-grabbing!" : ""}`}>
         {scene && viewport && <DisassemblyGraphScene key={scene.graph.start} scene={scene} target={address}
           targetSequence={targetSequence} targetSelected={targetSelected}
-          pc={graphAddress(pc)} stopAddress={graphAddress(stopAddress ?? null)} onSelectInstruction={onSelectInstruction}
+          pc={graphAddress(pc)} onSelectInstruction={onSelectInstruction}
           viewport={viewport} overview={overview} margin={margin} zoom={camera.zoom} />}
       </PanelBody>
       {!scene && <div className="absolute inset-0">

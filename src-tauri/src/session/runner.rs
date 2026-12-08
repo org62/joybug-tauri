@@ -402,11 +402,7 @@ pub fn run_debug_session(
     let host_etw_for_closure = host_etw.clone();
 
     let mut session_builder = connector.primary(&session_state)?
-        .on_exception(move |session, _pid, _tid, code, _address, first_chance, _parameters| {
-            if let Some(action) = session.state.lock().unwrap().exception_resume_action.take() {
-                return Ok(action);
-            }
-
+        .on_exception(move |_session, _pid, _tid, code, _address, first_chance, _parameters| {
             // Check per-code exception rules from settings. Only "pass" changes
             // the continue status; "stop" and "handled" both mean handled here
             // (on_event decides whether to pause via `exception_should_stop`).

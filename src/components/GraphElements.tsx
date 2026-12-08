@@ -1,7 +1,7 @@
 import { memo, useId } from "react";
 import type { GraphEdge } from "@/lib/functionGraph";
 import { HEADER_HEIGHT, NODE_BORDER, ROW_STYLE, type GraphScene, type SceneBlock, type SceneEdge } from "@/lib/layoutFunctionGraph";
-import { cn, INSTRUCTION_SELECTION_CLASS, PC_ROW_HIGHLIGHT_CLASS, STOP_ROW_HIGHLIGHT_CLASS } from "@/lib/utils";
+import { cn, INSTRUCTION_SELECTION_CLASS, PC_ROW_HIGHLIGHT_CLASS } from "@/lib/utils";
 import { InstructionLocationMarker } from "./InstructionLocationMarker";
 
 const DASH = "4 3";
@@ -48,8 +48,8 @@ export const GraphEdges = memo(function GraphEdges({ scene, activate }: {
   </svg>;
 });
 
-export const GraphNode = memo(function GraphNode({ node, selected, pc, stopAddress, select }: {
-  node: SceneBlock; selected: string | null; pc: string | null; stopAddress?: string | null; select: (address: string) => void;
+export const GraphNode = memo(function GraphNode({ node, selected, pc, select }: {
+  node: SceneBlock; selected: string | null; pc: string | null; select: (address: string) => void;
 }) {
   const { block, x, y, width, height } = node;
   return <section aria-label={`Basic block ${node.title}`} data-graph-block={block.start} data-selected={selected != null || undefined}
@@ -57,12 +57,12 @@ export const GraphNode = memo(function GraphNode({ node, selected, pc, stopAddre
     style={{ left: x, top: y, width, height, borderWidth: NODE_BORDER }}>
     <header title={block.start} className="flex items-center border-b bg-muted px-2 text-foreground" style={{ height: HEADER_HEIGHT }}>{node.title}</header>
     {block.instructions.map((row, i) => {
-      const atPc = row.address === pc, atStop = row.address === stopAddress, isSelected = row.address === selected;
-      return <div key={row.address} data-graph-row={row.address} data-pc={atPc || undefined} data-stop={atStop || undefined}
+      const atPc = row.address === pc, isSelected = row.address === selected;
+      return <div key={row.address} data-graph-row={row.address} data-pc={atPc || undefined}
         data-selected={isSelected || undefined} className={cn("relative whitespace-pre cursor-default",
-          isSelected ? INSTRUCTION_SELECTION_CLASS : atPc ? PC_ROW_HIGHLIGHT_CLASS : atStop ? STOP_ROW_HIGHLIGHT_CLASS : "hover:bg-muted/30")}
+          isSelected ? INSTRUCTION_SELECTION_CLASS : atPc ? PC_ROW_HIGHLIGHT_CLASS : "hover:bg-muted/30")}
         style={ROW_STYLE} onClick={() => select(row.address)}>
-        {(atPc || atStop) && <span className="absolute left-0 inset-y-0 inline-flex items-center"><InstructionLocationMarker pc={atPc} stop={atStop} /></span>}
+        {atPc && <span className="absolute left-0 inset-y-0 inline-flex items-center"><InstructionLocationMarker /></span>}
         <span className="text-muted-foreground">{node.addresses[i]}</span>{"  "}<span className={row.is_flow ? "text-syn-flow" : undefined}>{row.mnemonic}</span>{" "}{row.op_str}
       </div>;
     })}

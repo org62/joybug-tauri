@@ -31,7 +31,6 @@ export function ContextDisassemblyGraphView() {
   return <DisassemblyGraphView key={graphScope} scope={graphScope}
     target={address === null ? null : `0x${address.toString(16)}`} targetSequence={sequence} targetSelected={origin !== "follow"}
     pc={pauseLocation?.pc == null ? null : `0x${pauseLocation.pc.toString(16)}`}
-    stopAddress={pauseLocation?.stop == null ? null : `0x${pauseLocation.stop.toString(16)}`}
     onSelectInstruction={graphTarget.selectFromGraph} symbolStates={symbolStates}
     revision={patchState.revision} annotationRevision={annotationRevision} load={load} formatAddress={format} />;
 }

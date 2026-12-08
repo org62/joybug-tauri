@@ -168,8 +168,9 @@ pub fn convert_raw_context_to_serializable(
 pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> DebugEventInfo {
     use joybug_core::protocol_io::DebugEvent;
 
+    let can_pass_exception = event.can_pass_exception();
     match event {
-        DebugEvent::InitialBreakpoint { pid, tid, address } => DebugEventInfo {
+        DebugEvent::InitialBreakpoint { pid, tid, address, .. } => DebugEventInfo {
             event_type: "InitialBreakpoint".to_string(),
             process_id: *pid,
             thread_id: *tid,
@@ -178,6 +179,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, address
             ),
             can_continue: true,
+            can_pass_exception,
             address: Some(*address),
             context: None,
             exception_code: None,
@@ -193,6 +195,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, address
             ),
             can_continue: true,
+            can_pass_exception,
             address: Some(*address),
             context: None,
             exception_code: None,
@@ -221,6 +224,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                     .unwrap_or_else(|| "Unknown".to_string())
             ),
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -233,6 +237,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
             thread_id: *tid,
             details: format!("Detached from PID {pid}: {reason}"),
             can_continue: false,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -255,6 +260,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
             // Resumable in the sense the UI cares about: when the session pauses on
             // this event, Go/Stop is what releases the zombie and ends the run.
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -276,6 +282,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 format!("Thread created: PID={pid}, TID={tid}, Start Address=0x{start_address:X}")
             },
             can_continue: true,
+            can_pass_exception,
             address: (!pause_requested).then_some(*start_address),
             context: None,
             exception_code: None,
@@ -295,6 +302,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, exit_code
             ),
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -322,6 +330,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                     .unwrap_or_else(|| "Unknown".to_string())
             ),
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -341,6 +350,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, base_of_dll
             ),
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -356,6 +366,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, address
             ),
             can_continue: true,
+            can_pass_exception,
             address: Some(*address),
             context: None,
             exception_code: None,
@@ -377,6 +388,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                     pid, tid, address, dr_index, bp_type
                 ),
                 can_continue: true,
+                can_pass_exception,
                 address: if is_execute { Some(*address) } else { None },
                 context: None,
                 exception_code: None,
@@ -400,6 +412,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, code, address, first_chance
             ),
             can_continue: true,
+            can_pass_exception,
             address: Some(*address),
             context: None,
             exception_code: Some(*code),
@@ -412,6 +425,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
             thread_id: *tid,
             details: format!("Debug output: PID={}, TID={}, Output={}", pid, tid, output),
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -432,6 +446,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, error, event_type
             ),
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -452,6 +467,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, kind, address
             ),
             can_continue: true,
+            can_pass_exception,
             address: Some(*address),
             context: None,
             exception_code: None,
@@ -467,6 +483,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
                 pid, tid, kind, message
             ),
             can_continue: false,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,
@@ -479,6 +496,7 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
             thread_id: *tid,
             details: format!("Unknown debug event (code={}): {}", debug_event_code, error),
             can_continue: true,
+            can_pass_exception,
             address: None,
             context: None,
             exception_code: None,

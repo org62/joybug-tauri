@@ -384,7 +384,7 @@ test.describe("Assembly Patching", () => {
         expect(p.length).toBe(1);
       }).toPass({ timeout: 5_000 });
 
-      // Stop-site and PC highlights outrank the patch background.
+      // When the stop site is also the PC, the PC highlight outranks the patch background.
       const patches = await getPatches(page, sessionId);
       expect(patches[0].is_applied).toBe(true);
 

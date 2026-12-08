@@ -53,8 +53,8 @@ function chooseDestination(edge: SceneEdge, viewport: HTMLDivElement, point: Poi
   return distance(edge.tail) <= distance(edge.head);
 }
 
-export function DisassemblyGraphScene({ scene, target, targetSequence, targetSelected, pc, stopAddress, onSelectInstruction, viewport, overview, margin, zoom }: {
-  scene: GraphScene; target: string | null; targetSequence?: number; targetSelected: boolean; pc: string | null; stopAddress?: string | null;
+export function DisassemblyGraphScene({ scene, target, targetSequence, targetSelected, pc, onSelectInstruction, viewport, overview, margin, zoom }: {
+  scene: GraphScene; target: string | null; targetSequence?: number; targetSelected: boolean; pc: string | null;
   onSelectInstruction?: (address: string) => void;
   viewport: HTMLDivElement; overview: RefObject<HTMLDivElement>; margin: number; zoom: number;
 }) {
@@ -107,12 +107,11 @@ export function DisassemblyGraphScene({ scene, target, targetSequence, targetSel
   }, [onSelectInstruction]);
   const nodes = useMemo(() => {
     const pcBlock = pc && scene.rows.get(pc)?.block;
-    const stopBlock = stopAddress && scene.rows.get(stopAddress)?.block;
     const selectedBlock = selected && scene.rows.get(selected)?.block;
     return Array.from(scene.blocks, ([start, node]) => <GraphNode key={start} node={node} select={selectRow}
-      pc={start === pcBlock ? pc : null} stopAddress={start === stopBlock ? stopAddress : null}
+      pc={start === pcBlock ? pc : null}
       selected={start === selectedBlock ? selected : null} />);
-  }, [scene, pc, stopAddress, selected, selectRow]);
+  }, [scene, pc, selected, selectRow]);
   // Clip the unscaled layout box: transforms can extend scroll bounds but do
   // not shrink them. Only this scaled footprint should size the native scroller.
   return <div ref={region} data-graph-zoom={zoom} className="relative overflow-clip font-mono text-data" tabIndex={0}

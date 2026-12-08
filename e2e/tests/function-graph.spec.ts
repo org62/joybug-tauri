@@ -188,9 +188,13 @@ test.describe("Disassembly Graph", () => {
       const initial = await waitForPauseOn(page, sessionId, "InitialBreakpoint");
       const initialLocation = await pausedLocation(page, sessionId);
       expect(initialLocation.stop).toBe(va(initial.address));
-      await expect(listingRow(page, initialLocation.pc)).toHaveAttribute("data-pc", "", POLL);
-      if (initialLocation.pc !== initialLocation.stop) {
-        await expect(listingRow(page, initialLocation.stop!)).toHaveAttribute("data-highlight", "stop", POLL);
+      const locationGlyph = { name: /resume PC|stop site/i };
+      await expect(listingRow(page, initialLocation.pc).getByRole("img", { name: "Resume PC", exact: true })).toBeVisible(POLL);
+      await expect(page.locator(ASM_ROW).getByRole("img", locationGlyph)).toHaveCount(1);
+      if (initialLocation.stop && initialLocation.pc !== initialLocation.stop) {
+        const stopRow = listingRow(page, initialLocation.stop);
+        await expect(stopRow).toBeVisible();
+        await expect(stopRow).not.toHaveAttribute("data-highlight", "stop");
       }
       await waitForModuleSymbols(page, sessionId, "hello_c", { minSymbolCount: 1 });
       const entry = va(await waitForSymbolVa(page, sessionId, "hello_c", "compute"));
@@ -250,7 +254,7 @@ test.describe("Disassembly Graph", () => {
       await continueSession(page, sessionId);
       await waitForStatus(page, sessionId, "Running");
       await expect(page.locator(pcRows)).toHaveCount(0, POLL);
-      await expect(page.locator('[data-graph-row][data-stop="true"]')).toHaveCount(0);
+      await expect(page.locator("[data-graph-row]").getByRole("img", locationGlyph)).toHaveCount(0);
       await expect(block(page, entry)).toBeVisible();
       let fresh = "";
       await withHeldLayout(page, entry, async () => {
@@ -263,13 +267,12 @@ test.describe("Disassembly Graph", () => {
         const { stop, pc } = await pausedLocation(page, sessionId);
         expect(stop).toBe(va(restarted.address));
         fresh = pc;
-        // A program's own INT3 can report a stop site one instruction behind
-        // the resume PC. Both rows matter, but only the latter is current PC.
-        if (stop && stop !== pc) {
-          await expect(graphRow(page, stop)).toHaveAttribute("data-stop", "true", POLL);
-          await expect(page.locator(`[data-graph-row="${stop}"][data-pc]`)).toHaveCount(0);
-        }
+        // The graph still opens at the event site, but only the register PC
+        // gets a location glyph, even when the two are adjacent instructions.
+        if (stop && stop !== pc) await expect(graphRow(page, stop)).toBeVisible(POLL);
         await expect(page.locator(pcRows)).toHaveAttribute("data-graph-row", fresh, POLL);
+        await expect(graphRow(page, pc).getByRole("img", { name: "Resume PC", exact: true })).toBeVisible(POLL);
+        await expect(page.locator("[data-graph-row]").getByRole("img", locationGlyph)).toHaveCount(1);
       });
       await expect(page.locator(pcRows)).toHaveAttribute("data-graph-row", fresh, POLL);
       await expect(block(page, entry)).toHaveCount(0);

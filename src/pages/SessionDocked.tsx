@@ -292,8 +292,7 @@ export default function SessionDocked() {
   const { reverseLookup } = useKeybindingContext();
   const { registerCommands, setOpen, enterSubInput } = useCommandPaletteContext();
 
-  // Pass-exception only makes sense while paused on an exception event.
-  const canPassException = canStep && session?.current_event?.event_type === "Exception";
+  const canPassException = canStep && isPausedSession(session?.status) && session?.current_event?.can_pass_exception === true;
 
   const isPaused = isPausedSession(displayStatus);
   // A "just launch" (run-only) sandbox session has no host-queryable process —
@@ -623,7 +622,7 @@ export default function SessionDocked() {
 
     return registerCommands(commands);
   }, [
-    canStart, canStop, canPause, canStep, canDump, canUseMemoryOps, session?.current_event?.event_type, platform.os, visibleTabs,
+    canStart, canStop, canPause, canStep, canPassException, canDump, canUseMemoryOps, platform.os, visibleTabs,
     handleStart, handleStop, handleRestart, handlePause, handleCreateDump,
     handleGo, handleGoPassException, handleStepIn, handleStepOver, handleStepOut,
     handleNavigateToDisassembly, handleNavigateToMemory,
@@ -741,7 +740,7 @@ export default function SessionDocked() {
   }, [platform, visibleTabs, allowsTab, dynamicTabContent, tabContentFactory, placement]);
 
   const getStatusBadge = (status: SessionStatus) => (
-    <SessionStatusBadge status={status} openLabel="Open (non-invasive)" />
+    <SessionStatusBadge status={status} openLabel="Open (non-invasive)" pauseDetails={session?.current_event?.details} />
   );
 
   if (isLoading || (session && session.id !== sessionId)) {

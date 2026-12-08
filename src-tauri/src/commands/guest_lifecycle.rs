@@ -394,7 +394,7 @@ mod tests {
         let session = staging_session();
         let mut state = session.lock().unwrap();
         state.guest_lifecycle.current.as_mut().unwrap().1.activate();
-        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 51, tid: 51, address: 4 });
+        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 51, tid: 51, address: 4, native_exception: false });
         state.status = SessionStatusUI::Paused;
         let receiver = state.ui_receiver.take().unwrap();
         let retired = terminate_on_ingress(&mut state).expect("missing attempt");
@@ -484,7 +484,7 @@ mod tests {
         assert!(phase.activate());
         let original = attempt.clone();
         state.status = SessionStatusUI::Running;
-        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 21, tid: 22, address: 0 });
+        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 21, tid: 22, address: 0, native_exception: false });
         let (target, pid) = PinnedConnector::for_event(&mut state).unwrap().unwrap();
         drop(state);
 
@@ -493,7 +493,7 @@ mod tests {
         let (Some(retired), _) = revoke(&session, Stop::Restart).unwrap() else { panic!("missing attempt") };
         assert!(Arc::ptr_eq(&original, &retired.attempt));
         let mut state = session.lock().unwrap();
-        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 31, tid: 32, address: 0 });
+        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 31, tid: 32, address: 0, native_exception: false });
         assert!(PinnedConnector::for_event(&mut state).is_err());
         assert_eq!(original.progress.lock().unwrap().users, 1);
         let PinnedConnector::Guest(guard) = target else { panic!("guest control captured a desktop endpoint") };
@@ -514,7 +514,7 @@ mod tests {
         assert!(PinnedConnector::for_event(&mut state).unwrap().is_none());
         state.status = SessionStatusUI::Running;
         state.server_url = "127.0.0.1:40001".into();
-        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 21, tid: 21, address: 0 });
+        state.current_event = Some(joybug_core::protocol::DebugEvent::InitialBreakpoint { pid: 21, tid: 21, address: 0, native_exception: false });
         let (target, pid) = PinnedConnector::for_event(&mut state).unwrap().unwrap();
         state.server_url = "127.0.0.1:40002".into();
         state.current_event = None;

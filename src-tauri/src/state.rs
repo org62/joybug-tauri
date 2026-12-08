@@ -519,6 +519,7 @@ pub struct DebugEventInfo {
     pub thread_id: u32,
     pub details: String,
     pub can_continue: bool,
+    pub can_pass_exception: bool,
     pub address: Option<u64>,
     pub context: Option<SerializableThreadContext>,
     pub exception_code: Option<u32>,
@@ -636,8 +637,6 @@ pub struct SessionStateUI {
     // Bookmarks
     pub bookmarks: Vec<BookmarkInfo>,
 
-    /// Explicit Go decision for the paused exception; absent on automatic continues.
-    pub exception_resume_action: Option<joybug_core::protocol_io::ExceptionAction>,
     /// Decoded record of the current `Exception` event (set in `on_event`,
     /// cleared on every new event). Attached to `current_event` in
     /// `to_debug_session`.
@@ -757,7 +756,6 @@ impl SessionStateUI {
             patches_revision: 0,
             symbol_overrides: Vec::new(),
             bookmarks: Vec::new(),
-            exception_resume_action: None,
             exception_detail: None,
             callstack_cache: CallStackCache::new(),
             source_step: None,
@@ -808,7 +806,6 @@ impl SessionStateUI {
         self.effective_launch_command = None;
         self.effective_working_directory = None;
 
-        self.exception_resume_action = None;
         self.exception_detail = None;
         self.callstack_cache.clear();
         self.source_step = None;

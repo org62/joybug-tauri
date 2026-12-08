@@ -1,10 +1,11 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { test, expect, navigateTo } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, fixtureExe } from "../helpers/session-helpers";
+import { createAndStartSession, cleanupSession, fixtureExe, invoke } from "../helpers/session-helpers";
 import { IS_WINDOWS } from "../helpers/launch-commands";
 import {
   waitForPaused,
   waitForPauseOn,
-  continueSession,
   goAndWaitForPause,
   configureMinimalStopSettings,
   restoreDefaultSettings,
@@ -82,13 +83,49 @@ test.describe("Exception log", () => {
     }
   });
 
+  test("an explicit Pass delivers the initial Windows breakpoint", async ({ tauriPage: page }) => {
+    test.skip(!IS_WINDOWS, "Windows attach breakpoint");
+    await configureMinimalStopSettings(page, { stop_on_process_exit: true });
+    const target = spawn(fixtureExe("seh_break_c"), ["attach"], { windowsHide: true });
+    let sessionId: string | undefined;
+    try {
+      await once(target, "spawn");
+      let output = "";
+      target.stdout.setEncoding("utf8").on("data", chunk => { output += chunk; });
+      await expect.poll(() => output.trim()).toBe("ready");
+
+      sessionId = await invoke(page, "create_debug_session", {
+        name: "Pass initial breakpoint", launchCommand: fixtureExe("seh_break_c"),
+        attachPid: target.pid, serverUrl: "", isLocalRun: true,
+      });
+      await invoke(page, "start_debug_session", { sessionId });
+      await navigateTo(page, `/session/${sessionId}`);
+      await waitForPauseOn(page, sessionId!, "InitialBreakpoint");
+      await page.getByRole("button", { name: "Go options" }).click();
+      await page.getByRole("menuitem", { name: /Go \(Pass Exception\)/ }).click();
+
+      const exit = await waitForPauseOn(page, sessionId!, "ProcessExited");
+      expect(exit.details).toMatch(/\b0x2B\b/); // Only the target's breakpoint handler exits 43.
+    } finally {
+      try {
+        if (sessionId) await cleanupSession(page, sessionId);
+      } finally {
+        target.kill();
+      }
+    }
+  });
+
   test("Go (Pass Exception) delivers a target-owned breakpoint to its SEH handler", async ({ tauriPage: page }) => {
     test.skip(!IS_WINDOWS, "Windows structured exception handling");
     await configureMinimalStopSettings(page, { stop_on_process_exit: true });
     const sessionId = await createAndStartSession(page, "Pass target breakpoint", fixtureExe("seh_break_c"));
     try {
       await waitForPauseOn(page, sessionId, "InitialBreakpoint");
-      await continueSession(page, sessionId);
+      await page.getByRole("button", { name: "Go options" }).click();
+      const passItem = page.getByRole("menuitem", { name: /Go \(Pass Exception\)/ });
+      await expect(passItem).toBeVisible();
+      await expect(passItem).not.toHaveAttribute("aria-disabled", "true");
+      await page.getByRole("menuitem", { name: /Go \(Handle Exception\)/ }).click();
 
       const stop = await waitForPauseOn(page, sessionId, "Exception");
       expect(stop.exception.code).toBe(0x80000003);

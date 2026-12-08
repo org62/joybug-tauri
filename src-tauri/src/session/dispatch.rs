@@ -285,21 +285,16 @@ fn process_command(
 ) -> CommandResult {
     match command {
         UICommand::Go | UICommand::GoPassException => {
-            use joybug_core::protocol_io::{DebugEvent, ExceptionAction};
             let pass = matches!(command, UICommand::GoPassException);
-            let exception = matches!(event, DebugEvent::Exception { .. });
-            if pass && !exception {
+            if event.can_pass_exception() {
+                session.set_exception_resume(pass);
+            } else if pass {
                 report_step_error(session, app_handle_clone, "No guest exception to pass at this stop");
                 return CommandResult::Continue;
             }
             debug!(pass_exception = pass, "Continuing execution");
             if let Some(handle) = app_handle_clone.as_ref() {
                 let mut s = session.state.lock().unwrap();
-                s.exception_resume_action = exception.then_some(if pass {
-                    ExceptionAction::PassToApplication
-                } else {
-                    ExceptionAction::HandledByDebugger
-                });
                 s.status = SessionStatusUI::Running;
                 s.selected_tid = None;
                 drop(s);

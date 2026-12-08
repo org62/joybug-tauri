@@ -22,10 +22,6 @@ export const LINK_VALUE_CLASS = "text-syn-link cursor-pointer hover:underline"
 export const PC_ROW_HIGHLIGHT_CLASS =
   "bg-syn-state/[0.12] shadow-[inset_2px_0_0_var(--syn-state)]"
 
-// A stop may have advanced the resume PC (e.g. a program's own INT3). Keep
-// its dashed outline distinct from the PC's solid bar and from user selection.
-export const STOP_ROW_HIGHLIGHT_CLASS =
-  "bg-syn-state/[0.07] outline-dashed outline-1 -outline-offset-1 outline-syn-state/50"
 export const INSTRUCTION_SELECTION_CLASS =
   "bg-foreground/10 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--ring)_50%,transparent)]"
 

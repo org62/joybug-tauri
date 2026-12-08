@@ -141,6 +141,7 @@ export interface DebugEventInfo {
   thread_id: number;
   details: string;
   can_continue: boolean;
+  can_pass_exception: boolean;
   address?: number;
   context?: SerializableThreadContext;
   exception_code?: number;
@@ -150,7 +151,7 @@ export interface DebugEventInfo {
 }
 
 /** The event site belongs to the thread that stopped. Switching threads keeps
- * the new thread's resume register but drops the other thread's stop marker. */
+ * the new thread's resume register but drops the other thread's stop address. */
 export interface PauseLocation {
   pc: bigint | null;
   stop: bigint | null;

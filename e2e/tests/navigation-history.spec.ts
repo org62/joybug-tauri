@@ -37,7 +37,7 @@ async function expectInitialLocation(page: Page, sessionId: string): Promise<big
   await expect(page.locator(`${PC_ROW}[data-address="${rowAddress(pc)}"]`)).toBeVisible({ timeout: 10_000 });
   const { stop_address } = await invoke(page, "get_debug_session", { sessionId });
   if (stop_address == null) return BigInt(pc);
-  await expect(page.locator(`${ASM_ROW}[data-stop][data-address="${rowAddress(BigInt(stop_address))}"]`)).toBeVisible();
+  await expect(page.locator(`${ASM_ROW}[data-address="${rowAddress(BigInt(stop_address))}"]`)).toBeVisible();
   return BigInt(stop_address);
 }
 

@@ -12,7 +12,7 @@ import { Label } from "./ui/label";
 import { Cpu, ArrowLeft, ArrowRight, RefreshCw, ChevronRight, Circle, CircleDot, Wrench, Copy, Bookmark, FileCode, HardDrive, LocateFixed, Zap, Undo2, Ellipsis, Crosshair, Play } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
 import { pseudocodeNavigation, sourceNavigation, type DisassemblyGraphTarget, type NavigationChannel } from "@/lib/navigationStore";
-import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS, STOP_ROW_HIGHLIGHT_CLASS, INSTRUCTION_SELECTION_CLASS } from "@/lib/utils";
+import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS, INSTRUCTION_SELECTION_CLASS } from "@/lib/utils";
 import { InstructionLocationMarker } from "./InstructionLocationMarker";
 import { useAssemblyView, buildAsmRows, Instruction, AsmDisassembleFn, type AsmRow, type AsmModuleRange } from "@/hooks/useAssemblyView";
 import { buildJumpLayout, type JumpRoute } from "@/lib/jumpLayout";
@@ -678,7 +678,6 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
     return row?.jump_target ?? row?.mem_ref ?? null;
   })();
   const pcKey = pcAddress !== null ? `0X${pcAddress.toString(16).toUpperCase()}` : null;
-  const stopKey = stopAddress == null ? null : `0X${stopAddress.toString(16).toUpperCase()}`;
 
   return (
     <DockPanel ref={containerRef} tabIndex={-1} data-testid="assembly-panel">
@@ -919,7 +918,6 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
               <InstructionRow
                 instruction={inst}
                 isPC={isPC}
-                isStop={instAddrUpper === stopKey}
                 emulationOrigin={!!disassemble && isPC}
                 isGhostPC={isGhostPC}
                 rowTrace={rowTrace}
@@ -1188,7 +1186,6 @@ interface InstructionRowProps {
   onRouteHover: (route: JumpRoute | null) => void;
   instruction: Instruction;
   isPC: boolean;
-  isStop: boolean;
   emulationOrigin: boolean;
   /** Where the lightning emulation stopped — the instruction that runs next. */
   isGhostPC: boolean;
@@ -1221,7 +1218,7 @@ const COLUMN_GRIP_CLASS = "w-1 shrink-0 self-stretch cursor-col-resize hover:bg-
 
 // Row background per highlight state. Precedence is the order of the ladder in
 // InstructionRow — a new state slots in as one line there plus one entry here.
-type RowHighlight = "selected" | "hover-target" | "pc" | "stop" | "ghost-pc" | "patched" | "executed";
+type RowHighlight = "selected" | "hover-target" | "pc" | "ghost-pc" | "patched" | "executed";
 // Tints are a *light* hue at *low* alpha rather than a dark hue at medium alpha:
 // over the near-black dark background, dark-hue fills (yellow-900/40 and friends)
 // desaturate into mud, while a light hue at ~10% stays chromatic and clean.
@@ -1229,7 +1226,6 @@ const ROW_HIGHLIGHT_BG: Record<RowHighlight, string> = {
   selected: INSTRUCTION_SELECTION_CLASS,
   "hover-target": "bg-syn-link/10",
   pc: PC_ROW_HIGHLIGHT_CLASS,
-  stop: STOP_ROW_HIGHLIGHT_CLASS,
   // Half the PC tint: "execution would be here after the lightning run" —
   // same hue so it reads as a PC, half the weight so it never competes with it.
   "ghost-pc": "bg-syn-state/[0.06] shadow-[inset_2px_0_0_color-mix(in_oklab,var(--syn-state)_50%,transparent)]",
@@ -1239,7 +1235,7 @@ const ROW_HIGHLIGHT_BG: Record<RowHighlight, string> = {
   executed: "bg-syn-covered/[0.07]",
 };
 
-const InstructionRow = memo(function InstructionRow({ instruction, isPC, isStop, emulationOrigin, isGhostPC, rowTrace, isSelected, isHoverTarget, rowRoute, onRouteHover, hasBreakpoint, isPatched, showBytes, columnWidths, onClick, onMouseDown, onMouseEnter, onJumpTargetClick, onJumpTargetHover, onMemRefClick, onContextMenu, addressFormatter, onTraceHover, onTraceMove, onTraceLeave }: InstructionRowProps) {
+const InstructionRow = memo(function InstructionRow({ instruction, isPC, emulationOrigin, isGhostPC, rowTrace, isSelected, isHoverTarget, rowRoute, onRouteHover, hasBreakpoint, isPatched, showBytes, columnWidths, onClick, onMouseDown, onMouseEnter, onJumpTargetClick, onJumpTargetHover, onMemRefClick, onContextMenu, addressFormatter, onTraceHover, onTraceMove, onTraceLeave }: InstructionRowProps) {
   // The first column always shows the address, reformatted per the PE viewer's
   // address mode (VA/RVA/file). Symbols render as label rows above, not here.
   const addressText =
@@ -1295,7 +1291,6 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isStop,
     isSelected ? "selected"
     : isHoverTarget ? "hover-target"
     : isPC ? "pc"
-    : isStop ? "stop"
     : isGhostPC ? "ghost-pc"
     : isPatched ? "patched"
     : rowTrace ? "executed"
@@ -1308,7 +1303,6 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isStop,
       data-highlight={highlight}
       data-selected={isSelected ? "" : undefined}
       data-pc={isPC && !emulationOrigin ? "" : undefined}
-      data-stop={isStop ? "" : undefined}
       data-patched={isPatched ? "" : undefined}
       data-invalid={is_invalid ? "" : undefined}
       className={cn(
@@ -1347,7 +1341,7 @@ const InstructionRow = memo(function InstructionRow({ instruction, isPC, isStop,
       {/* A file emulation starts at a chosen row, never at a live CPU PC. */}
       <span className="w-4 shrink-0 flex items-center text-syn-state">
         {emulationOrigin ? <span title="Emulation origin"><ChevronRight className="size-3" /></span>
-          : <InstructionLocationMarker pc={isPC} stop={isStop} />}
+          : isPC && <InstructionLocationMarker />}
       </span>
 
       {/* Breakpoint indicator */}
