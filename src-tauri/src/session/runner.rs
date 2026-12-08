@@ -403,16 +403,8 @@ pub fn run_debug_session(
 
     let mut session_builder = connector.primary(&session_state)?
         .on_exception(move |session, _pid, _tid, code, _address, first_chance, _parameters| {
-            // Read and clear pass_exception_on_continue flag from state
-            let pass = {
-                let mut state = session.state.lock().unwrap();
-                let flag = state.pass_exception_on_continue;
-                state.pass_exception_on_continue = false;
-                flag
-            };
-
-            if pass {
-                return Ok(joybug_core::protocol_io::ExceptionAction::PassToApplication);
+            if let Some(action) = session.state.lock().unwrap().exception_resume_action.take() {
+                return Ok(action);
             }
 
             // Check per-code exception rules from settings. Only "pass" changes
@@ -494,7 +486,7 @@ pub fn run_debug_session(
                 && !matches!(
                     event,
                     joybug_core::protocol_io::DebugEvent::ProcessCreated { .. }
-                        | joybug_core::protocol_io::DebugEvent::ThreadCreated { .. }
+                        | joybug_core::protocol_io::DebugEvent::ThreadCreated { pause_requested: false, .. }
                         | joybug_core::protocol_io::DebugEvent::DllLoaded { .. }
                         | joybug_core::protocol_io::DebugEvent::Output { .. }
                 )
@@ -725,7 +717,9 @@ pub fn run_debug_session(
                 let should_pause = match event {
                     joybug_core::protocol_io::DebugEvent::ProcessCreated { .. } => settings.stop_on_process_create,
                     joybug_core::protocol_io::DebugEvent::ProcessExited { .. } => settings.stop_on_process_exit,
-                    joybug_core::protocol_io::DebugEvent::ThreadCreated { .. } => settings.stop_on_thread_create,
+                    joybug_core::protocol_io::DebugEvent::ThreadCreated { pause_requested, .. } => {
+                        *pause_requested || settings.stop_on_thread_create
+                    }
                     joybug_core::protocol_io::DebugEvent::ThreadExited { .. } => settings.stop_on_thread_exit,
                     joybug_core::protocol_io::DebugEvent::DllLoaded { .. } => settings.stop_on_dll_load,
                     joybug_core::protocol_io::DebugEvent::DllUnloaded { .. } => settings.stop_on_dll_unload,

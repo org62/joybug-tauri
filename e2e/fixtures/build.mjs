@@ -183,6 +183,7 @@ function main() {
   compileC("hello_c");
   compileC("watch_c");
   compileC("crash_c");
+  compileC("seh_break_c");
   compileC("echo_c");
   compileC("sleeper_c");
   // 32-bit build of the same program for the WOW64 spec.

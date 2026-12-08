@@ -265,16 +265,18 @@ pub fn debug_event_to_info(event: &joybug_core::protocol_io::DebugEvent) -> Debu
             pid,
             tid,
             start_address,
+            pause_requested,
         } => DebugEventInfo {
             event_type: "ThreadCreated".to_string(),
             process_id: *pid,
             thread_id: *tid,
-            details: format!(
-                "Thread created: PID={}, TID={}, Start Address=0x{:X}",
-                pid, tid, start_address
-            ),
+            details: if *pause_requested {
+                format!("Pause requested: PID={pid}, TID={tid}")
+            } else {
+                format!("Thread created: PID={pid}, TID={tid}, Start Address=0x{start_address:X}")
+            },
             can_continue: true,
-            address: Some(*start_address),
+            address: (!pause_requested).then_some(*start_address),
             context: None,
             exception_code: None,
             exception_first_chance: None,

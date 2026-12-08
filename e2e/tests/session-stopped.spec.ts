@@ -15,9 +15,10 @@ import {
   restoreDefaultSettings,
   continueSession,
   setArmedBreakpoint,
+  waitForSymbolVa,
 } from "../helpers/wait-helpers";
 import { ASM_PANEL } from "../helpers/selectors";
-import { exitCmd, dataDir, IS_WINDOWS } from "../helpers/launch-commands";
+import { exitCmd, dataDir, DORMANT_SYMBOL, IS_WINDOWS } from "../helpers/launch-commands";
 // The literal the panels render — imported so the test can't drift from the UI.
 import { NO_PROCESS_HINT } from "../../src/components/ui/empty-state";
 
@@ -89,10 +90,10 @@ test.describe("Session stopped", () => {
       sessionId = await createAndStartSession(page, "Stopped Edits");
       await waitForPaused(page, sessionId);
 
-      // Arm the reported stop site, not the next instruction to execute.
-      const { stop_address } = await session(page, sessionId);
-      await setArmedBreakpoint(page, sessionId, stop_address);
-      await invoke(page, "add_bookmark", { sessionId, kind: "value", address: stop_address, valueType: "U32", name: "bm" });
+      // Keep a real persistent breakpoint armed through exit, without hitting it.
+      const address = await waitForSymbolVa(page, sessionId, ...DORMANT_SYMBOL);
+      await setArmedBreakpoint(page, sessionId, address);
+      await invoke(page, "add_bookmark", { sessionId, kind: "value", address, valueType: "U32", name: "bm" });
       await expect(async () => {
         expect((await session(page, sessionId!)).bookmarks).toHaveLength(1);
       }).toPass({ timeout: 10_000, intervals: [50, 100] });
@@ -179,8 +180,8 @@ test.describe("Session stopped", () => {
         // Exercise the terminal-status path without depending on an installed/missing DLL.
         sessionId = await createAndStartSession(page, "Loader Status", exitCmd(-1_073_741_515));
         await waitForPaused(page, sessionId);
-        const { stop_address } = await session(page, sessionId);
-        await setArmedBreakpoint(page, sessionId, stop_address);
+        const address = await waitForSymbolVa(page, sessionId, ...DORMANT_SYMBOL);
+        await setArmedBreakpoint(page, sessionId, address);
         const breakpointId = (await session(page, sessionId)).breakpoints[0].id;
         await continueSession(page, sessionId);
 

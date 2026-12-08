@@ -28,10 +28,10 @@ export function dataDir(): string {
 
 /** Absolute path to a built debuggee fixture (see e2e/fixtures/build.mjs).
  *  `hello_c32` is the 32-bit (WOW64) build of hello_c; `overlap_asm` carries
- *  hand-encoded overlapping code. The MASM and WOW64 fixtures only exist on
- *  Windows, `signal_c` (POSIX signals) only off it. */
+ *  hand-encoded overlapping code. The MASM, WOW64 and SEH fixtures only exist
+ *  on Windows, `signal_c` (POSIX signals) only off it. */
 export function fixtureExe(
-  name: "hello_c" | "hello_asm" | "overlap_asm" | "watch_c" | "crash_c" | "hello_c32" | "echo_c" | "sleeper_c" | "signal_c",
+  name: "hello_c" | "hello_asm" | "overlap_asm" | "watch_c" | "crash_c" | "seh_break_c" | "hello_c32" | "echo_c" | "sleeper_c" | "signal_c",
 ): string {
   return path.resolve(__dirname, "..", "fixtures", "bin", `${name}${IS_WINDOWS ? ".exe" : ""}`);
 }
@@ -77,6 +77,11 @@ export const INITIAL_BP_MODULE = IS_WINDOWS ? "ntdll" : "echo_c";
  *  no `__`-alias at the same address, so a label at it names exactly it. */
 export const SYSTEM_SYMBOL = IS_WINDOWS ? "ntdll!NtClose" : "libc!getppid";
 export const SYSTEM_SYMBOL_NAME = IS_WINDOWS ? /NtClose/ : /getppid/;
+
+/** An ordinary instruction the short-lived session fixtures will never execute. */
+export const DORMANT_SYMBOL: readonly [string, string] = IS_WINDOWS
+  ? ["ntdll", "NtShutdownSystem"]
+  : ["libc", "reboot"];
 
 /** A module with plenty of embedded strings for the Strings view to scan, and
  *  a word it is sure to contain. */
