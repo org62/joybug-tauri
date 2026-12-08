@@ -81,10 +81,13 @@ pub(crate) fn remove_symbol_override(state_arc: &Arc<Mutex<SessionStateUI>>, mod
 /// store is read once per session, then written only on real transitions.
 fn with_failed_symbols(
     state_arc: &Arc<Mutex<SessionStateUI>>,
+    expected_target: Option<(u64, u32)>,
     mutate: impl FnOnce(&mut Vec<String>, ModuleNames) -> bool,
 ) {
     let saved = {
         let mut state = state_arc.lock().unwrap();
+        if expected_target.is_some_and(|(run, pid)| state.activity.id() != run ||
+            state.current_event.as_ref().map(|e| e.pid()).or(state.open_pid) != Some(pid)) { return; }
         if state.failed_symbols_cache.is_none() {
             let stored = crate::symbol_store::load_failed_symbols(&state.target_store_key());
             state.failed_symbols_cache = Some(stored);
@@ -104,9 +107,11 @@ fn with_failed_symbols(
 /// status list (e.g. unloaded DLLs) keep their entries.
 pub(crate) fn sync_failed_symbols(
     state_arc: &Arc<Mutex<SessionStateUI>>,
+    run: u64,
+    pid: u32,
     statuses: &[ModuleSymbolStatus],
 ) {
-    with_failed_symbols(state_arc, |stored, names| {
+    with_failed_symbols(state_arc, Some((run, pid)), |stored, names| {
         let mut changed = false;
         for s in statuses {
             match &s.state {
@@ -144,7 +149,7 @@ pub(crate) fn forget_failed_symbol(state_arc: &Arc<Mutex<SessionStateUI>>, modul
     }) else {
         return;
     };
-    with_failed_symbols(state_arc, |stored, _| {
+    with_failed_symbols(state_arc, None, |stored, _| {
         let before = stored.len();
         stored.retain(|m| m != &short);
         stored.len() != before

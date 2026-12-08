@@ -48,6 +48,18 @@ pub struct CoalescedJobs {
 }
 
 impl CoalescedJobs {
+    /// Time the worker, not admission: replacing a pending request starts no
+    /// activity; cancelling the current one keeps it visible until it exits.
+    pub(crate) fn request_tracked(
+        &self, key: &str, run: crate::activity::ActivityRun, kind: crate::activity::ActivityKind,
+        job: impl FnOnce(&Cancel) + Send + 'static,
+    ) {
+        self.request(key, move |cancel| {
+            let _activity = run.begin(kind);
+            job(cancel);
+        });
+    }
+
     /// Run `job` for `key` in the background, superseding whatever is running
     /// or waiting for that key.
     pub fn request(&self, key: &str, job: impl FnOnce(&Cancel) + Send + 'static) {
@@ -101,12 +113,15 @@ mod tests {
     #[test]
     fn a_newer_request_cancels_the_running_job_and_only_the_last_one_waiting_runs() {
         let jobs = CoalescedJobs::default();
+        use crate::activity::{ActivityKind::ImagePatches, ActivityRun};
+        let old = ActivityRun::new("session", None);
+        let new = ActivityRun::new("session", None);
         let (events, log) = mpsc::channel::<&'static str>();
         let (started, first_started) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
 
         let first = events.clone();
-        jobs.request("k", move |cancel| {
+        jobs.request_tracked("k", old.clone(), ImagePatches, move |cancel| {
             started.send(()).unwrap();
             released.recv_timeout(WAIT).unwrap();
             first.send(if cancel.is_cancelled() { "first: cancelled" } else { "first: finished" }).unwrap();
@@ -115,13 +130,26 @@ mod tests {
 
         // Two more arrive while the first is still running.
         let second = events.clone();
-        jobs.request("k", move |_| second.send("second").unwrap());
+        jobs.request_tracked("k", new.clone(), ImagePatches, move |_| second.send("second").unwrap());
         let third = events.clone();
-        jobs.request("k", move |cancel| third.send(if cancel.is_cancelled() { "third: cancelled" } else { "third" }).unwrap());
+        let (release_third, third_wait) = mpsc::channel();
+        jobs.request_tracked("k", new.clone(), ImagePatches, move |cancel| {
+            third.send(if cancel.is_cancelled() { "third: cancelled" } else { "third" }).unwrap();
+            third_wait.recv_timeout(WAIT).unwrap();
+        });
+        assert_eq!(old.count(ImagePatches), 1, "cancelled worker still draining");
+        assert_eq!(new.count(ImagePatches), 0, "pending requests aren't workers");
         release.send(()).unwrap();
 
         assert_eq!(log.recv_timeout(WAIT), Ok("first: cancelled"));
         assert_eq!(log.recv_timeout(WAIT), Ok("third"));
+        assert_eq!(old.count(ImagePatches), 0);
+        assert_eq!(new.count(ImagePatches), 1);
+        let (retired, wait) = mpsc::channel();
+        jobs.request("k", move |_| retired.send(()).unwrap());
+        release_third.send(()).unwrap();
+        wait.recv_timeout(WAIT).unwrap();
+        assert_eq!(new.count(ImagePatches), 0);
         // The second was replaced before it ever ran.
         drop(events);
         assert!(log.recv_timeout(WAIT).is_err());

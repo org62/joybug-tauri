@@ -119,6 +119,7 @@ pub fn start_standalone_etw(
     etw: EtwConfig,
     session_state: Arc<Mutex<SessionStateUI>>,
     app_handle: tauri::AppHandle,
+    desktop: crate::commands::DesktopOwner,
 ) -> Result<(), String> {
     let cfg = host_tracer_config(&session_id, &etw)?;
     let out = cfg.out_path.clone();
@@ -130,7 +131,6 @@ pub fn start_standalone_etw(
 
     // Watcher: end the session when the tracer writes its done marker (target
     // exited), or when the user has already stopped it.
-    let desktop = session_state.lock().unwrap().guest_lifecycle.desktop_use().map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
         let _desktop = desktop;
         loop {

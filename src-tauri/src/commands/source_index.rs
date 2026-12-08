@@ -18,11 +18,13 @@
 //!   part of opening: the caller verifies in the background and reports later,
 //!   and the result is stored with the index.
 
+use crate::activity::{ActivityGuard, ActivityKind, ActivityRun};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use sha2::Digest;
 
@@ -176,16 +178,47 @@ impl ChecksumKind {
     }
 }
 
+/// A source-file pass can serve several views/runs, or no live session at
+/// all. Only explicit requesters participate, once per run, and the worker
+/// owns every badge until it exits (even if the initiating IPC call returns).
+pub(super) struct SourceWork {
+    kind: ActivityKind,
+    started: Option<Instant>,
+    runs: Vec<(ActivityRun, Option<ActivityGuard>)>,
+}
+
+impl SourceWork {
+    pub(super) fn new(kind: ActivityKind) -> Self {
+        Self { kind, started: None, runs: Vec::new() }
+    }
+
+    pub(super) fn attach(&mut self, run: Option<&ActivityRun>) {
+        let Some(run) = run else { return };
+        if !self.runs.iter().any(|(other, _)| other.id() == run.id()) {
+            let guard = self.started.map(|started| run.begin_at(self.kind, started));
+            self.runs.push((run.clone(), guard));
+        }
+    }
+
+    pub(super) fn start(&mut self) {
+        let started = Instant::now();
+        self.started = Some(started);
+        for (run, guard) in &mut self.runs {
+            *guard = Some(run.begin_at(self.kind, started));
+        }
+    }
+}
+
 /// An indexed file: the index, and the file's checksum once someone computed it.
 pub(crate) struct IndexedFile {
     pub index: LineIndex,
     checksum: Mutex<Option<Checksum>>,
-    verifying: AtomicBool,
+    verifying: Mutex<Option<(ChecksumKind, SourceWork)>>,
 }
 
 impl IndexedFile {
     pub fn new(index: LineIndex, checksum: Option<Checksum>) -> Self {
-        Self { index, checksum: Mutex::new(checksum), verifying: AtomicBool::new(false) }
+        Self { index, checksum: Mutex::new(checksum), verifying: Default::default() }
     }
 
     /// The file's checksum of this kind, if it has been computed.
@@ -197,14 +230,34 @@ impl IndexedFile {
         *self.checksum.lock().unwrap() = Some((kind.as_str().to_string(), hex.to_string()));
     }
 
-    /// Claim the (one) background verification of this file. `false`: another
-    /// is already on its way and will report.
-    pub fn begin_verifying(&self) -> bool {
-        !self.verifying.swap(true, Ordering::AcqRel)
+    /// Only the first opener starts a worker. Another run requesting the same
+    /// file and hash joins that flight; a different hash is not its work.
+    pub(super) fn claim_verification(self: &Arc<Self>, kind: ChecksumKind, run: Option<&ActivityRun>) -> Option<Verification> {
+        let mut verifying = self.verifying.lock().unwrap();
+        if let Some((active, work)) = verifying.as_mut() {
+            if *active == kind { work.attach(run); }
+            return None;
+        }
+        let mut work = SourceWork::new(ActivityKind::SourceVerify);
+        work.attach(run);
+        *verifying = Some((kind, work));
+        Some(Verification { file: self.clone() })
     }
+}
 
-    pub fn end_verifying(&self) {
-        self.verifying.store(false, Ordering::Release);
+pub(super) struct Verification {
+    file: Arc<IndexedFile>,
+}
+
+impl Verification {
+    pub(super) fn start(&self) {
+        self.file.verifying.lock().unwrap().as_mut().expect("verification owner holds the claim").1.start();
+    }
+}
+
+impl Drop for Verification {
+    fn drop(&mut self) {
+        self.file.verifying.lock().unwrap().take();
     }
 }
 
@@ -500,13 +553,34 @@ mod tests {
     }
 
     #[test]
-    fn only_one_verification_is_claimed_at_a_time() {
+    fn verification_counts_only_runs_requesting_this_hash_once() {
         let dir = TempDir::new("joybug-source-index-test");
         let path = dir.file("f.c", b"x\n");
-        let indexed = IndexedFile::new(LineIndex::build(&path, 0).unwrap(), None);
-        assert!(indexed.begin_verifying());
-        assert!(!indexed.begin_verifying());
-        indexed.end_verifying();
-        assert!(indexed.begin_verifying());
+        let indexed = Arc::new(IndexedFile::new(LineIndex::build(&path, 0).unwrap(), None));
+        let run = ActivityRun::new("s", None);
+        let next_run = ActivityRun::new("s", None);
+        let kind = ActivityKind::SourceVerify;
+        // An unattributed open starts the worker. A live view joins later.
+        let worker = indexed.claim_verification(ChecksumKind::Md5, None).unwrap();
+        let (started, active) = std::sync::mpsc::sync_channel(0);
+        let (finish, drain) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.start();
+            started.send(()).unwrap();
+            drain.recv().unwrap();
+        });
+        active.recv().unwrap();
+        for _ in 0..2 {
+            assert!(indexed.claim_verification(ChecksumKind::Md5, Some(&run)).is_none());
+        }
+        assert!(indexed.claim_verification(ChecksumKind::Sha1, Some(&next_run)).is_none());
+        assert_eq!(run.count(kind), 1);
+        assert_eq!(next_run.count(kind), 0);
+        assert!(indexed.claim_verification(ChecksumKind::Md5, Some(&next_run)).is_none());
+        assert_eq!(next_run.count(kind), 1);
+        finish.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!((run.count(kind), next_run.count(kind)), (0, 0));
+        assert!(indexed.claim_verification(ChecksumKind::Sha1, Some(&run)).is_some());
     }
 }

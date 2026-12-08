@@ -1,5 +1,5 @@
 import { test, expect } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, invoke, goToWindow, type ModuleData } from "../helpers/session-helpers";
+import { createAndStartSession, cleanupSession, invoke, goToWindow, sessionRun, type SessionRun, type ModuleData } from "../helpers/session-helpers";
 import { waitForPaused, goAndWaitForPause } from "../helpers/wait-helpers";
 import type { Page } from "../helpers/test-fixtures";
 import { COVERAGE_MODULE } from "../helpers/launch-commands";
@@ -26,12 +26,12 @@ const ALL_SOURCES = ["pdata", "symbol", "validated"];
  */
 function startCoverage(
   page: Page,
-  sessionId: string,
+  run: SessionRun,
   moduleName: string,
   opts: { hitLimit?: number; sources?: string[]; customEntries?: string[] } = {},
 ) {
   return invoke(page, "start_code_coverage", {
-    sessionId,
+    ...run,
     moduleName,
     hitLimit: opts.hitLimit ?? 1,
     sources: opts.sources ?? ALL_SOURCES,
@@ -89,10 +89,11 @@ test.describe("Code Explorer", () => {
     try {
       await waitForPaused(page, sessionId);
       const ntdll = await continueUntilNtdll(page, sessionId);
+      const run = await sessionRun(page, sessionId);
 
       // 1. Arm coverage on every ntdll function. hitLimit=1 = pure coverage
       //    (each breakpoint auto-removes on first hit, so the run stays fast).
-      const { functions } = await startCoverage(page, sessionId, ntdll.name);
+      const { functions } = await startCoverage(page, run, ntdll.name);
 
       expect(functions.length).toBeGreaterThan(100);
       const base = parseInt(ntdll.base_address, 16);
@@ -123,7 +124,7 @@ test.describe("Code Explorer", () => {
         } catch {
           break; // process may have exited — read whatever accrued
         }
-        hits = (await invoke(page, "get_code_coverage", { sessionId })) as CoverageHit[];
+        hits = (await invoke(page, "get_code_coverage", run)) as CoverageHit[];
       }
 
       expect(hits.length, `some ${COVERAGE_MODULE} functions should have been hit`).toBeGreaterThan(0);
@@ -151,8 +152,8 @@ test.describe("Code Explorer", () => {
       }
 
       // 3. Stop clears coverage; a subsequent poll returns nothing.
-      await invoke(page, "stop_code_coverage", { sessionId });
-      const afterStop = (await invoke(page, "get_code_coverage", { sessionId })) as CoverageHit[];
+      await invoke(page, "stop_code_coverage", run);
+      const afterStop = (await invoke(page, "get_code_coverage", run)) as CoverageHit[];
       expect(afterStop.length).toBe(0);
     } finally {
       await cleanupSession(page, sessionId);
@@ -165,17 +166,18 @@ test.describe("Code Explorer", () => {
     try {
       await waitForPaused(page, sessionId);
       const ntdll = await continueUntilNtdll(page, sessionId);
+      const run = await sessionRun(page, sessionId);
 
       // Opting out of the heuristic tier must never *add* targets, and
       // .pdata-only must be a subset of .pdata + PDB functions.
-      const all = await startCoverage(page, sessionId, ntdll.name);
-      await invoke(page, "stop_code_coverage", { sessionId });
-      const noHeuristics = await startCoverage(page, sessionId, ntdll.name, {
+      const all = await startCoverage(page, run, ntdll.name);
+      await invoke(page, "stop_code_coverage", run);
+      const noHeuristics = await startCoverage(page, run, ntdll.name, {
         sources: ["pdata", "symbol"],
       });
-      await invoke(page, "stop_code_coverage", { sessionId });
-      const pdataOnly = await startCoverage(page, sessionId, ntdll.name, { sources: ["pdata"] });
-      await invoke(page, "stop_code_coverage", { sessionId });
+      await invoke(page, "stop_code_coverage", run);
+      const pdataOnly = await startCoverage(page, run, ntdll.name, { sources: ["pdata"] });
+      await invoke(page, "stop_code_coverage", run);
 
       expect(pdataOnly.functions.length).toBeGreaterThan(100);
       expect(pdataOnly.functions.length).toBeLessThanOrEqual(noHeuristics.functions.length);
@@ -197,16 +199,17 @@ test.describe("Code Explorer", () => {
     try {
       await waitForPaused(page, sessionId);
       const ntdll = await continueUntilNtdll(page, sessionId);
+      const run = await sessionRun(page, sessionId);
 
       // Pick real targets to name, then ask for exactly those plus a raw
       // address, a comment, and a name that cannot resolve.
-      const { functions: available } = await startCoverage(page, sessionId, ntdll.name);
-      await invoke(page, "stop_code_coverage", { sessionId });
+      const { functions: available } = await startCoverage(page, run, ntdll.name);
+      await invoke(page, "stop_code_coverage", run);
       const named = available.filter((f) => !f.symbol.startsWith("sub_")).slice(0, 3);
       expect(named.length).toBeGreaterThan(0);
       const rawAddress = available[0].address;
 
-      const result = await startCoverage(page, sessionId, ntdll.name, {
+      const result = await startCoverage(page, run, ntdll.name, {
         sources: [], // list only — nothing enumerated
         customEntries: [
           ...named.map((f) => f.symbol),
@@ -224,7 +227,7 @@ test.describe("Code Explorer", () => {
       expect(armed.has(rawAddress)).toBe(true);
       for (const f of named) expect(armed.has(f.address)).toBe(true);
 
-      await invoke(page, "stop_code_coverage", { sessionId });
+      await invoke(page, "stop_code_coverage", run);
     } finally {
       await cleanupSession(page, sessionId);
     }
@@ -268,21 +271,22 @@ test.describe("Code Explorer", () => {
     try {
       await waitForPaused(page, sessionId);
       const ntdll = await continueUntilNtdll(page, sessionId);
+      const run = await sessionRun(page, sessionId);
 
       // The switches are independent, so .pdata + a list must arm the union.
-      const pdataOnly = await startCoverage(page, sessionId, ntdll.name, { sources: ["pdata"] });
-      await invoke(page, "stop_code_coverage", { sessionId });
+      const pdataOnly = await startCoverage(page, run, ntdll.name, { sources: ["pdata"] });
+      await invoke(page, "stop_code_coverage", run);
 
       // An address .pdata does not cover, so the union is strictly larger.
-      const symbolOnly = await startCoverage(page, sessionId, ntdll.name, {
+      const symbolOnly = await startCoverage(page, run, ntdll.name, {
         sources: ["symbol", "validated"],
       });
-      await invoke(page, "stop_code_coverage", { sessionId });
+      await invoke(page, "stop_code_coverage", run);
       const armedByPdata = new Set(pdataOnly.functions.map((f) => f.address));
       const extra = symbolOnly.functions.find((f) => !armedByPdata.has(f.address));
       test.skip(!extra, "no symbol-only address available in this ntdll build");
 
-      const combined = await startCoverage(page, sessionId, ntdll.name, {
+      const combined = await startCoverage(page, run, ntdll.name, {
         sources: ["pdata"],
         customEntries: [extra!.address],
       });
@@ -291,7 +295,7 @@ test.describe("Code Explorer", () => {
       expect(armed.has(extra!.address)).toBe(true);
       for (const f of pdataOnly.functions) expect(armed.has(f.address)).toBe(true);
 
-      await invoke(page, "stop_code_coverage", { sessionId });
+      await invoke(page, "stop_code_coverage", run);
     } finally {
       await cleanupSession(page, sessionId);
     }

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
 import { usePointerScan, PointerPathEntry } from '@/hooks/usePointerScan';
 import { useContextMenu } from '@/hooks/useContextMenu';
@@ -34,13 +34,15 @@ export const ContextPointerScanView = () => {
   const focusRef = usePanelFocus<HTMLInputElement>('pointer_scan');
   const canUse = sessionData.canUseMemoryOps;
   const sessionId = sessionData?.session?.id;
+  const runId = sessionData.session?.run_id;
   const onNavigateToMemory = sessionData.onNavigateToMemory;
   const { addBookmark } = sessionData.bookmarkState;
   const modules = sessionData?.modules ?? [];
   const loadModules = sessionData?.loadModules;
 
-  const scan = usePointerScan(sessionId, canUse);
+  const scan = usePointerScan(sessionId, runId, canUse);
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<{ entry: PointerPathEntry }>();
+  useLayoutEffect(closeContextMenu, [sessionId, runId, canUse, closeContextMenu]);
 
   const handleAddBookmark = (p: PointerPathEntry) => {
     // Static base = module base + base offset; the chain offsets follow it.
@@ -57,7 +59,7 @@ export const ContextPointerScanView = () => {
   // Load the module list so the user can pick which modules to root paths in.
   useEffect(() => {
     if (sessionId && canUse) loadModules?.();
-  }, [sessionId, canUse, loadModules]);
+  }, [sessionId, runId, canUse, loadModules]);
 
   const selected = new Set(scan.selectedModuleBases);
   const toggleModule = (base: string) => {

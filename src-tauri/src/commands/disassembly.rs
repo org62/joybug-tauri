@@ -1,3 +1,4 @@
+use crate::activity::{ActivityGuard, ActivityKind, ActivityRun};
 use crate::error::Result;
 use crate::session::disassembly::{process_disassembly_backward_request, process_disassembly_request, process_function_disassembly_request};
 use crate::session::symbols::process_module_extra_info_request;
@@ -7,22 +8,66 @@ use super::types::{ModuleData, ThreadData};
 use tauri::{Manager, State};
 use tracing::debug;
 
+fn graph_run(session: &crate::state::SessionStateUI, run_id: u64) -> Result<ActivityRun> {
+    super::target_pid(session)?;
+    if session.activity.id() != run_id {
+        return Err(crate::error::Error::InvalidSessionState("Graph belongs to a previous process".into()));
+    }
+    Ok(session.activity.clone())
+}
+
+// A resource owned by the requesting webview, not by the current session in
+// the UI. Closing the handle (or destroying its webview) drops this exact guard.
+struct GraphLayoutActivity {
+    _guard: ActivityGuard,
+}
+impl tauri::Resource for GraphLayoutActivity {}
+
+/// A full document navigation destroys its JS workers without giving their
+/// promises a chance to close. The native webview (and resource table) survives.
+pub(crate) fn retire_document_layouts(webview: &tauri::Webview, page: &tauri::webview::PageLoadPayload<'_>) {
+    if page.event() != tauri::webview::PageLoadEvent::Started { return; }
+    let mut resources = webview.resources_table();
+    let layouts: Vec<_> = resources.names()
+        .filter_map(|(id, name)| (name == std::any::type_name::<GraphLayoutActivity>()).then_some(id))
+        .collect();
+    for id in layouts { let _ = resources.close(id); }
+}
+
+#[tauri::command]
+pub fn begin_graph_layout(
+    session_id: String,
+    run_id: u64,
+    session_states: State<'_, SessionStatesMap>,
+    webview: tauri::Webview,
+) -> Result<tauri::ResourceId> {
+    let session = super::get_session_arc(&session_id, &session_states)?;
+    let run = graph_run(&session.lock().unwrap(), run_id)?;
+    let resource = GraphLayoutActivity { _guard: run.begin(ActivityKind::FunctionGraph) };
+    Ok(webview.resources_table().add(resource))
+}
+
 /// Acquire the target bytes on the snapshot connection. Capstone never holds
 /// the pooled socket or the server's platform lock.
 #[tauri::command]
 pub async fn function_graph(
     session_id: String,
+    run_id: u64,
     address: String,
     session_states: State<'_, SessionStatesMap>,
     app_handle: tauri::AppHandle,
 ) -> Result<super::graph::GraphOutcome> {
     let address = super::parse_hex_u64(&address, "address")?;
     let session = super::get_session_arc(&session_id, &session_states)?;
+    let (run, arch) = {
+        let state = session.lock().unwrap();
+        (graph_run(&state, run_id)?, state.target_arch())
+    };
     super::run_blocking(move || {
-        let arch = super::get_session_arch(&session);
+        let _activity = run.begin(ActivityKind::FunctionGraph);
         let pool = app_handle.state::<super::OobPool>();
-        let (pid, snapshot) = super::with_oob_snapshot_client(
-            &session, &session_id, &pool,
+        let (pid, snapshot) = super::with_run_client(
+            &session, &session_id, &pool, run_id, super::OobLane::Snapshot,
             |client, pid| (pid, client.function_graph_snapshot(pid, address)),
         )?;
         let snapshot = snapshot.map_err(|e| crate::error::Error::TargetOperation(e.to_string()))?;
@@ -30,7 +75,7 @@ pub async fn function_graph(
             .lock().unwrap().disasm_options().symbolizes();
         super::graph::decode(arch, snapshot, symbolize, |graph, operands| {
             if !symbolize { return Ok((None, Vec::new())); }
-            let names = super::with_oob_snapshot_client(&session, &session_id, &pool, |client, current_pid| {
+            let names = super::with_run_client(&session, &session_id, &pool, run_id, super::OobLane::Snapshot, |client, current_pid| {
                 if current_pid != pid {
                     return Err(crate::error::Error::InvalidSessionState("Process changed during graph decode".into()));
                 }

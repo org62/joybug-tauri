@@ -536,13 +536,16 @@ pub(crate) fn reapply_patches_for_module(
     module_base: u64,
 ) {
     // Snapshot everything we need in one lock so the IPC loop doesn't re-lock per patch.
-    let pending: Vec<(String, u64, bool, Vec<u8>)> = {
+    let (pending, run) = {
         let state = session.state.lock().unwrap();
-        state.patches.iter()
+        let pending = state.patches.iter()
             .filter(|p| !p.is_applied && state.module_names().equal(&p.module_name, module_name))
             .map(|p| (p.id.clone(), module_base + p.module_offset, p.enabled, p.patched_bytes.clone()))
-            .collect()
+            .collect::<Vec<_>>();
+        if pending.is_empty() { return; }
+        (pending, state.activity.clone())
     };
+    let mut activity = None;
 
     // Per-patch IPC, no locks held.
     let mut results: Vec<(String, u64, Option<Vec<u8>>, bool)> = Vec::with_capacity(pending.len());
@@ -551,6 +554,8 @@ pub(crate) fn reapply_patches_for_module(
             results.push((patch_id, addr, None, false));
             continue;
         }
+        // Disabled rows only refresh their address; only a replay writes bytes.
+        activity.get_or_insert_with(|| run.begin(crate::activity::ActivityKind::SavedPatches));
         let fresh_original = session.read_memory(pid, addr, patched_bytes.len()).ok();
         let written = session.write_memory(pid, addr, patched_bytes).is_ok();
         results.push((patch_id, addr, fresh_original, written));
@@ -558,7 +563,6 @@ pub(crate) fn reapply_patches_for_module(
 
     // Single lock to commit all results.
     let mut state = session.state.lock().unwrap();
-    let committed = !results.is_empty();
     for (patch_id, addr, fresh_original, written) in results {
         let Some(p) = state.patches.iter_mut().find(|p| p.id == patch_id) else { continue; };
         p.address = addr;
@@ -574,9 +578,7 @@ pub(crate) fn reapply_patches_for_module(
     }
     // This runs before the runner's pause broadcast (which doesn't bump); mark
     // the change here so listeners refresh for the newly applied patches.
-    if committed {
-        state.patches_revision += 1;
-    }
+    state.patches_revision += 1;
 }
 
 /// Max contiguous bytes a single "restore original image bytes" writes. Bounds
@@ -624,12 +626,13 @@ pub(crate) fn process_restore_image_bytes(
     // no debug events to populate `state.modules` — still finds its image. Only
     // the one covering module is built; a whole-list build here would read every
     // loaded DLL off disk just to restore a handful of bytes.
+    let work = super::image_cache::ImageWork::Independent(session.state.lock().unwrap().activity.id());
     let covering: Vec<(u64, String)> = crate::session::helpers::modules_or_enumerate(session, pid)
         .into_iter()
         .filter(|m| m.contains(address))
         .map(|m| (m.base, m.name))
         .collect();
-    let images = match crate::session::image_cache::ensure_all_and_snapshot_images(&session.state, &covering) {
+    let images = match crate::session::image_cache::ensure_all_and_snapshot_images(&session.state, &covering, work) {
         Ok(images) => images,
         Err(error) => { emit_assemble_patch_error(session, app_handle_clone, error); return; }
     };

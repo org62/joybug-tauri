@@ -5,11 +5,12 @@ use joybug_core::protocol_io::{EmulateResult, EmulationMode};
 use tauri::{AppHandle, Emitter};
 use tracing::{debug, error};
 
-use crate::state::SessionStatusUI;
+use crate::commands::{emit_probe_end, EmulationProbe};
+use crate::error::{Error, Result};
 
 use super::helpers::{
     effective_op_str, find_module_for_address, format_symbol, get_modules_snapshot, module_offset_label,
-    symbolize_address,
+    symbolize_address_while,
 };
 use super::types::{DebugSession, EmulationInstructionInfo, EmulationResultPayload, MemorySnapshotEntry};
 
@@ -94,33 +95,42 @@ impl EmulationOutcome {
 /// the instruction at an address and its symbol label, or `None` to skip it.
 pub(crate) fn instruction_info(
     addresses: impl IntoIterator<Item = u64>,
-    mut disassemble_one: impl FnMut(u64) -> Option<(Instruction, Option<String>)>,
+    disassemble_one: impl FnMut(u64) -> Option<(Instruction, Option<String>)>,
 ) -> Vec<EmulationInstructionInfo> {
-    addresses
-        .into_iter()
-        .filter_map(|addr| {
-            let (inst, symbol) = disassemble_one(addr)?;
-            Some(EmulationInstructionInfo {
-                address: format!("0x{:X}", inst.address),
-                symbol,
-                mnemonic: inst.mnemonic.clone(),
-                op_str: effective_op_str(&inst),
-            })
-        })
-        .collect()
+    addresses.into_iter().filter_map(disassemble_one).map(instruction_row).collect()
+}
+
+fn instruction_row((inst, symbol): (Instruction, Option<String>)) -> EmulationInstructionInfo {
+    EmulationInstructionInfo {
+        address: format!("0x{:X}", inst.address), symbol,
+        op_str: effective_op_str(&inst), mnemonic: inst.mnemonic,
+    }
+}
+
+/// A negative debugger reply is local to a probe. Failed framing/I/O has
+/// invalidated the primary stream; only the debug-loop owner can retire it.
+fn require_primary(session: &DebugSession, detail: impl std::fmt::Display) -> Result<()> {
+    if session.stream.lock().unwrap().is_closed() {
+        return Err(Error::ConnectionFailed(format!("Primary connection lost during emulation: {detail}")));
+    }
+    Ok(())
 }
 
 /// Disassembles a set of unique addresses (1 instruction each) through the session.
 fn disassemble_addresses(
     session: &mut DebugSession,
     pid: u32,
-    addresses: &[u64],
+    addresses: impl Iterator<Item = u64>,
     arch: joybug_core::interfaces::Architecture,
-    active: impl Fn() -> bool,
-) -> Vec<EmulationInstructionInfo> {
+) -> Result<Vec<EmulationInstructionInfo>> {
     let modules = get_modules_snapshot(session);
-    instruction_info(addresses.iter().copied().take_while(|_| active()), |addr| {
-        let inst = session.disassemble_memory(pid, addr, 1, arch).ok()?.into_iter().next()?;
+    let mut rows = Vec::new();
+    for addr in addresses {
+        let instructions = match session.disassemble_memory(pid, addr, 1, arch) {
+            Ok(instructions) => instructions,
+            Err(err) => { require_primary(session, err)?; continue; }
+        };
+        let Some(inst) = instructions.into_iter().next() else { continue };
         let symbol = if let Some(ref sym) = inst.symbol_info {
             Some(format_symbol(&sym.module_name, &sym.symbol_name, sym.offset))
         } else if let Some((mod_name, offset)) = find_module_for_address(&modules, inst.address) {
@@ -128,8 +138,9 @@ fn disassemble_addresses(
         } else {
             None
         };
-        Some((inst, symbol))
-    })
+        rows.push(instruction_row((inst, symbol)));
+    }
+    Ok(rows)
 }
 
 /// Symbolize a raw hex address in a stop_reason string, trying symbol resolution then module+offset fallback.
@@ -138,6 +149,7 @@ fn symbolize_address_in_stop_reason(
     pid: u32,
     stop_reason: &str,
     prefix_pos: usize,
+    active: &impl Fn() -> bool,
 ) -> Option<String> {
     let after_prefix = prefix_pos + 1;
     let end = prefix_pos + stop_reason[prefix_pos..].find(')')?;
@@ -145,7 +157,7 @@ fn symbolize_address_in_stop_reason(
     let addr = u64::from_str_radix(&hex_str[2..], 16).ok()?;
 
     let modules = get_modules_snapshot(session);
-    let label = symbolize_address(session, pid, addr, &modules)?;
+    let label = symbolize_address_while(session, pid, addr, &modules, active)?;
     Some(format!("{}{}{}", &stop_reason[..after_prefix], label, &stop_reason[end..]))
 }
 
@@ -154,14 +166,15 @@ fn symbolize_stop_reason(
     session: &mut DebugSession,
     pid: u32,
     stop_reason: &str,
+    active: &impl Fn() -> bool,
 ) -> String {
     if let Some(start) = stop_reason.find("(0x") {
-        if let Some(result) = symbolize_address_in_stop_reason(session, pid, stop_reason, start) {
+        if let Some(result) = symbolize_address_in_stop_reason(session, pid, stop_reason, start, active) {
             return result;
         }
     }
     if let Some(at_pos) = stop_reason.find("@0x") {
-        if let Some(result) = symbolize_address_in_stop_reason(session, pid, stop_reason, at_pos) {
+        if let Some(result) = symbolize_address_in_stop_reason(session, pid, stop_reason, at_pos, active) {
             return result;
         }
     }
@@ -173,32 +186,44 @@ pub(crate) fn process_emulation_request(
     session: &mut DebugSession,
     app_handle_clone: &Option<AppHandle>,
     event: &joybug_core::protocol_io::DebugEvent,
+    probe: EmulationProbe,
     max_instructions: usize,
     mode: EmulationMode,
     exit_condition: Option<joybug_core::protocol_io::TraceExitCondition>,
-    request_id: Option<String>,
     memory_reads: Vec<(u64, usize)>,
-) {
+) -> Result<()> {
     let pid = event.pid();
     let tid = event.tid();
-    // Stop publishes Stopped before terminating out of band. A subsequent
-    // Start can reuse the session id, but not the old loop's thread handle.
-    let owner = std::thread::current().id();
-    let shared = session.state.clone();
-    let active = || {
-        let state = shared.lock().unwrap();
-        !matches!(state.status, SessionStatusUI::Stopped)
-            && state.debug_loop_handle.as_ref().is_some_and(|h| h.thread().id() == owner)
+    let session_id = {
+        let state = session.state.lock().unwrap();
+        if !probe.start(&state) { return Ok(()); }
+        state.id.clone()
     };
-    if !active() { return; }
+    let active = || probe.active();
     debug!("📤 Processing emulation request: pid={}, tid={}, max_instructions={}, mode={:?}", pid, tid, max_instructions, mode);
 
-    let result = session.emulate_instructions(pid, tid, max_instructions, mode, exit_condition, memory_reads);
-    if !active() { return; }
-    let session_id = session.state.lock().unwrap().id.clone();
+    let result = session.reserve_emulation(pid).and_then(|ticket| {
+        if !probe.publish_ticket(ticket) {
+            // Stop won while reservation was in flight. The primary socket is
+            // idle here; no native execution may be sent for this ticket.
+            let release = session.cancel_emulation(ticket);
+            if let Err(err) = &release {
+                if !session.stream.lock().unwrap().is_closed() && probe.belongs_to(&session.state.lock().unwrap()) {
+                    if let Some(handle) = app_handle_clone {
+                        crate::ui_logger::toast_error(handle, &format!("Could not release emulation reservation: {err}"));
+                    }
+                }
+            }
+            return release.map(|()| None);
+        }
+        session.emulate_reserved(ticket, pid, tid, max_instructions, mode, exit_condition, memory_reads)
+    });
+    probe.native_finished();
+    if let Err(err) = &result { require_primary(session, err)?; }
+    if !active() { return Ok(()); }
 
     match result {
-        Ok(result) => {
+        Ok(Some(result)) => {
             debug!("📥 Received emulation result");
 
             let arch = crate::commands::get_session_arch(&session.state);
@@ -226,45 +251,43 @@ pub(crate) fn process_emulation_request(
                     memory_snapshots: Vec::new(),
                 },
             };
-            outcome.stop_reason = symbolize_stop_reason(session, pid, &outcome.stop_reason);
+            outcome.stop_reason = symbolize_stop_reason(session, pid, &outcome.stop_reason, &active);
+            require_primary(session, "stop-reason lookup")?;
 
             let unique_addrs = outcome.enrichment_addresses(mode, active);
             let instruction_info = if !unique_addrs.is_empty() {
                 debug!("📤 Disassembling {} unique addresses for emulation enrichment", unique_addrs.len());
-                disassemble_addresses(session, pid, &unique_addrs, arch, active)
+                disassemble_addresses(session, pid, probe.enrichment_steps(&unique_addrs), arch)?
             } else {
                 Vec::new()
             };
 
-            if let Some(ref handle) = app_handle_clone {
-                let payload = outcome.into_payload(session_id, request_id, mode, instruction_info);
-                if !active() { return; }
-                if let Err(e) = handle.emit("emulation-result", &payload) {
+            if let Some(handle) = app_handle_clone {
+                if !active() { return Ok(()); }
+                #[derive(serde::Serialize, Clone)]
+                struct LiveResult<'a> {
+                    run_id: u64,
+                    pause_id: u64,
+                    #[serde(flatten)]
+                    result: &'a EmulationResultPayload,
+                }
+                let mut payload = outcome.into_payload(session_id, None, mode, instruction_info);
+                let Some(request_id) = probe.claim_terminal() else { return Ok(()); };
+                payload.request_id = Some(request_id);
+                let result = LiveResult { run_id: probe.run_id, pause_id: probe.pause_id, result: &payload };
+                if let Err(e) = handle.emit("emulation-result", result) {
                     error!("Failed to emit emulation-result event: {}", e);
-                } else {
-                    debug!("📡 Emitted emulation-result event with {} instruction info entries", payload.instruction_info.len());
                 }
             }
         }
-        Err(e) => {
-            error!("Failed to emulate instructions: {}", e);
-
-            if let Some(ref handle) = app_handle_clone {
-                #[derive(serde::Serialize)]
-                struct EmulationError {
-                    session_id: String,
-                    error: String,
-                }
-
-                let error_result = EmulationError {
-                    session_id,
-                    error: e.to_string(),
-                };
-
-                if let Err(emit_err) = handle.emit("emulation-error", &error_result) {
-                    error!("Failed to emit emulation-error event: {}", emit_err);
-                }
+        terminal => {
+            let Some(request_id) = probe.claim_terminal() else { return Ok(()); };
+            let error = terminal.err().map(|e| e.to_string());
+            if let Some(error) = &error { error!("Failed to emulate instructions: {}", error); }
+            if let Some(handle) = app_handle_clone {
+                emit_probe_end(handle, &session_id, probe.run_id, probe.pause_id, &request_id, error.as_deref());
             }
         }
     }
+    Ok(())
 }

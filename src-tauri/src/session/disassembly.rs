@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tracing::{debug, error};
 
 use super::helpers::{effective_op_str, hex_join};
-use super::image_cache::{ensure_and_snapshot_images, OriginalModuleImage};
+use super::image_cache::{ensure_and_snapshot_images, ImageWork, OriginalModuleImage};
 use super::types::{DebugSession, SerializableInstruction};
 use crate::state::SessionStateUI;
 
@@ -56,8 +56,9 @@ pub(crate) fn build_image_diff_context(
     arch: Architecture,
     address: u64,
     app: Option<&AppHandle>,
+    work: ImageWork,
 ) -> Option<ImageDiff> {
-    let images = ensure_and_snapshot_images(state_arc, address, app);
+    let images = ensure_and_snapshot_images(state_arc, address, app, work);
     if images.is_empty() {
         return None;
     }
@@ -212,8 +213,13 @@ fn listing_context(
 ) -> (Vec<(u64, u64)>, Option<ImageDiff>, Vec<super::pe_anchors::Anchor>) {
     let options = disasm_options(app_handle);
     let t = Instant::now();
-    let patched_ranges = applied_patch_ranges(&session.state.lock().unwrap());
-    let image_diff = (compare_image && !options.naive).then(|| build_image_diff_context(&session.state, arch, address, app_handle.as_ref())).flatten();
+    let (patched_ranges, run_id) = {
+        let state = session.state.lock().unwrap();
+        (applied_patch_ranges(&state), state.activity.id())
+    };
+    let image_diff = (compare_image && !options.naive).then(|| build_image_diff_context(
+        &session.state, arch, address, app_handle.as_ref(), ImageWork::Independent(run_id),
+    )).flatten();
     span.attr_elapsed("image_diff_us", t);
     let t = Instant::now();
     let anchors = if options.symbolizes() { super::pe_anchors::anchors_for_address(session, pid, address) } else { Vec::new() };

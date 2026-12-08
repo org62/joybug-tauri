@@ -106,12 +106,12 @@ impl GuestLifecycle {
     fn phase(&mut self, owner: &Arc<Attempt>) -> Option<&mut Phase> {
         self.current.as_mut().filter(|(a, _)| Arc::ptr_eq(a, owner)).map(|(_, phase)| phase)
     }
-    fn schedule(&mut self) -> uuid::Uuid {
+    pub(super) fn schedule(&mut self) -> uuid::Uuid {
         let ticket = uuid::Uuid::new_v4();
         self.pending = Some(ticket);
         ticket
     }
-    fn consume(&mut self, ticket: uuid::Uuid) -> bool {
+    pub(super) fn consume(&mut self, ticket: uuid::Uuid) -> bool {
         if self.deleted || self.pending != Some(ticket) { return false; }
         self.cancel_pending_start();
         true
@@ -148,7 +148,7 @@ struct Attempt {
     control: Mutex<Option<DebugSession>>,
     // No managed slot is looked up by session ID. The owning generation's
     // slots (and its server-side scanner state) are unreachable after retirement.
-    lanes: [Mutex<OobSlot>; 3],
+    lanes: super::RunLanes,
     cleanup: Once,
     progress: Mutex<Progress>,
     wake: Condvar,
@@ -207,6 +207,7 @@ fn request_start(session: &Session, app: &AppHandle, ticket: Option<uuid::Uuid>)
         let selector = state.linux_guest.as_ref().unwrap().clone();
         let attempt = state.guest_lifecycle.reserve(selector)?;
         state.reset();
+        state.activity = crate::activity::ActivityRun::new(&state.id, Some(app.clone()));
         state.status = SessionStatusUI::Provisioning;
         attempt
     };
@@ -408,7 +409,7 @@ mod tests {
     fn closed_lanes_release_their_client_but_cannot_resume_old_scans() {
         use joybug_core::framed_json_stream::FramedJsonStream;
         let server = crate::session::LocalServer::start().unwrap();
-        for lane in [OobLane::Live, OobLane::Snapshot, OobLane::Scan] {
+        for lane in [OobLane::Live, OobLane::Snapshot, OobLane::Scan, OobLane::Symbols] {
             let socket = std::net::TcpStream::connect(server.address()).unwrap();
             let control = socket.try_clone().unwrap();
             let mut client = DebugSession::from_stream(staging_session(), FramedJsonStream::new(socket)).unwrap();

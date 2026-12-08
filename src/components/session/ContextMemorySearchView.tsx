@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useSessionContext } from '@/contexts/SessionContext';
@@ -6,6 +6,7 @@ import { formatTauriError, isTargetLive } from '@/lib/sessionHelpers';
 import { formatBytesAsHex } from '@/lib/hexUtils';
 import { cn, CHANGED_VALUE_CLASS } from '@/lib/utils';
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { useScanRun } from '@/hooks/useScanRun';
 import { useVisibleRowsFetch } from '@/hooks/useVisibleRowsFetch';
 import { useContextMenu } from '@/hooks/useContextMenu';
 import { usePanelFocus } from '@/hooks/usePanelFocus';
@@ -16,6 +17,8 @@ import { DockPanel, PanelToolbar } from '@/components/ui/panel';
 import { ContextMenu, ContextMenuItem } from '@/components/ui/context-menu';
 import { VirtualizedList } from '@/components/ui/virtualized-list';
 import { Search, HardDrive, Loader2, AlertTriangle } from 'lucide-react';
+
+const NO_ADDRESSES: string[] = [];
 
 type SearchMode = 'hex' | 'ascii' | 'utf16';
 
@@ -86,7 +89,7 @@ export const ContextMemorySearchView = () => {
   const focusRef = usePanelFocus<HTMLInputElement>('memory_search');
   const [searchTerm, setSearchTerm] = useState('');
   const [searchMode, setSearchMode] = useState<SearchMode>('hex');
-  const [addresses, setAddresses] = useState<string[]>([]);
+  const [found, setFound] = useState<{ runId: number; addresses: string[] } | null>(null);
   const [capped, setCapped] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
@@ -102,6 +105,9 @@ export const ContextMemorySearchView = () => {
 
   const canUse = sessionData.canUseMemoryOps;
   const sessionId = sessionData?.session?.id;
+  const runId = sessionData.session?.run_id;
+  const run = useScanRun(sessionId, runId, canUse);
+  const addresses = canUse && found && found.runId === runId ? found.addresses : NO_ADDRESSES;
   const isLive = isTargetLive(sessionData.displayStatus);
 
   // Bytes shown per row: the matched pattern, with a floor/cap to stay readable.
@@ -109,12 +115,14 @@ export const ContextMemorySearchView = () => {
 
   // Fetch byte previews for the rows currently rendered by the virtualizer.
   const fetchVisible = useCallback(async (visible: string[]) => {
-    if (!sessionId) return false;
+    if (!run.current()) return false;
     const data = await invoke<(number[] | null)[]>('read_memory_batch', {
       sessionId,
+      runId,
       addresses: visible,
       size: previewLenRef.current,
     });
+    if (!run.current()) return false;
     const values = visible.map((_, i) =>
       data[i] ? formatBytesAsHex(new Uint8Array(data[i]!)) : null,
     );
@@ -139,7 +147,7 @@ export const ContextMemorySearchView = () => {
       });
       return mutated ? { previews, changed } : prev;
     });
-  }, [sessionId]);
+  }, [sessionId, runId, run]);
   // No followUp: the live poll below re-fetches all visible rows anyway.
   const { virtualizerRef, schedule: schedulePreviewFetch, fetchNow: fetchPreviews } =
     useVisibleRowsFetch({ items: addresses, fetchVisible });
@@ -162,27 +170,24 @@ export const ContextMemorySearchView = () => {
 
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<{ address: string }>();
 
-  // Clear results when session changes or no process is available
-  useEffect(() => {
-    if (!sessionId || !canUse) {
-      setAddresses([]);
-      setCapped(false);
-      setHasSearched(false);
-      setIsSearching(false);
-      setError(null);
-      setPreviewState({ previews: new Map(), changed: new Set() });
-    }
-  }, [sessionId, canUse]);
+  useLayoutEffect(() => {
+    setFound(null);
+    setCapped(false);
+    setHasSearched(false);
+    setIsSearching(false);
+    setError(null);
+    setPreviewState({ previews: new Map(), changed: new Set() });
+  }, [run]);
 
   // Listen for search results
   useEffect(() => {
-    if (!sessionId) return;
+    if (!run.current()) return;
 
-    const unlistenResult = listen<{ session_id: string; addresses: string[]; capped: boolean }>(
+    const unlistenResult = listen<{ session_id: string; run_id: number; addresses: string[]; capped: boolean }>(
       'memory-search-result',
       (event) => {
-        if (event.payload.session_id !== sessionId) return;
-        setAddresses(event.payload.addresses);
+        if (!run.accepts(event.payload)) return;
+        setFound({ runId: event.payload.run_id, addresses: event.payload.addresses });
         setCapped(event.payload.capped);
         setHasSearched(true);
         setIsSearching(false);
@@ -190,12 +195,12 @@ export const ContextMemorySearchView = () => {
       }
     );
 
-    const unlistenError = listen<{ session_id: string; error: string }>(
+    const unlistenError = listen<{ session_id: string; run_id: number; error: string }>(
       'memory-search-error',
       (event) => {
-        if (event.payload.session_id !== sessionId) return;
+        if (!run.accepts(event.payload)) return;
         setError(event.payload.error);
-        setAddresses([]);
+        setFound(null);
         setCapped(false);
         setHasSearched(true);
         setIsSearching(false);
@@ -206,10 +211,10 @@ export const ContextMemorySearchView = () => {
       unlistenResult.then((f) => f());
       unlistenError.then((f) => f());
     };
-  }, [sessionId]);
+  }, [run]);
 
   const handleSearch = useCallback(async () => {
-    if (!sessionId || !canUse) return;
+    if (!run.current()) return;
 
     const trimmed = searchTerm.trim();
     if (trimmed.length === 0) return;
@@ -237,14 +242,16 @@ export const ContextMemorySearchView = () => {
     try {
       await invoke('request_memory_search', {
         sessionId,
+        runId,
         pattern,
         maxResults: 10000,
       });
     } catch (e) {
+      if (!run.current()) return;
       setError(formatTauriError(e));
       setIsSearching(false);
     }
-  }, [sessionId, canUse, searchTerm, searchMode]);
+  }, [sessionId, runId, run, searchTerm, searchMode]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {

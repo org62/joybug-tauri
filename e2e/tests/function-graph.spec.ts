@@ -258,10 +258,17 @@ test.describe("Disassembly Graph", () => {
       await expect(block(page, entry)).toBeVisible();
       let fresh = "";
       await withHeldLayout(page, entry, async () => {
+        const badge = page.locator('[data-activity-kind="function_graph"]');
+        await expect(badge).toBeVisible(POLL);
+        const elapsed = badge.locator("[data-activity-elapsed]");
+        const seconds = async () => Number(/^PT(\d+)S$/.exec(await elapsed.getAttribute("datetime") ?? "")?.[1]);
+        await expect.poll(seconds, POLL).toBeGreaterThan(await seconds());
         await invoke(page, "stop_debug_session", { sessionId });
         await waitForStopped(page, sessionId);
         await expect(page.getByText("Disassembly Graph unavailable", { exact: true })).toBeVisible(POLL);
         await expect(page.locator("[data-graph-block], [data-graph-overview]")).toHaveCount(0, POLL);
+        // Worker disposal, not delivery of the held result, retires the job.
+        await expect(badge).toHaveCount(0, POLL);
         await invoke(page, "start_debug_session", { sessionId });
         const restarted = await waitForPauseOn(page, sessionId, "InitialBreakpoint");
         const { stop, pc } = await pausedLocation(page, sessionId);

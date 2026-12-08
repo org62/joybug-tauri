@@ -38,6 +38,7 @@ fn handle_event_breakpoints(
     session: &mut DebugSession,
     app_handle_clone: &Option<AppHandle>,
     event: &joybug_core::protocol_io::DebugEvent,
+    run_id: u64,
 ) -> Option<ModuleEventBreakpoints> {
     use joybug_core::protocol_io::DebugEvent;
     let (name, base) = match event {
@@ -47,7 +48,7 @@ fn handle_event_breakpoints(
             let gate = module_breakpoints::gate(&session.state);
             let guard = gate.lock().unwrap();
             let mut state = session.state.lock().unwrap();
-            if matches!(state.status, SessionStatusUI::Stopped) {
+            if state.activity.id() != run_id || matches!(state.status, SessionStatusUI::Stopped) {
                 return None;
             }
             let unloaded = get_unloaded_module_name(&state, event);
@@ -105,7 +106,7 @@ fn handle_event_breakpoints(
     let guard = gate.lock().unwrap();
     let (instance, manual) = {
         let mut state = session.state.lock().unwrap();
-        if matches!(state.status, SessionStatusUI::Stopped) {
+        if state.activity.id() != run_id || matches!(state.status, SessionStatusUI::Stopped) {
             return None;
         }
         state.current_event = Some(event.clone());
@@ -335,7 +336,7 @@ pub fn run_debug_session(
     session_state: Arc<Mutex<SessionStateUI>>,
     app_handle: Option<AppHandle>,
 ) -> Result<()> {
-    let (session_id, connector, launch_command, working_directory, environment, attach_pid, jit_launch, sandbox_etw, host_etw) = {
+    let (session_id, run_id, connector, launch_command, working_directory, environment, attach_pid, jit_launch, sandbox_etw, host_etw) = {
         let state = session_state.lock().unwrap();
         // Sandbox runs debug the guest-path-rewritten command; the effective
         // overlay is set by provisioning and takes precedence when present.
@@ -348,6 +349,7 @@ pub fn run_debug_session(
         let host_etw = if state.sandbox.is_none() && state.linux_guest.is_none() { state.etw.clone() } else { None };
         (
             state.id.clone(),
+            state.activity.id(),
             crate::commands::SessionConnector::for_state(&state)?,
             launch_command,
             working_directory,
@@ -700,7 +702,7 @@ pub fn run_debug_session(
             // Run loader work before deciding whether this event should pause.
             let module_event = {
                 let _span = crate::telemetry::span("app.event_breakpoints");
-                handle_event_breakpoints(session, &app_handle_clone, event)
+                handle_event_breakpoints(session, &app_handle_clone, event, run_id)
             };
             let pass = module_event.as_ref().map(|work| &work.pass);
             let deferred_pause = pass.and_then(|pass| pass.unresolved_enabled_name.as_deref());
@@ -841,6 +843,7 @@ pub fn run_debug_session(
                     state.current_event = Some(event.clone());
                     state.events.push(event.clone());
                     state.status = SessionStatusUI::Paused;
+                    state.emulations.advance();
                     state.current_context = context.map(crate::events::convert_raw_context_to_serializable);
                     state.selected_tid = None;
 
@@ -876,26 +879,17 @@ pub fn run_debug_session(
             drop(event_scope);
 
             // Wait for user commands
-            match handle_ui_commands(&ui_receiver, session, &app_handle_clone, event) {
-                Ok(should_continue) => {
-                    if let Some(message) = loader_exit {
-                        {
-                            let mut state = session.state.lock().unwrap();
-                            if !matches!(state.status, SessionStatusUI::Stopped | SessionStatusUI::Error(_)) {
-                                state.status = SessionStatusUI::Error(message);
-                            }
-                        }
-                        emit_session_event(&session.state, handle);
-                    }
-                    return Ok(should_continue);
-                }
-                Err(e) => {
-                    error!("Error handling UI commands: {}", e);
+            let should_continue = handle_ui_commands(&ui_receiver, session, &app_handle_clone, event)?;
+            if let Some(message) = loader_exit {
+                {
                     let mut state = session.state.lock().unwrap();
-                    state.status = SessionStatusUI::Error(e.to_string());
-                    return Ok(false);
+                    if !matches!(state.status, SessionStatusUI::Stopped | SessionStatusUI::Error(_)) {
+                        state.status = SessionStatusUI::Error(message);
+                    }
                 }
+                emit_session_event(&session.state, handle);
             }
+            Ok(should_continue)
         });
 
     // Suppress auto-download for modules whose symbol download failed in a
@@ -987,7 +981,7 @@ pub(crate) fn emit_session_event(
 ) {
     let _span = crate::telemetry::span("app.emit.session_updated");
     let debug_session = {
-        let state = session_state.lock().unwrap();
+        let mut state = session_state.lock().unwrap();
         if state.guest_lifecycle.deleted() { return; }
         state.to_debug_session()
     };

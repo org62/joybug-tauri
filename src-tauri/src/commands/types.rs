@@ -93,6 +93,9 @@ pub struct ModuleSymbolStatusData {
     /// The module's source line table: "none" | "loading" | "ready". Parsed
     /// in the background on the first source-level request.
     pub line_info: &'static str,
+    pub symbol_jobs: u32,
+    pub oldest_symbol_job: Option<joybug_core::protocol::SymbolWorkSample>,
+    pub line_job: Option<joybug_core::protocol::SymbolWorkSample>,
 }
 
 #[derive(serde::Serialize)]

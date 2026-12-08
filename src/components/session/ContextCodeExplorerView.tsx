@@ -117,9 +117,7 @@ export const ContextCodeExplorerView = () => {
     sessionId,
     canUse,
     isTargetLive(sessionData.displayStatus),
-    // Identifies the debuggee the coverage breakpoints were armed in; a restart
-    // keeps the session but replaces this.
-    sessionData.session?.current_event?.process_id,
+    sessionData.session?.run_id,
   );
   // The list editor is a separate component owning its own draft (so typing in
   // it doesn't re-render this results table); this only tracks open/closed.

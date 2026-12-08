@@ -1,3 +1,4 @@
+use crate::activity::{ActivityKind, ActivityRun};
 use crate::error::{Error, Result};
 use crate::session::source::{
     emit_source_error, emit_source_file_line_map, emit_source_files_listed,
@@ -6,10 +7,10 @@ use crate::session::source::{
 use crate::session::UICommand;
 use crate::settings::SettingsState;
 use crate::state::SessionStatesMap;
-use super::source_index::{self, ChecksumKind, IndexedFile, LineIndex};
+use super::source_index::{self, ChecksumKind, IndexedFile, LineIndex, SourceWork};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use tauri::{Emitter, State};
 use tracing::{debug, info};
 use crate::guest_files::{CopyFile, Mapping};
@@ -111,9 +112,40 @@ const MAX_CACHED_INDEXES: usize = 8;
 #[derive(Default, Clone)]
 pub struct SourceIndexCache {
     inner: Arc<Mutex<Vec<(String, Arc<IndexedFile>)>>>,
-    /// One lock per path being indexed, so a file is read once however many
-    /// requests arrive for it meanwhile (a view re-asks on every step).
-    indexing: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
+    indexing: Arc<Mutex<std::collections::HashMap<String, IndexFlight>>>,
+}
+
+struct IndexFlight {
+    stamp: (u64, u128),
+    work: SourceWork,
+    done: Arc<Condvar>,
+}
+
+/// Removing the slot releases its session interests and wakes waiters, on
+/// errors and unwinding as well as on successful publication to the LRU.
+struct IndexClaim<'a> {
+    cache: &'a SourceIndexCache,
+    path: &'a str,
+}
+
+impl IndexClaim<'_> {
+    fn start(&self) {
+        self.cache.indexing.lock().unwrap().get_mut(self.path).expect("index owner holds the claim").work.start();
+    }
+}
+
+impl Drop for IndexClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(flight) = self.cache.indexing.lock().unwrap().remove(self.path) {
+            flight.done.notify_all();
+        }
+    }
+}
+
+impl IndexFlight {
+    fn join(&mut self, stamp: (u64, u128), run: Option<&ActivityRun>) {
+        if self.stamp == stamp { self.work.attach(run); }
+    }
 }
 
 impl SourceIndexCache {
@@ -143,30 +175,41 @@ impl SourceIndexCache {
 
     /// The index of the file at `path`: from memory, else from the disk cache,
     /// else built now (and stored). Says where it came from, for telemetry.
-    fn index(&self, resolved_path: &str, path: &Path, len: u64, mtime: u128) -> std::io::Result<(Arc<IndexedFile>, IndexSource)> {
+    fn index(&self, resolved_path: &str, path: &Path, len: u64, mtime: u128, run: Option<&ActivityRun>) -> std::io::Result<(Arc<IndexedFile>, IndexSource)> {
         if let Some(file) = self.get(resolved_path, len, mtime) {
             return Ok((file, IndexSource::Memory));
         }
-        // Single-flight: whoever gets here first indexes; the others wait for
-        // it and find the result in memory.
-        let gate = self.indexing.lock().unwrap().entry(resolved_path.to_string()).or_default().clone();
-        let _indexing = gate.lock().unwrap();
-        if let Some(file) = self.get(resolved_path, len, mtime) {
-            self.indexing.lock().unwrap().remove(resolved_path);
-            return Ok((file, IndexSource::Memory));
+        let mut flights = self.indexing.lock().unwrap();
+        loop {
+            if let Some(file) = self.get(resolved_path, len, mtime) {
+                return Ok((file, IndexSource::Memory));
+            }
+            if let Some(flight) = flights.get_mut(resolved_path) {
+                flight.join((len, mtime), run);
+                let done = flight.done.clone();
+                flights = done.wait(flights).unwrap();
+                continue;
+            }
+            let mut work = SourceWork::new(ActivityKind::SourceIndex);
+            work.attach(run);
+            flights.insert(resolved_path.to_owned(), IndexFlight {
+                stamp: (len, mtime), work, done: Default::default(),
+            });
+            break;
         }
-        let indexed = self.load_or_build(resolved_path, path, len, mtime);
-        self.indexing.lock().unwrap().remove(resolved_path);
-        indexed
+        drop(flights);
+        let claim = IndexClaim { cache: self, path: resolved_path };
+        self.load_or_build(resolved_path, path, len, mtime, &claim)
     }
 
-    fn load_or_build(&self, resolved_path: &str, path: &Path, len: u64, mtime: u128) -> std::io::Result<(Arc<IndexedFile>, IndexSource)> {
+    fn load_or_build(&self, resolved_path: &str, path: &Path, len: u64, mtime: u128, claim: &IndexClaim<'_>) -> std::io::Result<(Arc<IndexedFile>, IndexSource)> {
         // A guest handle is scoped to a mapping in one run and can never be
         // reopened after retirement. Keep that index out of the desktop store.
         let durable = !resolved_path.starts_with(crate::guest_files::SOURCE_HANDLE_PREFIX);
         let (file, from) = match durable.then(|| source_index::load(resolved_path, len, mtime)).flatten() {
             Some(file) => (file, IndexSource::Disk),
             None => {
+                claim.start(); // Reading an existing memory/disk index is not an indexing pass.
                 let file = IndexedFile::new(LineIndex::build(path, mtime)?, None);
                 if durable { source_index::save(resolved_path, &file); }
                 (file, IndexSource::Built)
@@ -249,6 +292,13 @@ fn mtime_ns(meta: &std::fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
+fn source_run(state: &crate::state::SessionStateUI, expected: Option<u64>) -> Result<ActivityRun> {
+    if expected.is_some_and(|id| id != state.activity.id()) {
+        return Err(Error::InvalidSessionState("Source request belongs to an earlier process".into()));
+    }
+    Ok(state.activity.clone())
+}
+
 /// Open a source file for windowed reading: resolve the path and index it (or
 /// find its index in the cache). Needs no debug session. The body runs on the
 /// blocking pool (see `run_blocking`) — indexing a file not seen before, or a
@@ -262,6 +312,8 @@ fn mtime_ns(meta: &std::fs::Metadata) -> u128 {
 pub async fn open_source_file(
     file_path: String,
     session_id: Option<String>,
+    run_id: Option<u64>,
+    local_override: Option<bool>,
     module_base: Option<String>,
     guest_grant: Option<String>,
     refresh: Option<bool>,
@@ -278,17 +330,21 @@ pub async fn open_source_file(
     let source_map = settings.lock().unwrap().source_map.clone();
     let index_cache = index_cache.inner().clone();
     let state = session_id.as_ref().map(|id| super::get_session_arc(id, &session_states)).transpose()?;
+    // Capture the run and any guest mapping together before queueing work.
+    // An explicit Locate selection reads a host file even in a guest session.
+    let (guest, run) = if let Some(state) = &state {
+        let s = state.lock().unwrap();
+        let run = source_run(&s, run_id)?;
+        let guest = if s.linux_guest.is_some() && !local_override.unwrap_or(false) {
+            let base = super::parse_hex_u64(module_base.as_deref().unwrap_or(""), "module base")?;
+            Some(Mapping::for_base(&s, base).map_err(Error::TargetOperation)?.ok_or_else(|| Error::InvalidSessionState("Guest unavailable".into()))?)
+        } else {
+            if guest_grant.is_some() { return Err(Error::InvalidSessionState("Guest source mapping retired".into())); }
+            None
+        };
+        (guest, Some(run))
+    } else { (None, None) };
     super::run_blocking(move || {
-        let guest = if let Some(state) = &state {
-            let s = state.lock().unwrap();
-            if s.linux_guest.is_some() {
-                let base = super::parse_hex_u64(module_base.as_deref().unwrap_or(""), "module base")?;
-                Some(Mapping::for_base(&s, base).map_err(Error::TargetOperation)?.ok_or_else(|| Error::InvalidSessionState("Guest unavailable".into()))?)
-            } else {
-                if guest_grant.is_some() { return Err(Error::InvalidSessionState("Guest source mapping retired".into())); }
-                None
-            }
-        } else { None };
         let copy = match (&guest, &state) {
             (Some(m), Some(s)) => {
                 let file = m.source(s, &file_path, guest_grant.as_deref(), refresh.unwrap_or(false)).map_err(Error::TargetOperation)?;
@@ -299,7 +355,7 @@ pub async fn open_source_file(
             _ => None,
         };
         let lease = copy.as_ref().map(|f| (f.source_id().to_owned(), f.clone()));
-        let result = open_source_file_impl(file_path, checksum_kind, checksum, source_map, index_cache, app_handle, lease)?;
+        let result = open_source_file_impl(file_path, checksum_kind, checksum, source_map, index_cache, app_handle, lease, run.as_ref())?;
         if let (Some(m), Some(s), Some(f)) = (guest, state, copy) {
             let locked = s.lock().unwrap();
             if !m.current(&locked) || f.is_retired() { return Err(Error::InvalidSessionState("Guest mapping retired".into())); }
@@ -327,6 +383,7 @@ fn open_source_file_impl(
     index_cache: SourceIndexCache,
     app_handle: tauri::AppHandle,
     guest: Option<(String, Arc<CopyFile>)>,
+    run: Option<&ActivityRun>,
 ) -> Result<SourceFileMeta> {
     // Path resolution probes the disk through the source map; indexing reads
     // the whole file unless its index is cached.
@@ -353,7 +410,7 @@ fn open_source_file_impl(
     span.attr("bytes", meta.len());
 
     let (file, index_from) = index_cache
-        .index(&resolved_path, &resolved, meta.len(), mtime_ns(&meta))
+        .index(&resolved_path, &resolved, meta.len(), mtime_ns(&meta), run)
         .map_err(|e| Error::InvalidParameter(format!("Cannot index {}: {}", resolved_path, e)))?;
     let line_count = file.index.line_count;
     span.attr("index_from", index_from as u64);
@@ -369,7 +426,7 @@ fn open_source_file_impl(
         Some((kind, expected)) => match file.checksum(kind) {
             Some(actual) => (Some(actual.eq_ignore_ascii_case(&expected)), false),
             None => {
-                verify_checksum_in_background(app_handle, file, resolved, resolved_path.clone(), kind, expected, lease);
+                verify_checksum_in_background(app_handle, file, resolved, resolved_path.clone(), kind, expected, lease, run);
                 (None, true)
             }
         },
@@ -395,11 +452,11 @@ fn verify_checksum_in_background(
     kind: ChecksumKind,
     expected: String,
     lease: Option<Arc<CopyFile>>,
+    run: Option<&ActivityRun>,
 ) {
-    if !file.begin_verifying() {
-        return;
-    }
+    let Some(worker) = file.claim_verification(kind, run) else { return };
     std::thread::spawn(move || {
+        worker.start();
         let mut span = crate::telemetry::span("app.source.checksum");
         span.attr("bytes", file.index.len);
         let computed = source_index::file_checksum(&path, kind);
@@ -413,7 +470,6 @@ fn verify_checksum_in_background(
             }
             Err(e) => tracing::warn!("Checksum of {} not verified: {}", resolved_path, e),
         }
-        file.end_verifying();
     });
 }
 
@@ -424,6 +480,8 @@ fn verify_checksum_in_background(
 pub async fn read_source_window(
     resolved_path: String,
     session_id: Option<String>,
+    run_id: Option<u64>,
+    local_override: Option<bool>,
     session_states: State<'_, SessionStatesMap>,
     start_line: u64,
     count: u64,
@@ -431,17 +489,19 @@ pub async fn read_source_window(
 ) -> Result<SourceWindow> {
     let index_cache = index_cache.inner().clone();
     let state = session_id.as_deref().map(|id| super::get_session_arc(id, &session_states)).transpose()?;
-    let guest = if let Some(state) = &state {
+    let (guest, run) = if let Some(state) = &state {
         let s = state.lock().unwrap();
-        if s.linux_guest.is_some() {
+        let run = source_run(&s, run_id)?;
+        let guest = if s.linux_guest.is_some() && !local_override.unwrap_or(false) {
             Some(s.guest_lifecycle.active_run().and_then(|run| run.files.source_window(&resolved_path))
                 .ok_or_else(|| Error::InvalidSessionState("Not an open source window of this guest run".into()))?)
-        } else { None }
-    } else { None };
+        } else { None };
+        (guest, Some(run))
+    } else { (None, None) };
     if guest.is_none() && resolved_path.starts_with(crate::guest_files::SOURCE_HANDLE_PREFIX) {
         return Err(Error::InvalidSessionState("A guest source window requires its owning session".into()));
     }
-    super::run_blocking(move || read_source_window_impl(resolved_path, start_line, count, index_cache, guest)).await
+    super::run_blocking(move || read_source_window_impl(resolved_path, start_line, count, index_cache, guest, run.as_ref())).await
 }
 
 fn read_source_window_impl(
@@ -450,6 +510,7 @@ fn read_source_window_impl(
     count: u64,
     index_cache: SourceIndexCache,
     guest: Option<Arc<CopyFile>>,
+    run: Option<&ActivityRun>,
 ) -> Result<SourceWindow> {
     let mut span = crate::telemetry::span("app.source.read_window");
     span.attr("lines", count);
@@ -462,7 +523,7 @@ fn read_source_window_impl(
     // Normally in memory from the open; evicted or changed, it comes back
     // from the disk cache or a rebuild.
     let (file, index_from) = index_cache
-        .index(&resolved_path, &path, len, mtime)
+        .index(&resolved_path, &path, len, mtime, run)
         .map_err(|e| Error::InvalidParameter(format!("Cannot index {}: {}", resolved_path, e)))?;
     span.attr("index_from", index_from as u64);
     let index = &file.index;
@@ -520,4 +581,29 @@ fn read_source_window_impl(
         return Err(Error::InvalidSessionState("Guest source file retired".into()));
     }
     Ok(SourceWindow { start_line, lines })
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn index_waiter_joins_only_the_same_file_version() {
+        let run = ActivityRun::new("s", None);
+        let other = ActivityRun::new("s", None);
+        let kind = ActivityKind::SourceIndex;
+        let mut flight = IndexFlight {
+            stamp: (128, 12345),
+            work: SourceWork::new(kind),
+            done: Default::default(),
+        };
+        flight.join(flight.stamp, Some(&run));
+        assert_eq!(run.count(kind), 0); // Might still be a disk-cache hit.
+        flight.work.start();
+        flight.join(flight.stamp, Some(&run));
+        flight.join((128, 12346), Some(&other));
+        assert_eq!((run.count(kind), other.count(kind)), (1, 0));
+        drop(flight);
+        assert_eq!(run.count(kind), 0);
+    }
 }

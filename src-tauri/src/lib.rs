@@ -1,3 +1,4 @@
+mod activity;
 mod app_state_store;
 mod bookmark_store;
 mod breakpoint_store;
@@ -39,17 +40,18 @@ use tauri::Manager;
 macro_rules! debugger_ipc {
     (async_reads: [$($a:ident),* $(,)?], reads: [$($r:ident),* $(,)?],
      mixed: [$($q:ident),* $(,)?], ordered: [$($w:ident),* $(,)?],
-     desktop: [$($x:ident),* $(,)?], controls: [$($c:ident),* $(,)?],
+     desktop: [$($x:ident),* $(,)?], desktop_jobs: [$($j:ident),* $(,)?], controls: [$($c:ident),* $(,)?],
      direct: [$($m:ident::$d:ident),* $(,)?]) => {
         |invoke: tauri::ipc::Invoke| {
             let dispatch: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
-                $(commands::$a,)* $(commands::$r,)* $(commands::$q,)* $(commands::$w,)* $(commands::$x,)* $($m::$d),*
+                $(commands::$a,)* $(commands::$r,)* $(commands::$q,)* $(commands::$w,)* $(commands::$x,)* $(commands::$j,)* $($m::$d),*
             ];
             match invoke.message.command() {
                 $(stringify!($c) => commands::$c(invoke),)*
                 $(stringify!($a))|* => commands::guest_ipc::inspect(invoke, dispatch, true, false),
                 $(stringify!($r))|* => commands::guest_ipc::inspect(invoke, dispatch, false, false),
                 $(stringify!($q))|* => commands::guest_ipc::inspect(invoke, dispatch, false, true),
+                $(stringify!($j))|* => commands::guest_ipc::desktop_job(invoke, dispatch),
                 $(stringify!($x))|* if commands::guest_ipc::session(&invoke)
                     .is_some_and(|s| s.lock().unwrap().linux_guest.is_some()) => {
                     invoke.resolver.reject("Operation is not available in a launch-only Linux guest session");
@@ -116,6 +118,7 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .on_page_load(commands::retire_document_layouts)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -215,15 +218,34 @@ pub fn run() {
                 terminate_threads,
                 request_memory_write,
                 set_memory_protection,
-                request_memory_search,
                 toggle_breakpoint,
                 set_breakpoints,
                 set_hardware_breakpoint,
                 start_watchpoint_trace,
                 stop_watchpoint_trace,
                 poll_watchpoint_accesses,
-                start_code_coverage,
                 get_code_coverage,
+                add_bookmark,
+                remove_bookmark,
+                remove_bookmarks,
+                update_bookmark,
+                set_bookmark_value,
+                toggle_bookmark_lock,
+                refresh_bookmarks,
+                enable_patch,
+                update_patch,
+                enable_patch_group,
+                request_set_register,
+                request_emulation,
+                stop_emulation,
+                assemble_patch,
+                undo_patch,
+                undo_patches,
+                restore_image_bytes,
+            ],
+            desktop_jobs: [
+                request_memory_search,
+                start_code_coverage,
                 stop_code_coverage,
                 request_scan_memory_start,
                 request_scan_memory_next,
@@ -237,22 +259,6 @@ pub fn run() {
                 request_string_scan_start,
                 request_string_scan_get_results,
                 request_string_scan_reset,
-                add_bookmark,
-                remove_bookmark,
-                remove_bookmarks,
-                update_bookmark,
-                set_bookmark_value,
-                toggle_bookmark_lock,
-                refresh_bookmarks,
-                enable_patch,
-                update_patch,
-                enable_patch_group,
-                request_set_register,
-                request_emulation,
-                assemble_patch,
-                undo_patch,
-                undo_patches,
-                restore_image_bytes,
             ],
             controls: [
                 pause_debug_session, terminate_debug_session,
@@ -264,8 +270,10 @@ pub fn run() {
                 commands::update_debug_session,
                 commands::get_debug_sessions,
                 commands::get_debug_session,
+                activity::get_session_activity,
                 commands::attach_open_session,
                 commands::list_processes,
+                commands::begin_graph_layout,
                 linux_guest::list_linux_guests,
                 commands::delete_debug_session,
                 commands::function_graph,

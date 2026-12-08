@@ -78,6 +78,7 @@ export default function SessionDocked() {
     modules,
     threads,
     symbolStatuses,
+    symbolActivity,
     symbolStates,
     symbolsRefreshKey,
     lineTablesReadyKey,
@@ -805,7 +806,7 @@ export default function SessionDocked() {
           toggleTab={toggleTabWithBackendUpdate}
           resetLayout={handleResetLayout}
           addNewMemoryTab={handleAddNewMemoryTab}
-          symbolLoadingCount={symbolStatuses.filter((s) => s.status === 'loading').length}
+          symbolActivity={symbolActivity}
         />
         {typeof session.status !== "string" && (
           <p role="alert" className="mb-2 shrink-0 whitespace-pre-wrap break-words text-sm text-destructive">

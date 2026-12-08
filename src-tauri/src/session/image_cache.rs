@@ -35,6 +35,25 @@ pub(crate) fn build_guest_image(state: &Arc<Mutex<SessionStateUI>>, mapping: &Ma
     Ok(s.original_images.entry(mapping.base).or_insert_with(|| Arc::new(image)).clone())
 }
 
+/// The disk build is either the job itself or inline preparation for a larger
+/// job (decompile / whole-image scan). Both pin the run owning its inputs.
+#[derive(Clone, Copy)]
+pub(crate) enum ImageWork {
+    Independent(u64),
+    Included(u64),
+}
+
+impl ImageWork {
+    fn current(self, state: &SessionStateUI) -> bool {
+        let (Self::Independent(run) | Self::Included(run)) = self;
+        run == state.activity.id()
+    }
+
+    fn begin(self, state: &SessionStateUI) -> Option<crate::activity::ActivityGuard> {
+        matches!(self, Self::Independent(_)).then(|| state.activity.begin(crate::activity::ActivityKind::ModuleImage))
+    }
+}
+
 /// Ensure the module containing `address` has an image entry (building it
 /// off-lock on first touch) and return a snapshot of all cached entries for
 /// comparison. Building lazily per-touched-module keeps the first disassembly
@@ -47,13 +66,15 @@ pub(crate) fn build_guest_image(state: &Arc<Mutex<SessionStateUI>>, mapping: &Ma
 /// disassembly of the original bytes is now safe.
 /// The build I/O happens without the state lock held; a short re-lock commits
 /// the result, guarding against a racing insert from a concurrent path.
-pub fn ensure_and_snapshot_images(
+pub(crate) fn ensure_and_snapshot_images(
     state_arc: &Arc<Mutex<SessionStateUI>>,
     address: u64,
     app: Option<&tauri::AppHandle>,
+    work: ImageWork,
 ) -> Vec<Arc<OriginalModuleImage>> {
-    let missing = {
+    let (base, name, _activity) = {
         let s = state_arc.lock().unwrap();
+        if !work.current(&s) { return Vec::new(); }
         if s.linux_guest.is_some() {
             if let Some(module) = s.modules.iter().find(|m| m.contains(address)) {
                 if !s.original_images.contains_key(&module.base) {
@@ -62,8 +83,10 @@ pub fn ensure_and_snapshot_images(
                         match mapping.begin_image() {
                             Ok(true) => {
                                 let state = state_arc.clone();
+                                let run = s.activity.clone();
                                 let handle = app.cloned();
                                 std::thread::spawn(move || {
+                                    let _activity = run.begin(crate::activity::ActivityKind::ModuleImage);
                                     let error = build_guest_image(&state, &mapping).err();
                                     let s = state.lock().unwrap();
                                     if mapping.current(&s) {
@@ -80,25 +103,23 @@ pub fn ensure_and_snapshot_images(
             }
             return s.original_images.values().cloned().collect();
         }
-        s
-            .modules
+        let Some(module) = s.modules
             .iter()
             .find(|m| {
                 let size = m.size.unwrap_or(0);
                 address >= m.base
                     && (size == 0 || address < m.base + size)
                     && !s.original_images.contains_key(&m.base)
-            })
-            .map(|m| (m.base, m.name.clone()))
+            }) else { return s.original_images.values().cloned().collect() };
+        (module.base, module.name.clone(), work.begin(&s))
     };
 
     // Build off-lock (disk I/O + PE parse), then commit + snapshot under one lock.
-    let built = missing.map(|(base, name)| (base, Arc::new(OriginalModuleImage::build(&name, base))));
+    let image = Arc::new(OriginalModuleImage::build(&name, base));
 
     let mut state = state_arc.lock().unwrap();
-    if let Some((base, image)) = built.filter(|_| state.linux_guest.is_none()) {
-        state.original_images.entry(base).or_insert(image);
-    }
+    if !work.current(&state) || state.linux_guest.is_some() { return Vec::new(); }
+    state.original_images.entry(base).or_insert(image);
     state.original_images.values().cloned().collect()
 }
 
@@ -111,11 +132,13 @@ pub fn ensure_and_snapshot_images(
 /// The list is passed in rather than read off `state.modules` because a
 /// non-invasive `Open` session has no debug events to populate that cache — its
 /// callers enumerate over the connection instead (`modules_or_enumerate`).
-pub fn ensure_all_and_snapshot_images(
+pub(crate) fn ensure_all_and_snapshot_images(
     state_arc: &Arc<Mutex<SessionStateUI>>,
     modules: &[(u64, String)],
+    work: ImageWork,
 ) -> Result<Vec<Arc<OriginalModuleImage>>, String> {
     let state = state_arc.lock().unwrap();
+    if !work.current(&state) { return Err("Target changed during image comparison".into()); }
     if state.linux_guest.is_some() {
         // Capture every token in one snapshot before waiting for any transfer.
         let mut mappings = Vec::with_capacity(modules.len());
@@ -125,6 +148,10 @@ pub fn ensure_all_and_snapshot_images(
             if mapping.name != *name { return Err("Guest mapping replaced during scan".into()); }
             mappings.push(mapping);
         }
+        let _activity = if matches!(work, ImageWork::Independent(_))
+            && mappings.iter().any(|m| !state.original_images.contains_key(&m.base)) {
+            work.begin(&state)
+        } else { None };
         drop(state);
         return mappings.iter().map(|m| build_guest_image(state_arc, m)).collect();
     }
@@ -135,6 +162,8 @@ pub fn ensure_all_and_snapshot_images(
             .cloned()
             .collect()
     };
+    if missing.is_empty() { return Ok(state.original_images.values().cloned().collect()); }
+    let _activity = work.begin(&state);
     drop(state);
 
     let built: Vec<_> = missing
@@ -143,9 +172,39 @@ pub fn ensure_all_and_snapshot_images(
         .collect();
 
     let mut state = state_arc.lock().unwrap();
-    if state.linux_guest.is_some() { return Err("Target changed during image comparison".into()); }
+    if !work.current(&state) || state.linux_guest.is_some() { return Err("Target changed during image comparison".into()); }
     for (base, image) in built {
         state.original_images.entry(base).or_insert(image);
     }
     Ok(state.original_images.values().cloned().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity::{ActivityKind, ActivityRun};
+    use crate::state::SessionInit;
+
+    #[test]
+    fn included_image_work_never_counts_or_populates_a_replacement_run() {
+        let mut state = SessionStateUI::new(SessionInit {
+            id: "images".into(), name: String::new(), server_url: String::new(),
+            launch_command: String::new(), working_directory: None, environment: None,
+            is_local_run: true, attach_pid: None, non_invasive: false, jit_event_handle: None,
+            sandbox: None, linux_guest: None, etw: None,
+        });
+        let old = state.activity.clone();
+        let nested = ImageWork::Included(old.id());
+        assert!(nested.begin(&state).is_none());
+        let draining = ImageWork::Independent(old.id()).begin(&state).unwrap();
+        state.activity = ActivityRun::new("images", None);
+        let state = Arc::new(Mutex::new(state));
+        assert!(ensure_all_and_snapshot_images(&state, &[(0x1000, "unavailable".into())], nested).is_err());
+        let replacement = state.lock().unwrap();
+        assert!(replacement.original_images.is_empty());
+        assert_eq!(replacement.activity.count(ActivityKind::ModuleImage), 0);
+        assert_eq!(old.count(ActivityKind::ModuleImage), 1);
+        drop(draining);
+        assert_eq!(old.count(ActivityKind::ModuleImage), 0);
+    }
 }

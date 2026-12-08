@@ -34,17 +34,18 @@ export const ContextStringsView = () => {
   const sessionData = useSessionContext();
   const canUse = sessionData.canUseMemoryOps;
   const sessionId = sessionData?.session?.id;
+  const runId = sessionData.session?.run_id;
   const onNavigateToMemory = sessionData.onNavigateToMemory;
   const onNavigateToDisassembly = sessionData.onNavigateToDisassembly;
   const modules = sessionData?.modules ?? [];
   const loadModules = sessionData?.loadModules;
 
-  const scan = useStringScan(sessionId, canUse, sessionData.processId);
+  const scan = useStringScan(sessionId, runId, canUse);
 
   // Load the module list so the user can pick which module to scan.
   useEffect(() => {
     if (sessionId && canUse) loadModules?.();
-  }, [sessionId, canUse, loadModules]);
+  }, [sessionId, runId, canUse, loadModules]);
 
   const rangeStart = parseAddressToNumber(scan.rangeStart);
   const rangeEnd = parseAddressToNumber(scan.rangeEnd);
@@ -131,6 +132,7 @@ export const ContextStringsView = () => {
 
   return (
     <StringsPanel
+      key={`${sessionId}:${runId}`}
       scan={scan}
       scopeControls={scopeControls}
       onScan={startScan}

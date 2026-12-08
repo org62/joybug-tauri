@@ -171,27 +171,31 @@ fn send_paused_command(
     session_states: &SessionStatesMap,
     command: UICommand,
 ) -> Result<()> {
-    let session_state = {
-        let states = session_states.lock().unwrap();
-        states
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| Error::SessionNotFound(session_id.to_string()))?
-    };
+    send_paused_command_with(session_id, session_states, |_| command)
+}
 
-    let ui_sender = {
+/// Bind any run-scoped data and the queue destination under the same lock.
+fn send_paused_command_with(
+    session_id: &str,
+    session_states: &SessionStatesMap,
+    make_command: impl FnOnce(&SessionStateUI) -> UICommand,
+) -> Result<()> {
+    let session_state = get_session_arc(session_id, session_states)?;
+    let (ui_sender, command) = {
         let state = session_state.lock().unwrap();
+        let command = make_command(&state);
         check_guest_command(&state, &command)?;
         if !matches!(state.status, SessionStatusUI::Paused) {
             return Err(Error::InvalidSessionState(
                 "Session must be paused".to_string(),
             ));
         }
-        state
+        let sender = state
             .ui_sender
             .as_ref()
             .ok_or_else(|| Error::InternalCommunication("Session UI sender not available".to_string()))?
-            .clone()
+            .clone();
+        (sender, command)
     };
 
     ui_sender
@@ -307,7 +311,7 @@ pub(crate) struct OobConn {
     pid: u32,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OobLane { Live, Scan, Snapshot }
+enum OobLane { Live, Scan, Snapshot, Symbols }
 
 #[derive(Default)]
 struct OobSlot {
@@ -332,28 +336,32 @@ impl OobSlot {
     }
 }
 
-type SessionSlots = Mutex<std::collections::HashMap<String, Arc<Mutex<OobSlot>>>>;
+type RunLanes = [Mutex<OobSlot>; 4];
 
-/// Pool of long-lived OOB clients, one per session. Holds three independent
-/// connections per session:
-/// - `live`: high-frequency live polling (bookmark values) and freeze registration.
-/// - `scan`: stateful memory/pointer scans, kept on their own connection so a long
-///   scan doesn't head-of-line-block bookmark polling / freeze on `live`.
-/// - `snapshot`: the background snapshot jobs (`CoalescedJobs`) — long, read-only
-///   and stateless, so they block neither of the above nor the session thread.
-/// Per-session inner locks keep sessions from serialising.
+/// Live inspection, stateful scans, image snapshots, and symbol-status polls
+/// have independent connections. Never contend with a previous run's slot:
+/// a scan can still be blocked on its old socket after Stop.
 #[derive(Default)]
 pub struct OobPool {
-    live: SessionSlots,
-    scan: SessionSlots,
-    snapshot: SessionSlots,
+    runs: Mutex<std::collections::HashMap<String, (u64, Arc<RunLanes>)>>,
 }
 
 impl OobPool {
-    /// Detach all three slots atomically with a mode transition. Socket/child
-    /// destruction belongs to the caller, outside the session lock.
-    fn take(&self, session_id: &str) -> [Option<Arc<Mutex<OobSlot>>>; 3] {
-        [&self.live, &self.scan, &self.snapshot].map(|lane| lane.lock().unwrap().remove(session_id))
+    // Called with the session locked: a retired caller can't evict the new run.
+    fn lanes(&self, session_id: &str, run_id: u64) -> Arc<RunLanes> {
+        let mut runs = self.runs.lock().unwrap();
+        if let Some((id, lanes)) = runs.get(session_id) {
+            if *id == run_id { return lanes.clone(); }
+        }
+        let lanes: Arc<RunLanes> = Arc::default();
+        let retired = runs.insert(session_id.into(), (run_id, lanes.clone()));
+        drop(runs);
+        drop(retired);
+        lanes
+    }
+
+    fn take(&self, session_id: &str) -> Option<(u64, Arc<RunLanes>)> {
+        self.runs.lock().unwrap().remove(session_id)
     }
 
     /// Drop a session's pooled connections (call on stop/delete so the sockets and
@@ -472,42 +480,56 @@ fn with_pooled_client<R>(
     session_id: &str,
     pool: &OobPool,
     lane: OobLane,
+    expected_run: Option<u64>,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
     // Acquire a use under the session lock. A retired guest gate rejects new
     // callers and the retiring worker drains earlier ones before completing.
     let mut span = crate::telemetry::span("app.oob_request");
 
-    let (pid, guest, _desktop) = {
+    let (pid, run_id, guest, desktop) = {
         let mut state = session_arc.lock().unwrap();
+        let run_id = state.activity.id();
+        if expected_run.is_some_and(|expected| expected != run_id) {
+            return Err(Error::InvalidSessionState("Process changed".into()));
+        }
         let pid = target_pid(&state)?;
         let guest = state.guest_lifecycle.acquire();
-        let desktop = if guest.is_none() { Some(state.guest_lifecycle.desktop_use()?) } else { None };
-        (pid, guest, desktop)
+        let desktop = if guest.is_none() {
+            Some((state.guest_lifecycle.desktop_use()?, pool.lanes(session_id, run_id)))
+        } else { None };
+        (pid, run_id, guest, desktop)
     };
-    let tcp_slot;
     let slot = if let Some(user) = &guest {
         user.slot(lane)
     } else {
-        let map = match lane { OobLane::Live => &pool.live, OobLane::Scan => &pool.scan, OobLane::Snapshot => &pool.snapshot };
-        let mut slots = map.lock().unwrap();
-        tcp_slot = slots.get(session_id).cloned().unwrap_or_else(|| slots.entry(session_id.into()).or_default().clone());
-        tcp_slot.as_ref()
+        &desktop.as_ref().unwrap().1[lane as usize]
     };
     let connect = || {
         let connector = match &guest {
             Some(user) => SessionConnector::Guest(user.run().clone()),
             None => {
                 let state = session_arc.lock().unwrap();
-                if state.linux_guest.is_some() || target_pid(&state)? != pid {
+                if state.activity.id() != run_id || target_pid(&state)? != pid {
                     return Err(Error::InvalidSessionState("Process changed".into()));
                 }
                 SessionConnector::Tcp(state.server_url.clone())
             }
         };
-        connector.oob(session_arc)
+        let client = connector.oob(session_arc)?;
+        if lane == OobLane::Scan && guest.is_none() {
+            // The dedicated scan lane waits for its synchronous server worker:
+            // a fixed read deadline would retire the badge and lose scanner
+            // state while the remote worker is still running.
+            client.set_read_timeout(None).map_err(|e| Error::ConnectionFailed(e.to_string()))?;
+        }
+        Ok(client)
     };
     let mut slot = slot.lock().unwrap();
+    // A queued command on a retired lane must not start new work.
+    if session_arc.lock().unwrap().activity.id() != run_id {
+        return Err(Error::InvalidSessionState("Process changed".into()));
+    }
     if guest.is_some() { slot.discard_closed(lane)?; }
 
     // (Re)connect if absent or the pid changed since the connection was opened.
@@ -544,20 +566,20 @@ pub(crate) fn with_oob_client<R>(
     pool: &OobPool,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
-    with_pooled_client(session_arc, session_id, pool, OobLane::Live, f)
+    with_pooled_client(session_arc, session_id, pool, OobLane::Live, None, f)
 }
 
-/// Run `f` with the reused **scan** OOB client for `session_id`. Stateful memory /
-/// pointer scans must stay on one connection (their server-side scanner state is
-/// per-connection); this connection is dedicated so a long scan doesn't block the
-/// live connection, and uses no liveness probe so an in-flight scan is never reset.
-pub(crate) fn with_oob_scan_client<R>(
+/// Enter a pooled lane only for the process that accepted the job. The
+/// caller captures `run_id` before scheduling any background work.
+fn with_run_client<R>(
     session_arc: &Arc<Mutex<SessionStateUI>>,
     session_id: &str,
     pool: &OobPool,
+    run_id: u64,
+    lane: OobLane,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
-    with_pooled_client(session_arc, session_id, pool, OobLane::Scan, f)
+    with_pooled_client(session_arc, session_id, pool, lane, Some(run_id), f)
 }
 
 /// Run `f` with the reused **snapshot** OOB client for `session_id` — the
@@ -568,7 +590,7 @@ pub(crate) fn with_oob_snapshot_client<R>(
     pool: &OobPool,
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
-    with_pooled_client(session_arc, session_id, pool, OobLane::Snapshot, f)
+    with_pooled_client(session_arc, session_id, pool, OobLane::Snapshot, None, f)
 }
 
 /// Target architecture of a session (see [`SessionStateUI::target_arch`]).

@@ -1,5 +1,5 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
-import { useResetOnNewProcess } from '@/hooks/useResetOnNewProcess';
+import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
+import { useScanRun } from '@/hooks/useScanRun';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { formatTauriError } from '@/lib/sessionHelpers';
@@ -70,6 +70,7 @@ export interface StringScanController {
 
 interface StringScanStartPayload {
   session_id: string;
+  run_id: number;
   results_path: string;
   match_count: number;
   scan_time_us: number;
@@ -78,6 +79,7 @@ interface StringScanStartPayload {
 
 interface StringScanResultsPayload {
   session_id: string;
+  run_id: number;
   results_path: string;
   strings: StringEntry[];
   total_count: number;
@@ -85,10 +87,12 @@ interface StringScanResultsPayload {
 
 interface StringScanErrorPayload {
   session_id: string;
+  run_id: number;
   error: string;
 }
 
-export function useStringScan(sessionId: string | undefined, available: boolean, processId?: number | null) {
+export function useStringScan(sessionId: string | undefined, runId: number | undefined, available: boolean) {
+  const run = useScanRun(sessionId, runId, available);
   const [resultsPath, setResultsPath] = useState<string | null>(null);
   const [scope, setScope] = useState<StringScanScope>('module');
   // Base address (hex string) of the module to scan; matches Module.base_address.
@@ -131,6 +135,7 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
   // Reset everything a scan produced; the filter is kept (a new scan of the
   // same module usually wants the same filter) — clearScan drops it too.
   const resetResults = useCallback(() => {
+    resultsPathRef.current = null;
     setResultsPath(null);
     setMatchCount(0);
     setScanTimeUs(0);
@@ -141,36 +146,26 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
     setCurrentPage(0);
   }, []);
 
-  const clearScan = useCallback(() => {
+  // Keep scan/filter preferences and stopped results, but never carry a
+  // result file or a selected module address into a replacement process.
+  useLayoutEffect(() => {
     resetResults();
-    setFilter('');
-  }, [resetResults]);
+    setIsScanning(false);
+    setSelectedModuleBase(null);
+  }, [sessionId, runId, resetResults]);
 
-  // Results survive a stop (still readable) but not a restart: their addresses
-  // belong to the dead process. Also drop a scan that was still running when
-  // the process went away, so the toolbar doesn't stay stuck on "scanning".
-  useResetOnNewProcess(
-    processId,
-    () => { resetResults(); setIsScanning(false); },
-    available,
-    () => setIsScanning(false),
-  );
+  useEffect(() => { if (!available) setIsScanning(false); }, [available]);
 
-  // Reset when the session ends, and best-effort delete the results file.
   useEffect(() => {
     if (!sessionId) {
-      const path = resultsPathRef.current;
-      if (path) invoke('request_string_scan_reset', { sessionId, resultsPath: path }).catch(() => {});
-      clearScan();
-      setIsScanning(false);
+      setFilter('');
       setScope('module');
-      setSelectedModuleBase(null);
       setRangeStart('');
       setRangeEnd('');
       setEncodings('both');
       setContains('');
     }
-  }, [sessionId, clearScan]);
+  }, [sessionId]);
 
   // Callers that change a value loadPage reads (sort click, scan completion)
   // pass it as an override, since the state hasn't committed to the refs yet.
@@ -179,10 +174,10 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
     overrides?: { resultsPath?: string; sortKey?: StringSortKey; sortAsc?: boolean },
   ) => {
     const path = overrides?.resultsPath ?? resultsPathRef.current;
-    if (!sessionId || path === null) return;
+    if (!run.current() || path === null) return;
     try {
       await invoke('request_string_scan_get_results', {
-        sessionId,
+        sessionId, runId,
         resultsPath: path,
         offset: page * PAGE_SIZE,
         count: PAGE_SIZE,
@@ -190,28 +185,30 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
         sortKey: overrides?.sortKey ?? sortKeyRef.current,
         ascending: overrides?.sortAsc ?? sortAscRef.current,
       });
-      setCurrentPage(page);
+      if (run.current()) setCurrentPage(page);
     } catch (e) {
+      if (!run.current()) return;
       setError(formatTauriError(e));
     }
-  }, [sessionId]);
+  }, [sessionId, runId, run]);
 
   // Re-page from the top when the filter changes (debounced so typing doesn't
   // spam the backend). Sort changes re-page via toggleSort — a click, not a
   // keystroke.
   useEffect(() => {
-    if (!sessionId || resultsPath === null) return;
+    if (!run.current() || resultsPath === null) return;
     const t = setTimeout(() => loadPage(0), 200);
     return () => clearTimeout(t);
-  }, [filter, sessionId, resultsPath, loadPage]);
+  }, [filter, run, resultsPath, loadPage]);
 
   // Listen for backend events.
   useEffect(() => {
     if (!sessionId) return;
 
     const unlistenStart = listen<StringScanStartPayload>('string-scan-start-result', (event) => {
-      if (event.payload.session_id !== sessionId) return;
+      if (!run.accepts(event.payload)) return;
       const path = event.payload.results_path;
+      resultsPathRef.current = path;
       setResultsPath(path);
       setMatchCount(event.payload.match_count);
       setScanTimeUs(event.payload.scan_time_us);
@@ -222,13 +219,13 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
     });
 
     const unlistenResults = listen<StringScanResultsPayload>('string-scan-results', (event) => {
-      if (event.payload.session_id !== sessionId) return;
+      if (!run.accepts(event.payload) || event.payload.results_path !== resultsPathRef.current) return;
       setResults(event.payload.strings);
       setTotalCount(event.payload.total_count);
     });
 
     const unlistenError = listen<StringScanErrorPayload>('string-scan-error', (event) => {
-      if (event.payload.session_id !== sessionId) return;
+      if (!run.accepts(event.payload)) return;
       setError(event.payload.error);
       setIsScanning(false);
     });
@@ -238,10 +235,10 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
       unlistenResults.then(f => f());
       unlistenError.then(f => f());
     };
-  }, [sessionId, loadPage]);
+  }, [sessionId, run, loadPage]);
 
   const handleScan = useCallback(async (params: StringScanParams) => {
-    if (!sessionId || !available) return;
+    if (!run.current()) return;
     const min = parseInt(minLength, 10);
     if (isNaN(min) || min < 2) {
       setError('Minimum length must be at least 2');
@@ -250,14 +247,15 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
     // Delete any prior results file before starting a fresh scan.
     if (resultsPathRef.current !== null) {
       try {
-        await invoke('request_string_scan_reset', { sessionId, resultsPath: resultsPathRef.current });
-      } catch { /* ignore */ }
+        await invoke('request_string_scan_reset', { sessionId, runId, resultsPath: resultsPathRef.current });
+      } catch { /* best effort */ }
+      if (!run.current()) return;
     }
     resetResults();
     setIsScanning(true);
     try {
       await invoke('request_string_scan_start', {
-        sessionId,
+        sessionId, runId,
         startAddress: params.startAddress,
         size: params.size,
         minLength: min,
@@ -266,10 +264,11 @@ export function useStringScan(sessionId: string | undefined, available: boolean,
         contains: contains.trim(),
       });
     } catch (e) {
+      if (!run.current()) return;
       setError(formatTauriError(e));
       setIsScanning(false);
     }
-  }, [sessionId, available, minLength, encodings, contains, resetResults]);
+  }, [sessionId, runId, run, minLength, encodings, contains, resetResults]);
 
   const toggleSort = useCallback((key: StringSortKey) => {
     const asc = sortKeyRef.current === key ? !sortAscRef.current : true;

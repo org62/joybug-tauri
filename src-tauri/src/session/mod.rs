@@ -2,6 +2,8 @@ pub(crate) mod bookmarks;
 pub(crate) mod breakpoints;
 pub(crate) mod callstack;
 mod dispatch;
+#[cfg(test)]
+pub(crate) use dispatch::handle_ui_commands;
 pub(crate) mod disassembly;
 mod emulation;
 mod exceptions;

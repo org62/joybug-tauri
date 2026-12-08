@@ -1,5 +1,5 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
-import { useResetOnNewProcess } from '@/hooks/useResetOnNewProcess';
+import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
+import { useScanRun } from '@/hooks/useScanRun';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { formatTauriError } from '@/lib/sessionHelpers';
@@ -49,6 +49,7 @@ const PAGE_SIZE = 200;
 
 interface ScanMatchResultPayload {
   session_id: string;
+  run_id: number;
   scan_id: number;
   match_count: number;
   scan_time_us: number;
@@ -56,6 +57,7 @@ interface ScanMatchResultPayload {
 
 interface ScanResultsPayload {
   session_id: string;
+  run_id: number;
   scan_id: number;
   addresses: string[];
   values: { value_type: string; display: string }[];
@@ -64,10 +66,12 @@ interface ScanResultsPayload {
 
 interface ScanErrorPayload {
   session_id: string;
+  run_id: number;
   error: string;
 }
 
-export function useMemoryScanner(sessionId: string | undefined, available: boolean, isLive: boolean, processId?: number | null) {
+export function useMemoryScanner(sessionId: string | undefined, runId: number | undefined, available: boolean, isLive: boolean) {
+  const run = useScanRun(sessionId, runId, available);
   const [scanId, setScanId] = useState<number | null>(null);
   const [valueType, setValueType] = useState<ScanValueType>('U32');
   const [compareType, setCompareType] = useState<ScanCompareType>('ExactValue');
@@ -97,6 +101,7 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
   currentPageRef.current = currentPage;
 
   const resetScan = useCallback(() => {
+    scanIdRef.current = null;
     setScanId(null);
     setMatchCount(0);
     setScanTimeUs(0);
@@ -106,38 +111,36 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
     setResults([]);
     setTotalCount(0);
     setCurrentPage(0);
+    if (!FIRST_SCAN_COMPARE_TYPES.includes(compareTypeRef.current)) setCompareType('ExactValue');
   }, []);
 
-  // Reset when the session ends (not on pause/resume — a scan survives
-  // stepping, and survives a stop so the results stay readable) and when a
-  // different process appears: the matches' addresses belong to the dead one.
-  useEffect(() => {
-    if (!sessionId) resetScan();
-  }, [sessionId, resetScan]);
-  useResetOnNewProcess(processId, resetScan, available, () => setIsScanning(false));
+  // Results stay readable after stop, but addresses and IDs are local to a run.
+  useLayoutEffect(resetScan, [sessionId, runId, resetScan]);
+  useEffect(() => { if (!available) setIsScanning(false); }, [available]);
 
   // Fetch a page of results
   const loadPage = useCallback(async (page: number) => {
-    if (!sessionId || scanIdRef.current === null) return;
+    if (!run.current() || scanIdRef.current === null) return;
     try {
       await invoke('request_scan_memory_get_results', {
-        sessionId,
+        sessionId, runId,
         scanId: scanIdRef.current,
         offset: page * PAGE_SIZE,
         count: PAGE_SIZE,
       });
-      setCurrentPage(page);
+      if (run.current()) setCurrentPage(page);
     } catch (e) {
+      if (!run.current()) return;
       setError(formatTauriError(e));
     }
-  }, [sessionId]);
+  }, [sessionId, runId, run]);
 
   // Listen for events
   useEffect(() => {
     if (!sessionId) return;
 
     const unlistenStart = listen<ScanMatchResultPayload>('scan-memory-start-result', (event) => {
-      if (event.payload.session_id !== sessionId) return;
+      if (!run.accepts(event.payload)) return;
       const sid = event.payload.scan_id;
       setScanId(sid);
       scanIdRef.current = sid;
@@ -151,36 +154,20 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
       if (!NEXT_SCAN_COMPARE_TYPES.includes(compareTypeRef.current)) {
         setCompareType('Changed');
       }
-      // Auto-fetch first page
-      invoke('request_scan_memory_get_results', {
-        sessionId,
-        scanId: sid,
-        offset: 0,
-        count: PAGE_SIZE,
-      }).catch(() => {});
-      setCurrentPage(0);
+      void loadPage(0);
     });
 
     const unlistenNext = listen<ScanMatchResultPayload>('scan-memory-next-result', (event) => {
-      if (event.payload.session_id !== sessionId) return;
+      if (!run.accepts(event.payload) || event.payload.scan_id !== scanIdRef.current) return;
       setMatchCount(event.payload.match_count);
       setScanTimeUs(event.payload.scan_time_us);
       setIsScanning(false);
       setError(null);
-      // Auto-fetch first page
-      if (scanIdRef.current !== null) {
-        invoke('request_scan_memory_get_results', {
-          sessionId,
-          scanId: scanIdRef.current,
-          offset: 0,
-          count: PAGE_SIZE,
-        }).catch(() => {});
-        setCurrentPage(0);
-      }
+      void loadPage(0);
     });
 
     const unlistenResults = listen<ScanResultsPayload>('scan-memory-results', (event) => {
-      if (event.payload.session_id !== sessionId) return;
+      if (!run.accepts(event.payload) || event.payload.scan_id !== scanIdRef.current) return;
       const entries: ScanResultEntry[] = event.payload.addresses.map((addr, i) => ({
         address: addr,
         value: event.payload.values[i] ?? { value_type: '', display: '' },
@@ -190,7 +177,7 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
     });
 
     const unlistenError = listen<ScanErrorPayload>('scan-memory-error', (event) => {
-      if (event.payload.session_id !== sessionId) return;
+      if (!run.accepts(event.payload)) return;
       setError(event.payload.error);
       setIsScanning(false);
     });
@@ -201,15 +188,15 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
       unlistenResults.then(f => f());
       unlistenError.then(f => f());
     };
-  }, [sessionId]);
+  }, [sessionId, run, loadPage]);
 
   // Poll current-page values while the target runs live (Running / non-invasive
   // Open) and re-fetch once after each step, on the shared cadence — the
   // process keeps mutating, so re-read the visible result addresses.
   useLiveRefresh(sessionId, isLive, () => {
-    if (!sessionId || scanIdRef.current === null) return;
+    if (!run.current() || scanIdRef.current === null) return;
     invoke('request_scan_memory_get_results', {
-      sessionId,
+      sessionId, runId,
       scanId: scanIdRef.current,
       offset: currentPageRef.current * PAGE_SIZE,
       count: PAGE_SIZE,
@@ -223,11 +210,11 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
     results,
     (e) => e.address,
     (e) => e.value.display,
-    `${sessionId}:${scanId}`,
+    `${sessionId}:${runId}:${scanId}`,
   );
 
   const handleFirstScan = useCallback(async () => {
-    if (!sessionId || !available) return;
+    if (!run.current()) return;
     setIsScanning(true);
     setError(null);
     setResults([]);
@@ -236,7 +223,7 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
       // 0 is a valid tolerance (strict comparison), so only blank/NaN become null
       const ftVal = floatTolerance ? parseFloat(floatTolerance) : NaN;
       await invoke('request_scan_memory_start', {
-        sessionId,
+        sessionId, runId,
         valueType,
         compareType,
         value: needsValue(compareType) ? (value || undefined) : undefined,
@@ -246,19 +233,20 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
         writableOnly,
       });
     } catch (e) {
+      if (!run.current()) return;
       setError(formatTauriError(e));
       setIsScanning(false);
     }
-  }, [sessionId, available, valueType, compareType, value, value2, alignment, floatTolerance, writableOnly]);
+  }, [sessionId, runId, run, valueType, compareType, value, value2, alignment, floatTolerance, writableOnly]);
 
   const handleNextScan = useCallback(async () => {
-    if (!sessionId || !available || scanId === null) return;
+    if (!run.current() || scanId === null) return;
     setIsScanning(true);
     setError(null);
     try {
       const ftVal = floatTolerance ? parseFloat(floatTolerance) : NaN;
       await invoke('request_scan_memory_next', {
-        sessionId,
+        sessionId, runId,
         scanId,
         valueType,
         compareType,
@@ -267,31 +255,22 @@ export function useMemoryScanner(sessionId: string | undefined, available: boole
         floatTolerance: isNaN(ftVal) ? null : ftVal,
       });
     } catch (e) {
+      if (!run.current()) return;
       setError(formatTauriError(e));
       setIsScanning(false);
     }
-  }, [sessionId, available, scanId, valueType, compareType, value, value2, floatTolerance]);
+  }, [sessionId, runId, run, scanId, valueType, compareType, value, value2, floatTolerance]);
 
   const handleNewScan = useCallback(async () => {
-    if (scanId !== null && sessionId) {
+    if (!run.current()) return;
+    if (scanId !== null) {
       try {
-        await invoke('request_scan_memory_reset', { sessionId, scanId });
-      } catch (_) { /* ignore */ }
+        await invoke('request_scan_memory_reset', { sessionId, runId, scanId });
+      } catch { /* best effort */ }
+      if (!run.current()) return;
     }
-    setScanId(null);
-    setMatchCount(0);
-    setScanTimeUs(0);
-    setIsFirstScan(true);
-    setError(null);
-    setResults([]);
-    setTotalCount(0);
-    setCurrentPage(0);
-    // Next-scan-only compare types (Changed, Increased, ...) are rejected by
-    // a first scan; fall back to ExactValue.
-    if (!FIRST_SCAN_COMPARE_TYPES.includes(compareTypeRef.current)) {
-      setCompareType('ExactValue');
-    }
-  }, [sessionId, scanId]);
+    resetScan();
+  }, [sessionId, runId, run, scanId, resetScan]);
 
   const totalPages = Math.ceil(totalCount / PAGE_SIZE);
 

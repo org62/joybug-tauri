@@ -499,14 +499,31 @@ fn eligible_row<'a>(state: &'a SessionStateUI, instance: Instance, revision: u64
 }
 
 fn reconcile(client: &mut DebugSession, handle: Option<&AppHandle>, instance: Instance, options: Options<'_>) -> Pass {
-    let Some(lookup) = plan(&client.state.lock().unwrap(), instance, &options) else { return Pass::default() };
+    let (lookup, run) = {
+        let state = client.state.lock().unwrap();
+        let Some(lookup) = plan(&state, instance, &options) else { return Pass::default() };
+        (lookup, state.activity.clone())
+    };
     let pid = instance.pid;
     let base = instance.base;
-    let answers = if lookup.names.is_empty() || lookup.manual_pending || lookup.server.is_none() {
-        Ok(Vec::new())
-    } else {
-        client.resolve_module_breakpoint_symbols(pid, base, lookup.names, options.wait)
-    };
+    let has_lookup = !lookup.names.is_empty() && !lookup.manual_pending && lookup.server.is_some();
+    // A previous nonblocking pass already reported Loading for these rows.
+    // Wait on the background socket without attributing symbol IO to this
+    // job. A ready first pass never pays for a separate wait request.
+    let wait = if has_lookup && options.wait && options.loading_only {
+        let wait = client.resolve_module_breakpoint_symbols(pid, base, Vec::new(), true).map(drop);
+        let state = client.state.lock().unwrap();
+        if options.cancel.is_some_and(Cancel::is_cancelled) || state.activity.id() != run.id()
+            || !state.breakpoint_modules.get(instance).is_some_and(|m| m.symbol_revision == lookup.symbol_revision)
+        {
+            return Pass::default();
+        }
+        wait
+    } else { Ok(()) };
+    let _activity = run.begin(crate::activity::ActivityKind::ModuleBreakpoints);
+    let answers = wait.and_then(|()| if has_lookup {
+        client.resolve_module_breakpoint_symbols(pid, base, lookup.names, false)
+    } else { Ok(Vec::new()) });
     let fingerprint = if lookup.rows.iter().any(|row| matches!(row.candidate, Candidate::Rva(_))) {
         target_fingerprint(client, base, &lookup.path)
     } else {

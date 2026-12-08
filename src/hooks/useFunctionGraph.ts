@@ -1,12 +1,12 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { indexGraphRows, type AddressFormatter, type FunctionGraph, type FunctionGraphResult, type GraphLoader, type GraphRowLocation } from "@/lib/functionGraph";
-import { createLayoutWorker, layoutGraph, type GraphScene, type LayoutWorker } from "@/lib/layoutFunctionGraph";
+import { createLayoutWorker, layoutGraph, type BeginLayoutActivity, type GraphScene, type LayoutWorker } from "@/lib/layoutFunctionGraph";
 import { formatTauriError } from "@/lib/sessionHelpers";
 
 type Failure = { status: "failed"; reason: string };
 type GraphDisplay = { status: "ready"; scene: GraphScene } | Exclude<FunctionGraphResult, FunctionGraph> | Failure;
 type Demand = { address: string; inputs: object; annotationRevision?: string | number; symbolStates?: ReadonlyMap<string, string>;
-  load: GraphLoader; format: AddressFormatter; viewport: HTMLDivElement };
+  load: GraphLoader; beginLayout?: BeginLayoutActivity; format: AddressFormatter; viewport: HTMLDivElement };
 type Request = Demand & { sequence: number };
 interface Source {
   request: Request;
@@ -105,7 +105,7 @@ class GraphRequests {
             this.worker = worker;
             if (!stillWanted()) continue;
           }
-          const scene = await layoutGraph(this.worker, source.result, source.rows, request.format, request.viewport, stillWanted);
+          const scene = await layoutGraph(this.worker, source.result, source.rows, request.format, request.viewport, stillWanted, request.beginLayout);
           if (!scene || !stillWanted()) continue;
           this.layout = { source, format: request.format, display: { status: "ready", scene } };
         } catch (error) {
@@ -128,7 +128,7 @@ class GraphRequests {
 export function useFunctionGraph(
   address: string | null, revision: number | string, format: AddressFormatter, load: GraphLoader,
   viewport: HTMLDivElement | null, visible: boolean, symbolStates?: ReadonlyMap<string, string>,
-  annotationRevision?: string | number,
+  annotationRevision?: string | number, beginLayout?: BeginLayoutActivity,
 ) {
   const [refresh, setRefresh] = useState(0);
   const inputs = useMemo(() => ({ revision, refresh }), [revision, refresh]);
@@ -143,8 +143,8 @@ export function useFunctionGraph(
   }, []);
   useLayoutEffect(() => {
     owner.current?.request(address && viewport && visible
-      ? { address, inputs, annotationRevision, symbolStates, format, viewport, load: loadRef.current } : null);
-  }, [address, inputs, annotationRevision, symbolStates, format, viewport, visible]);
+      ? { address, inputs, annotationRevision, symbolStates, format, viewport, load: loadRef.current, beginLayout } : null);
+  }, [address, inputs, annotationRevision, symbolStates, format, viewport, visible, beginLayout]);
   useLayoutEffect(() => {
     if (!viewport || !visible) return;
     // A zero-size scroll viewport can suspend dispatch before the outer dock's visibility

@@ -10,6 +10,7 @@ use super::types::*;
 pub(crate) fn process_pointer_scan_start(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     pid: u32,
     target_address: u64,
     max_offset: u64,
@@ -21,20 +22,18 @@ pub(crate) fn process_pointer_scan_start(
     debug!("📤 Processing pointer scan start: pid={}, target=0x{:X}, max_offset=0x{:X}, max_depth={}, modules={:?}, writable_only={}",
         pid, target_address, max_offset, max_depth, modules.as_ref().map(|m| m.len()), writable_only);
 
-    let session_id = session.state.lock().unwrap().id.clone();
-
     // thread_count = None => use all available cores.
     match session.pointer_scan_start(pid, target_address, max_offset, max_depth, None, max_results, modules, None, writable_only) {
         Ok((results_path, match_count, scan_time_us)) => {
             info!("📥 Pointer scan started: results_path={}, paths={}, time={}μs", results_path, match_count, scan_time_us);
-            let result = PointerScanStartResult { session_id, results_path, match_count, scan_time_us };
+            let result = PointerScanStartResult { scope, results_path, match_count, scan_time_us };
             if let Err(e) = handle.emit("pointer-scan-start-result", &result) {
                 error!("Failed to emit pointer-scan-start-result: {}", e);
             }
         }
         Err(e) => {
             error!("Pointer scan start failed: {}", e);
-            emit_scan_error(handle, "pointer-scan-error", session_id, e);
+            emit_scan_error(handle, "pointer-scan-error", scope, e);
         }
     }
 }
@@ -45,25 +44,24 @@ pub(crate) fn process_pointer_scan_start(
 pub(crate) fn process_pointer_scan_rescan(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     pid: u32,
     results_path: String,
     target_address: u64,
 ) {
     debug!("📤 Processing pointer scan rescan: results_path={}, target=0x{:X}", results_path, target_address);
 
-    let session_id = session.state.lock().unwrap().id.clone();
-
     match session.pointer_scan_rescan(pid, results_path, target_address) {
         Ok((results_path, match_count, scan_time_us)) => {
             info!("📥 Pointer rescan: results_path={}, paths={}, time={}μs", results_path, match_count, scan_time_us);
-            let result = PointerScanStartResult { session_id, results_path, match_count, scan_time_us };
+            let result = PointerScanStartResult { scope, results_path, match_count, scan_time_us };
             if let Err(e) = handle.emit("pointer-scan-start-result", &result) {
                 error!("Failed to emit pointer-scan-start-result (rescan): {}", e);
             }
         }
         Err(e) => {
             error!("Pointer rescan failed: {}", e);
-            emit_scan_error(handle, "pointer-scan-error", session_id, e);
+            emit_scan_error(handle, "pointer-scan-error", scope, e);
         }
     }
 }
@@ -73,6 +71,7 @@ pub(crate) fn process_pointer_scan_rescan(
 pub(crate) fn process_pointer_scan_get_results(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     pid: u32,
     results_path: String,
     offset: u64,
@@ -80,8 +79,6 @@ pub(crate) fn process_pointer_scan_get_results(
     offset_filter: Vec<u64>,
 ) {
     debug!("📤 Processing pointer scan get results: results_path={}, offset={}, count={}, filter={:?}", results_path, offset, count, offset_filter);
-
-    let session_id = session.state.lock().unwrap().id.clone();
 
     match session.pointer_scan_get_results(pid, results_path.clone(), offset, count, offset_filter) {
         Ok((paths, total_count)) => {
@@ -108,14 +105,14 @@ pub(crate) fn process_pointer_scan_get_results(
                     resolved: format!("0x{:016X}", p.resolved),
                 });
             }
-            let result = PointerScanResultsPayload { session_id, results_path, paths: entries, total_count };
+            let result = PointerScanResultsPayload { scope, results_path, paths: entries, total_count };
             if let Err(e) = handle.emit("pointer-scan-results", &result) {
                 error!("Failed to emit pointer-scan-results: {}", e);
             }
         }
         Err(e) => {
             error!("Pointer scan get results failed: {}", e);
-            emit_scan_error(handle, "pointer-scan-error", session_id, e);
+            emit_scan_error(handle, "pointer-scan-error", scope, e);
         }
     }
 }
@@ -126,24 +123,23 @@ pub(crate) fn process_pointer_scan_get_results(
 pub(crate) fn process_pointer_scan_apply_filter(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     results_path: String,
     offset_filter: Vec<u64>,
 ) {
     debug!("📤 Processing pointer scan apply filter: results_path={}, filter={:?}", results_path, offset_filter);
 
-    let session_id = session.state.lock().unwrap().id.clone();
-
     match session.pointer_scan_apply_filter(results_path, offset_filter) {
         Ok((results_path, match_count, scan_time_us)) => {
             info!("📥 Pointer filter committed: results_path={}, paths={}, time={}μs", results_path, match_count, scan_time_us);
-            let result = PointerScanStartResult { session_id, results_path, match_count, scan_time_us };
+            let result = PointerScanStartResult { scope, results_path, match_count, scan_time_us };
             if let Err(e) = handle.emit("pointer-scan-start-result", &result) {
                 error!("Failed to emit pointer-scan-start-result (apply filter): {}", e);
             }
         }
         Err(e) => {
             error!("Pointer scan apply filter failed: {}", e);
-            emit_scan_error(handle, "pointer-scan-error", session_id, e);
+            emit_scan_error(handle, "pointer-scan-error", scope, e);
         }
     }
 }
@@ -152,14 +148,14 @@ pub(crate) fn process_pointer_scan_apply_filter(
 pub(crate) fn process_pointer_scan_reset(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     results_path: String,
 ) {
     debug!("📤 Processing pointer scan reset: results_path={}", results_path);
 
     if let Err(e) = session.pointer_scan_reset(results_path.clone()) {
         error!("Pointer scan reset failed: {}", e);
-        let session_id = session.state.lock().unwrap().id.clone();
-        emit_scan_error(handle, "pointer-scan-error", session_id, e);
+        emit_scan_error(handle, "pointer-scan-error", scope, e);
     } else {
         debug!("📥 Pointer scan reset complete for results_path={}", results_path);
     }

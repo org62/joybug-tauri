@@ -12,6 +12,7 @@ use super::types::*;
 pub(crate) fn process_string_scan_start(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     pid: u32,
     start_address: u64,
     size: u64,
@@ -26,21 +27,20 @@ pub(crate) fn process_string_scan_start(
         pid, start_address, size, min_length, region_filter, encodings, contains
     );
 
-    let session_id = session.state.lock().unwrap().id.clone();
     let region_filter: ScanRegionFilter = region_filter.parse().unwrap_or_default();
     let encodings: StringEncodingFilter = encodings.parse().unwrap_or_default();
 
     match session.string_scan_start(pid, start_address, size, min_length, None, thread_count, region_filter, encodings, contains) {
         Ok((results_path, match_count, scan_time_us, capped)) => {
             info!("📥 String scan started: results_path={}, strings={}, time={}μs, capped={}", results_path, match_count, scan_time_us, capped);
-            let result = StringScanStartResult { session_id, results_path, match_count, scan_time_us, capped };
+            let result = StringScanStartResult { scope, results_path, match_count, scan_time_us, capped };
             if let Err(e) = handle.emit("string-scan-start-result", &result) {
                 error!("Failed to emit string-scan-start-result: {}", e);
             }
         }
         Err(e) => {
             error!("String scan start failed: {}", e);
-            emit_scan_error(handle, "string-scan-error", session_id, e);
+            emit_scan_error(handle, "string-scan-error", scope, e);
         }
     }
 }
@@ -50,17 +50,15 @@ pub(crate) fn process_string_scan_start(
 pub(crate) fn process_string_scan_get_results(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     results_path: String,
     offset: u64,
     count: u64,
     filter: String,
-    sort_key: &str,
+    sort: StringSortKey,
     ascending: bool,
 ) {
-    debug!("📤 Processing string scan get results: results_path={}, offset={}, count={}, filter={:?}, sort={}, asc={}", results_path, offset, count, filter, sort_key, ascending);
-
-    let session_id = session.state.lock().unwrap().id.clone();
-    let sort: StringSortKey = sort_key.parse().unwrap_or_default();
+    debug!("Processing string scan get results: results_path={}, offset={}, count={}, filter={:?}, sort={:?}, asc={}", results_path, offset, count, filter, sort, ascending);
 
     match session.string_scan_get_results(results_path.clone(), offset, count, filter, sort, ascending) {
         Ok((strings, total_count)) => {
@@ -75,14 +73,14 @@ pub(crate) fn process_string_scan_get_results(
                     truncated: s.truncated,
                 })
                 .collect();
-            let result = StringScanResultsPayload { session_id, results_path, strings: entries, total_count };
+            let result = StringScanResultsPayload { scope, results_path, strings: entries, total_count };
             if let Err(e) = handle.emit("string-scan-results", &result) {
                 error!("Failed to emit string-scan-results: {}", e);
             }
         }
         Err(e) => {
             error!("String scan get results failed: {}", e);
-            emit_scan_error(handle, "string-scan-error", session_id, e);
+            emit_scan_error(handle, "string-scan-error", scope, e);
         }
     }
 }
@@ -91,14 +89,14 @@ pub(crate) fn process_string_scan_get_results(
 pub(crate) fn process_string_scan_reset(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     results_path: String,
 ) {
     debug!("📤 Processing string scan reset: results_path={}", results_path);
 
     if let Err(e) = session.string_scan_reset(results_path.clone()) {
         error!("String scan reset failed: {}", e);
-        let session_id = session.state.lock().unwrap().id.clone();
-        emit_scan_error(handle, "string-scan-error", session_id, e);
+        emit_scan_error(handle, "string-scan-error", scope, e);
     } else {
         debug!("📥 String scan reset complete for results_path={}", results_path);
     }

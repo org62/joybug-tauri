@@ -41,6 +41,14 @@ export async function invoke(
   );
 }
 
+export type SessionRun = { sessionId: string; runId: number };
+
+/** Capture the process identity once so later commands still name the same run. */
+export async function sessionRun(page: Page, sessionId: string): Promise<SessionRun> {
+  const { run_id: runId } = await invoke(page, "get_debug_session", { sessionId });
+  return { sessionId, runId };
+}
+
 /**
  * Architecture of the *debuggee*, read from the paused session's context. The
  * runner's own architecture is irrelevant — on Windows ARM64 the Node process

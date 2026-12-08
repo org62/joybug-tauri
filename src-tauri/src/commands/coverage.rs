@@ -1,3 +1,4 @@
+use crate::activity::ActivityKind;
 use crate::error::{Error, Result};
 use crate::session::helpers::{find_module_by_name, module_short_name};
 use crate::state::SessionStatesMap;
@@ -97,20 +98,25 @@ pub fn start_code_coverage(
     oob_pool: State<'_, super::OobPool>,
 ) -> Result<CoverageStartResult> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    let (module_path, base) = {
+    let (module_path, base, mapping_id) = {
         let state = session_arc.lock().unwrap();
-        find_module_by_name(&state, &module_name)
-            .map(|m| (m.name.clone(), m.base))
-            .ok_or_else(|| Error::InvalidParameter(format!("Module not loaded: {}", module_name)))?
+        let module = find_module_by_name(&state, &module_name)
+            .ok_or_else(|| Error::InvalidParameter(format!("Module not loaded: {}", module_name)))?;
+        // A name/base or a snapshot from a non-invasive Open cannot prove a
+        // load lifetime. Use the identity captured at the debugger's loader event.
+        let (_, id) = state.breakpoint_modules.server_instance(module.base)
+            .ok_or_else(|| Error::InvalidSessionState("No confirmed module load. Attach the debugger before starting coverage.".into()))?;
+        (module.name.clone(), module.base, id)
     };
     let short = module_short_name(&module_path);
     let sources = parse_sources(&sources)?;
 
-    let result = super::flatten_oob(super::with_oob_scan_client(
+    let result = super::flatten_oob(super::memory::with_scan_client(
         &session_arc,
         &session_id,
         &oob_pool,
-        |oob, pid| -> std::result::Result<CoverageStartResult, String> {
+        Some(ActivityKind::CoverageSetup),
+        |oob, pid, _scope| -> std::result::Result<CoverageStartResult, String> {
             let mut functions: Vec<CoverageFn> = Vec::new();
             let mut addrs: Vec<u64> = Vec::new();
             let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -122,6 +128,9 @@ pub fn start_code_coverage(
                     .enumerate_coverage_targets(pid, &module_path, sources.clone())
                     .map_err(|e| e.to_string())?;
                 for t in targets {
+                    if base.checked_add(u64::from(t.rva)) != Some(t.address) {
+                        return Err("Coverage enumeration returned a different module mapping".into());
+                    }
                     if !seen.insert(t.address) {
                         continue;
                     }
@@ -173,7 +182,7 @@ pub fn start_code_coverage(
                 });
             }
 
-            oob.start_coverage(pid, addrs, hit_limit).map_err(|e| e.to_string())?;
+            oob.start_coverage(pid, addrs, hit_limit, Some((base, mapping_id))).map_err(|e| e.to_string())?;
             Ok(CoverageStartResult { functions, unresolved })
         },
     ))
@@ -291,14 +300,17 @@ fn prefixed_hex(s: &str) -> Option<u64> {
 #[tauri::command]
 pub fn get_code_coverage(
     session_id: String,
+    run_id: u64,
     session_states: State<'_, SessionStatesMap>,
     oob_pool: State<'_, super::OobPool>,
 ) -> Result<Vec<CoverageHit>> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    let hits = super::flatten_oob(super::with_oob_client(
+    let hits = super::flatten_oob(super::with_run_client(
         &session_arc,
         &session_id,
         &oob_pool,
+        run_id,
+        super::OobLane::Live,
         |oob, pid| oob.get_coverage(pid),
     ))
     .map_err(Error::DebugLoop)?;
@@ -325,11 +337,12 @@ pub fn stop_code_coverage(
     oob_pool: State<'_, super::OobPool>,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::flatten_oob(super::with_oob_scan_client(
+    super::flatten_oob(super::memory::with_scan_client(
         &session_arc,
         &session_id,
         &oob_pool,
-        |oob, pid| oob.stop_coverage(pid),
+        Some(ActivityKind::CoverageRemoval),
+        |oob, pid, _scope| oob.stop_coverage(pid),
     ))
     .map_err(Error::DebugLoop)?;
 

@@ -153,7 +153,7 @@ test.describe("Non-invasive mode", () => {
       // A memory scan must run over the OOB scan connection against the
       // never-attached process. Starting one should resolve without error.
       await invoke(page, "request_scan_memory_start", {
-        sessionId,
+        sessionId, runId: session.run_id,
         valueType: "U32",
         compareType: "UnknownInitialValue",
         value: null,

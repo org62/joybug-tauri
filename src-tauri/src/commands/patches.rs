@@ -98,27 +98,34 @@ pub fn restore_image_bytes(
 #[tauri::command]
 pub fn scan_image_patches(
     session_id: String,
+    run_id: u64,
     session_states: State<'_, SessionStatesMap>,
     jobs: State<'_, super::CoalescedJobs>,
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    // No process, no scan: say so now rather than from the job.
-    super::oob_pid(&session_arc)?;
+    let run = {
+        let state = session_arc.lock().unwrap();
+        if state.activity.id() != run_id {
+            return Err(crate::error::Error::InvalidSessionState("Process changed".into()));
+        }
+        super::target_pid(&state)?;
+        state.activity.clone()
+    };
 
     let key = format!("image-patches:{session_id}");
     let job_session = session_id.clone();
-    jobs.request(&key, move |cancel| {
+    jobs.request_tracked(&key, run, crate::activity::ActivityKind::ImagePatches, move |cancel| {
         let pool = app_handle.state::<super::OobPool>();
         let handle = Some(app_handle.clone());
-        let scanned = super::with_oob_snapshot_client(&session_arc, &job_session, &pool, |client, pid| {
-            crate::session::image_patches::process_scan_image_patches(client, &handle, pid, cancel)
+        let scanned = super::with_run_client(&session_arc, &job_session, &pool, run_id, super::OobLane::Snapshot, |client, pid| {
+            crate::session::image_patches::process_scan_image_patches(client, &handle, pid, run_id, cancel)
         });
         if let Err(e) = scanned {
             // A superseded scan has a successor that will report; a failed one
             // has to release the view from "scanning" itself.
-            if !cancel.is_cancelled() {
-                crate::session::image_patches::emit_scan_failure(&app_handle, &job_session, &e.to_string());
+            if !cancel.is_cancelled() && session_arc.lock().unwrap().activity.id() == run_id {
+                crate::session::image_patches::emit_scan_failure(&app_handle, &job_session, run_id, &e.to_string());
             }
         }
     });

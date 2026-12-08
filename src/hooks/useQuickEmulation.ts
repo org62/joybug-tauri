@@ -1,9 +1,10 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useLayoutEffect, useRef, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useLocalStorageState } from "./useLocalStorageState";
 import { useDebugSettings } from "./useDebugSettings";
 import { buildTraceSteps, indexTraceByAddress, type RowTrace } from "@/lib/emulationTrace";
+import { reportSessionError } from "@/lib/sessionHelpers";
 
 interface EmulationInstructionInfo {
   address: string;
@@ -50,6 +51,10 @@ export type EmulationRunner = (mode: string, maxInstructions: number, requestId:
 
 export interface QuickEmulationOptions {
   runner?: EmulationRunner;
+  /** Backend identities, not selected-thread PC or debounced display state. */
+  runId?: number;
+  pauseId?: number;
+  stopped?: boolean;
   /** Footer text while nothing has run yet. */
   idleHint?: string;
 }
@@ -88,8 +93,7 @@ export interface QuickEmulationState {
 // that active stepping (and the disassembly refresh each step triggers) never
 // races it. Emulation is a "what happens if I sit here" tool; firing it 150ms
 // after every step both wasted work mid-stepping and competed with the post-step
-// disassembly render. The debounce resets on every PC change, so a run of steps
-// fires zero emulations until the user pauses to look.
+// disassembly render. Each real pause (or offline origin change) restarts it.
 const DEBOUNCE_MS = 400;
 const MAX_INSTRUCTIONS_KEY = "assembly-quick-emulation-max-instructions";
 const TOGGLES_KEY = "assembly-quick-emulation-toggles";
@@ -101,6 +105,7 @@ const DEFAULT_MAX_INSTRUCTIONS = 10000;
 const DEFAULT_TOGGLES: EmulationToggles = { module: false, syscall: false, instructions: false };
 
 type Probe = "lightning" | "syscall" | "module" | "trace";
+type LiveScope = { session_id: string; run_id: number; pause_id: number };
 
 export function useQuickEmulation(
   sessionId: string | undefined,
@@ -113,7 +118,7 @@ export function useQuickEmulation(
   autoEmulate: boolean = true,
   options: QuickEmulationOptions = {},
 ): QuickEmulationState {
-  const { runner, idleHint } = options;
+  const { runner, idleHint, runId, pauseId, stopped = false } = options;
   // The runner may change identity with its origin (the PE viewer rebuilds it
   // per "Emulate from here"); probes always call the latest one.
   const runnerRef = useRef(runner);
@@ -134,9 +139,8 @@ export function useQuickEmulation(
   const { settings } = useDebugSettings();
   const lightningInstructions = Math.max(1, settings.lightning_instructions || 100);
 
-  // Track current request timestamp to ignore stale results
-  const currentTsRef = useRef<string>("");
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pending = useRef(new Map<Probe, string>());
+  const subscribed = useRef<Promise<boolean> | null>(null);
   const maxInstructionsRef = useRef(maxInstructions);
   const lightningInstructionsRef = useRef(lightningInstructions);
   lightningInstructionsRef.current = lightningInstructions;
@@ -145,56 +149,50 @@ export function useQuickEmulation(
   const traceModeRef = useRef(traceMode);
   traceModeRef.current = traceMode;
 
-  // Route one result to its probe's slot. Shared by the event listener
-  // (session hosts) and the runner path (file hosts).
-  const handleResult = useCallback((payload: QuickEmulationResult) => {
-    const rid = payload.request_id;
-    if (!rid?.startsWith("quick-")) return;
-
-    // Extract timestamp from request_id to ignore stale results
-    const parts = rid.split("-");
-    const ts = parts[parts.length - 1];
-    if (ts !== currentTsRef.current) return;
-
-    if (rid.startsWith("quick-lightning-")) {
-      setLightningResult(payload);
-    } else if (rid.startsWith("quick-syscall-")) {
-      if (togglesRef.current.syscall) setSyscallResult(payload);
-    } else if (rid.startsWith("quick-module-")) {
-      if (togglesRef.current.module) setModuleResult(payload);
-    } else if (rid.startsWith("quick-trace-")) {
-      if (togglesRef.current.instructions) setTraceResult(payload);
+  // Replacements occupy only their own slot. Neither their older reply nor
+  // another probe's terminal event can clear the spinner or publish a trace.
+  const finish = useCallback((requestId: string | null) => {
+    for (const [probe, id] of pending.current) {
+      if (id === requestId) {
+        pending.current.delete(probe);
+        setIsLoading(!runnerRef.current && pending.current.size > 0);
+        return probe;
+      }
     }
-
-    // The spinner is mostly UX: clear it on each arrival.
-    setIsLoading(false);
   }, []);
 
-  // Fire a set of probes under one timestamp. Results of older timestamps are
-  // dropped, so a partial re-fire (a toggle flipped on) must reuse the current
-  // timestamp or it would orphan the in-flight probes.
-  const fireProbes = useCallback((probes: Probe[], reuseTs: boolean) => {
-    if (!sessionId || probes.length === 0) return;
+  const handleResult = useCallback((payload: QuickEmulationResult) => {
+    switch (finish(payload.request_id)) {
+      case "lightning": setLightningResult(payload); break;
+      case "syscall": setSyscallResult(payload); break;
+      case "module": setModuleResult(payload); break;
+      case "trace": setTraceResult(payload); break;
+    }
+  }, [finish]);
 
-    const ts = reuseTs && currentTsRef.current ? currentTsRef.current : Date.now().toString();
-    currentTsRef.current = ts;
+  const fireProbes = useCallback((probes: Probe[]) => {
+    if (!sessionId || !isPaused || stopped || probes.length === 0) return;
+    if (!runnerRef.current && (runId === undefined || pauseId === undefined)) return;
     setIsLoading(true);
 
-    const send = (probe: Probe, mode: string, maxInstructions: number) => {
-      const requestId = `quick-${probe}-${ts}`;
+    const send = async (probe: Probe, mode: string, maxInstructions: number) => {
+      const requestId = `quick-${probe}-${crypto.randomUUID()}`;
+      pending.current.set(probe, requestId);
       const run = runnerRef.current;
-      if (run) {
-        return run(mode, maxInstructions, requestId)
-          .then(handleResult)
-          .catch(() => setIsLoading(false));
+      try {
+        if (run) {
+          handleResult(await run(mode, maxInstructions, requestId));
+        } else {
+          if (!await subscribed.current) { finish(requestId); return; }
+          if (pending.current.get(probe) !== requestId) return;
+          const accepted = await invoke<boolean>("request_emulation", {
+            sessionId, runId, pauseId, maxInstructions, mode, requestId,
+          });
+          if (!accepted) finish(requestId); // Stop or a newer pause beat admission.
+        }
+      } catch (error) {
+        if (finish(requestId) && !run) reportSessionError("emulate", error, sessionId);
       }
-      return invoke("request_emulation", {
-        sessionId,
-        maxInstructions,
-        mode,
-        exitAddress: null,
-        requestId,
-      }).catch(() => {});
     };
 
     for (const probe of probes) {
@@ -205,7 +203,7 @@ export function useQuickEmulation(
         case "trace": send(probe, backendTraceMode(traceModeRef.current), maxInstructionsRef.current); break;
       }
     }
-  }, [sessionId, handleResult]);
+  }, [sessionId, isPaused, stopped, runId, pauseId, handleResult, finish]);
 
   const enabledProbes = useCallback((): Probe[] => {
     const t = togglesRef.current;
@@ -223,54 +221,59 @@ export function useQuickEmulation(
     setMaxInstructionsPersisted(clamped);
   }, [setMaxInstructionsPersisted]);
 
-  // Listen for emulation-result events filtered by quick- prefix
-  useEffect(() => {
-    const unlistenResult = listen<QuickEmulationResult>("emulation-result", (event) => {
-      // Session results only: a file host gets its results from its runner.
-      if (runnerRef.current) return;
-      if (sessionId && event.payload.session_id !== sessionId) return;
-      handleResult(event.payload);
-    });
+  const scope = useRef({ sessionId, runId, pauseId, isPaused });
+  useLayoutEffect(() => {
+    scope.current = { sessionId, runId, pauseId, isPaused };
+  }, [sessionId, runId, pauseId, isPaused]);
 
-    const unlistenError = listen<{ session_id: string; error: string }>("emulation-error", () => {
-      setIsLoading(false);
-    });
+  useLayoutEffect(() => {
+    pending.current.clear();
+    setIsLoading(false);
+    setSyscallResult(null);
+    setModuleResult(null);
+    setTraceResult(null);
+    setLightningResult(null);
+    return () => { pending.current.clear(); };
+  }, [sessionId, runId, pauseId, isPaused]);
 
-    return () => {
-      unlistenResult.then(f => f());
-      unlistenError.then(f => f());
+  const live = runId !== undefined;
+  useLayoutEffect(() => {
+    if (!live || !sessionId) return;
+    let mounted = true;
+    const matches = (event: LiveScope) => {
+      const current = scope.current;
+      // Stop gates admission, not publication. The backend retires only the
+      // losing IDs; a previously committed sibling can arrive after Stop.
+      return mounted && current.isPaused && current.sessionId === event.session_id
+        && current.runId === event.run_id && current.pauseId === event.pause_id;
     };
-  }, [sessionId, handleResult]);
-
-  // Clear state when session ends or resumes (not paused anymore)
-  useEffect(() => {
-    if (!sessionId || !isPaused) {
-      setSyscallResult(null);
-      setModuleResult(null);
-      setTraceResult(null);
-      setLightningResult(null);
-      setIsLoading(false);
-      currentTsRef.current = "";
-    }
-  }, [sessionId, isPaused]);
-
-  // Auto-fire when paused and PC changes (covers both pause transitions and
-  // stepping). Suppressed when autoEmulate is off (sandbox/remote sessions).
-  useEffect(() => {
-    if (!isPaused || !sessionId || !autoEmulate) return;
-
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    debounceTimerRef.current = setTimeout(() => {
-      fireProbes(enabledProbes(), false);
-    }, DEBOUNCE_MS);
-
+    const listeners = [
+      listen<QuickEmulationResult & LiveScope>("emulation-result", ({ payload }) => {
+        if (matches(payload)) handleResult(payload);
+      }),
+      listen<LiveScope & { request_id: string; error: string }>("emulation-error", ({ payload }) => {
+        if (matches(payload) && finish(payload.request_id)) reportSessionError("emulate", payload.error, sessionId);
+      }),
+      listen<LiveScope & { request_id: string }>("emulation-cancelled", ({ payload }) => {
+        if (matches(payload)) finish(payload.request_id);
+      }),
+    ];
+    subscribed.current = Promise.all(listeners).then(() => true, error => {
+      if (mounted) reportSessionError("subscribe to emulation results", error, sessionId);
+      return false;
+    });
     return () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
+      mounted = false;
+      subscribed.current = null;
+      for (const listener of listeners) void listener.then(unlisten => unlisten(), () => {});
     };
-  }, [isPaused, sessionId, pcAddress, autoEmulate, fireProbes, enabledProbes, maxInstructions, lightningInstructions]);
+  }, [sessionId, live, handleResult, finish]);
+
+  useLayoutEffect(() => {
+    if (!isPaused || !sessionId || !autoEmulate || stopped) return;
+    const timer = setTimeout(() => fireProbes(enabledProbes()), DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [isPaused, sessionId, pcAddress, autoEmulate, stopped, fireProbes, enabledProbes, maxInstructions, lightningInstructions]);
 
   // Flipping a toggle off discards its result in the same render batch so the
   // footer clears instantly; flipping it on fires only that probe right away.
@@ -278,13 +281,15 @@ export function useQuickEmulation(
     setStoredToggles((prev) => ({ ...DEFAULT_TOGGLES, ...prev, [name]: on }));
     togglesRef.current = { ...togglesRef.current, [name]: on };
     if (!on) {
+      pending.current.delete(name === "instructions" ? "trace" : name);
+      setIsLoading(pending.current.size > 0);
       if (name === "syscall") setSyscallResult(null);
       if (name === "module") setModuleResult(null);
       if (name === "instructions") setTraceResult(null);
       return;
     }
     if (sessionId && isPaused) {
-      fireProbes([name === "instructions" ? "trace" : name], true);
+      fireProbes([name === "instructions" ? "trace" : name]);
     }
   }, [setStoredToggles, sessionId, isPaused, fireProbes]);
 
@@ -297,19 +302,21 @@ export function useQuickEmulation(
     // view over the same instruction trace.
     if (backendChanged && sessionId && isPaused && togglesRef.current.instructions) {
       setTraceResult(null);
-      fireProbes(["trace"], true);
+      fireProbes(["trace"]);
     }
   }, [traceMode, sessionId, isPaused, fireProbes]);
 
   // Switching lightning off drops its annotations in the same render; on
-  // fires the probe right away under the current timestamp.
+  // fires just that probe.
   const setLightningEnabled = useCallback((on: boolean) => {
     setLightningDisabled(!on);
     lightningEnabledRef.current = on;
     if (!on) {
+      pending.current.delete("lightning");
+      setIsLoading(pending.current.size > 0);
       setLightningResult(null);
     } else if (sessionId && isPaused) {
-      fireProbes(["lightning"], true);
+      fireProbes(["lightning"]);
     }
   }, [setLightningDisabled, sessionId, isPaused, fireProbes]);
 

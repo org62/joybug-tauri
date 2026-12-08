@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { formatTauriError } from '@/lib/sessionHelpers';
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { useScanRun } from '@/hooks/useScanRun';
 import { customEntryLines } from '@/lib/inputLists';
 
 /// One armed function, returned by `start_code_coverage`. Hit counts arrive
@@ -82,15 +83,15 @@ function sameCounts(a: Record<string, CoverageCount>, b: Record<string, Coverage
  * Drives the server-side code-coverage engine: enumerate a module's functions,
  * arm silent coverage breakpoints, and poll live hit counts while the target
  * runs. `available` gates Start on the session being usable (paused/running/open);
- * `isLive` gates polling on the target actually executing; `processId` identifies
- * the process the armed breakpoints live in (see the scan-reset effect below).
+ * `isLive` gates polling on the target actually executing.
  */
 export function useCodeExplorer(
   sessionId: string | undefined,
   available: boolean,
   isLive: boolean,
-  processId: number | undefined,
+  runId: number | undefined,
 ) {
+  const run = useScanRun(sessionId, runId, available);
   // The armed function table (stable between polls) and the live address -> count map.
   const [functions, setFunctions] = useState<CoverageFn[]>([]);
   const [counts, setCounts] = useState<Record<string, CoverageCount>>({});
@@ -100,8 +101,6 @@ export function useCodeExplorer(
   // Short name of the module the current table was armed on (the selection can
   // change after a scan; the table keeps describing what was actually armed).
   const [armedModule, setArmedModule] = useState('');
-  // Process the breakpoints were armed in, captured at scan start.
-  const armedPidRef = useRef<number | undefined>(undefined);
 
   // Controls
   const [selectedModule, setSelectedModule] = useState<string | null>(null); // module full name
@@ -131,9 +130,10 @@ export function useCodeExplorer(
   );
 
   const poll = useCallback(async () => {
-    if (!sessionId) return;
+    if (!run.current()) return;
     try {
-      const hits = await invoke<CoverageHit[]>('get_code_coverage', { sessionId });
+      const hits = await invoke<CoverageHit[]>('get_code_coverage', { sessionId, runId });
+      if (!run.current()) return;
       setCounts((prev) => {
         const map: Record<string, CoverageCount> = {};
         for (const h of hits) {
@@ -145,7 +145,7 @@ export function useCodeExplorer(
       // Transient (e.g. the process resumed between poll calls); keep the last
       // snapshot and try again on the next tick.
     }
-  }, [sessionId]);
+  }, [sessionId, runId, run]);
 
   // Poll live counts on the shared cadence while coverage is armed and the
   // target runs; refresh once more on the Running -> Paused transition so a
@@ -155,7 +155,7 @@ export function useCodeExplorer(
   });
 
   const start = useCallback(async () => {
-    if (!sessionId || !available || !selectedModule) return;
+    if (!run.current() || !selectedModule) return;
     const limit = parseInt(hitLimit, 10);
     if (isNaN(limit) || limit < 0) {
       setError('Hit limit must be 0 or greater');
@@ -178,79 +178,55 @@ export function useCodeExplorer(
         'start_code_coverage',
         {
           sessionId,
+          runId,
           moduleName: selectedModule,
           hitLimit: limit,
           sources,
           customEntries: entries,
         },
       );
+      if (!run.current()) return;
       setFunctions(result.functions);
       setUnresolved(result.unresolved);
       setArmedModule(selectedModule);
-      armedPidRef.current = processId;
       setActive(true);
       poll();
     } catch (e) {
-      setError(formatTauriError(e));
+      if (run.current()) setError(formatTauriError(e));
     } finally {
-      setIsStarting(false);
+      if (run.current()) setIsStarting(false);
     }
-  }, [sessionId, available, selectedModule, hitLimit, targetSources, customList, processId, poll]);
+  }, [sessionId, runId, run, selectedModule, hitLimit, targetSources, customList, poll]);
 
   const stop = useCallback(async () => {
+    if (!run.current()) return;
     setActive(false);
-    if (!sessionId) return;
     try {
-      await invoke('stop_code_coverage', { sessionId });
+      await invoke('stop_code_coverage', { sessionId, runId });
     } catch {
       /* best-effort: the session/process may already be gone */
     }
-  }, [sessionId]);
+  }, [sessionId, runId, run]);
 
-  /**
-   * Drop the armed run when the process it belongs to goes away.
-   *
-   * A restart keeps the session id, so the session-end reset below never fires,
-   * but the coverage map lives in the *process* — the new one has no breakpoints
-   * armed. Left alone the panel keeps claiming "live" over a table that
-   * instruments nothing and can never record a hit again. Two signals, because
-   * either alone can be missed: the status leaving the process-available set
-   * (which a debounce can swallow on a fast restart), and the debuggee's pid
-   * changing out from under the table.
-   *
-   * Only the run is cleared — the module, sources and list are the user's setup
-   * and survive, so re-arming after a restart is one click.
-   */
-  useEffect(() => {
-    if (!active) return;
-    const processGone = !available;
-    const processReplaced = processId !== undefined
-      && armedPidRef.current !== undefined
-      && processId !== armedPidRef.current;
-    if (processGone || processReplaced) {
-      setFunctions([]);
-      setCounts({});
-      setActive(false);
-      setArmedModule('');
-      setUnresolved([]);
-      armedPidRef.current = undefined;
-    }
-  }, [active, available, processId]);
+  // Keep the operator's setup. The armed rows and counts belong to one run,
+  // even if the platform recycles the PID or the UI misses the Stopped edge.
+  useLayoutEffect(() => {
+    setFunctions([]);
+    setCounts({});
+    setActive(false);
+    setIsStarting(false);
+    setError(null);
+    setArmedModule('');
+    setUnresolved([]);
+  }, [run]);
 
   // Reset everything when the session ends.
   useEffect(() => {
     if (!sessionId) {
-      setFunctions([]);
-      setCounts({});
-      setActive(false);
-      setError(null);
-      setArmedModule('');
       setSelectedModule(null);
       setHitLimit('1');
       setTargetSources({ pdata: true, symbols: true, list: false });
       setCustomList('');
-      setUnresolved([]);
-      armedPidRef.current = undefined;
       setFilter('');
       setSortKey('order');
       setSortAsc(true);

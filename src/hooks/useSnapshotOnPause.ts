@@ -15,7 +15,7 @@ import { useEffect, useRef } from 'react';
  * `take` is held in a ref, so callback identity churn never re-arms the effect.
  */
 export function useSnapshotOnPause(
-  sessionId: string | undefined,
+  scope: string | number | undefined,
   canSnapshot: boolean | undefined,
   isPaused: boolean | undefined,
   take: () => void,
@@ -23,14 +23,14 @@ export function useSnapshotOnPause(
   const takeRef = useRef(take);
   takeRef.current = take;
 
-  const snapshotted = useRef(false);
+  const snapshotted = useRef<string | number | undefined>(undefined);
   useEffect(() => {
-    if (!sessionId || !canSnapshot) {
-      snapshotted.current = false;
+    if (scope === undefined || !canSnapshot) {
+      snapshotted.current = undefined;
       return;
     }
-    const first = !snapshotted.current;
-    snapshotted.current = true;
+    const first = snapshotted.current !== scope;
+    snapshotted.current = scope;
     if (isPaused || first) takeRef.current();
-  }, [sessionId, canSnapshot, isPaused]);
+  }, [scope, canSnapshot, isPaused]);
 }

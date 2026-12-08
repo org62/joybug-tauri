@@ -1,5 +1,5 @@
 import { test, expect } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, invoke, goToWindow, type ModuleData } from "../helpers/session-helpers";
+import { createAndStartSession, cleanupSession, invoke, goToWindow, sessionRun, type ModuleData } from "../helpers/session-helpers";
 import {
   waitForPaused,
   configureMinimalStopSettings,
@@ -45,13 +45,14 @@ test.describe("Strings View", () => {
     try {
       const sessionId = await createAndStartSession(page, "Strings View");
       await waitForPaused(page, sessionId);
+      const run = await sessionRun(page, sessionId);
 
       const { base, size } = await setupStringScan(page, sessionId);
       expect(size).toBeGreaterThan(0);
 
       // 1. Start the scan; the start-result event carries the results path + count.
       await invoke(page, "request_string_scan_start", {
-        sessionId,
+        ...run,
         startAddress: base,
         size,
         minLength: 5,
@@ -67,7 +68,7 @@ test.describe("Strings View", () => {
       // 2. Fetch the first page (address-sorted) and assert strings lie in range.
       await clearCapturedEvents(page, RESULTS_EVENT);
       await invoke(page, "request_string_scan_get_results", {
-        sessionId, resultsPath, offset: 0, count: 200, filter: "", sortKey: "address", ascending: true,
+        ...run, resultsPath, offset: 0, count: 200, filter: "", sortKey: "address", ascending: true,
       });
       let res = await waitForCapturedEvent(page, RESULTS_EVENT, (p) => (p.strings?.length ?? 0) > 0);
       const firstPage = res.strings as StringEntry[];
@@ -86,7 +87,7 @@ test.describe("Strings View", () => {
       const needle = sample.text.slice(0, Math.min(4, sample.text.length)).toLowerCase();
       await clearCapturedEvents(page, RESULTS_EVENT);
       await invoke(page, "request_string_scan_get_results", {
-        sessionId, resultsPath, offset: 0, count: 200, filter: needle, sortKey: "address", ascending: true,
+        ...run, resultsPath, offset: 0, count: 200, filter: needle, sortKey: "address", ascending: true,
       });
       res = await waitForCapturedEvent(page, RESULTS_EVENT, (p) =>
         (p.strings?.length ?? 0) > 0 &&
@@ -104,7 +105,7 @@ test.describe("Strings View", () => {
       };
       await clearCapturedEvents(page, RESULTS_EVENT);
       await invoke(page, "request_string_scan_get_results", {
-        sessionId, resultsPath, offset: 0, count: 200, filter: "", sortKey: "value", ascending: true,
+        ...run, resultsPath, offset: 0, count: 200, filter: "", sortKey: "value", ascending: true,
       });
       res = await waitForCapturedEvent(page, RESULTS_EVENT, (p) =>
         (p.strings?.length ?? 0) > 1 && isNonDescending(p.strings as StringEntry[]),
@@ -114,7 +115,7 @@ test.describe("Strings View", () => {
       // 5. Sort by length: ascending then descending.
       await clearCapturedEvents(page, RESULTS_EVENT);
       await invoke(page, "request_string_scan_get_results", {
-        sessionId, resultsPath, offset: 0, count: 200, filter: "", sortKey: "length", ascending: true,
+        ...run, resultsPath, offset: 0, count: 200, filter: "", sortKey: "length", ascending: true,
       });
       const lengthsSorted = (strings: StringEntry[], asc: boolean) => {
         for (let i = 1; i < strings.length; i++) {
@@ -129,7 +130,7 @@ test.describe("Strings View", () => {
 
       await clearCapturedEvents(page, RESULTS_EVENT);
       await invoke(page, "request_string_scan_get_results", {
-        sessionId, resultsPath, offset: 0, count: 200, filter: "", sortKey: "length", ascending: false,
+        ...run, resultsPath, offset: 0, count: 200, filter: "", sortKey: "length", ascending: false,
       });
       res = await waitForCapturedEvent(page, RESULTS_EVENT, (p) =>
         (p.strings?.length ?? 0) > 1 && lengthsSorted(p.strings as StringEntry[], false),
@@ -142,7 +143,7 @@ test.describe("Strings View", () => {
       await goToWindow(page, "Strings");
       await expect(page.getByText("Min len", { exact: false }).first()).toBeVisible({ timeout: 10_000 });
 
-      await invoke(page, "request_string_scan_reset", { sessionId, resultsPath });
+      await invoke(page, "request_string_scan_reset", { ...run, resultsPath });
       await cleanupSession(page, sessionId);
     } finally {
       await restoreDefaultSettings(page);
@@ -156,56 +157,57 @@ test.describe("Strings View", () => {
     try {
       const sessionId = await createAndStartSession(page, "Strings Scopes");
       await waitForPaused(page, sessionId);
+      const run = await sessionRun(page, sessionId);
 
       const { base, size } = await setupStringScan(page, sessionId);
 
       // 1. ASCII-only module scan: every stored entry is ascii.
       await invoke(page, "request_string_scan_start", {
-        sessionId, startAddress: base, size, minLength: 5,
+        ...run, startAddress: base, size, minLength: 5,
         regionFilter: "readable", encodings: "ascii", contains: "",
       });
       let start = await waitForCapturedEvent(page, "string-scan-start-result", () => true, 15_000);
       expect(start.match_count).toBeGreaterThan(0);
       await clearCapturedEvents(page, RESULTS_EVENT);
       await invoke(page, "request_string_scan_get_results", {
-        sessionId, resultsPath: start.results_path, offset: 0, count: 200,
+        ...run, resultsPath: start.results_path, offset: 0, count: 200,
         filter: "", sortKey: "address", ascending: true,
       });
       let res = await waitForCapturedEvent(page, RESULTS_EVENT, (p) => (p.strings?.length ?? 0) > 0);
       for (const s of res.strings as StringEntry[]) expect(s.encoding).toBe("ascii");
-      await invoke(page, "request_string_scan_reset", { sessionId, resultsPath: start.results_path });
+      await invoke(page, "request_string_scan_reset", { ...run, resultsPath: start.results_path });
 
       // 2. Scan-time contains filter: only strings containing the needle are stored.
       const needle = STRINGS_NEEDLE; // cmd.exe embeds Microsoft copyright/version strings; libc its own banner
       await clearCapturedEvents(page, "string-scan-start-result");
       await invoke(page, "request_string_scan_start", {
-        sessionId, startAddress: base, size, minLength: 5,
+        ...run, startAddress: base, size, minLength: 5,
         regionFilter: "readable", encodings: "both", contains: needle,
       });
       start = await waitForCapturedEvent(page, "string-scan-start-result", () => true, 15_000);
       expect(start.match_count).toBeGreaterThan(0);
       await clearCapturedEvents(page, RESULTS_EVENT);
       await invoke(page, "request_string_scan_get_results", {
-        sessionId, resultsPath: start.results_path, offset: 0, count: 200,
+        ...run, resultsPath: start.results_path, offset: 0, count: 200,
         filter: "", sortKey: "address", ascending: true,
       });
       res = await waitForCapturedEvent(page, RESULTS_EVENT, (p) => (p.strings?.length ?? 0) > 0);
       for (const s of res.strings as StringEntry[]) {
         expect(s.text.toLowerCase()).toContain(needle);
       }
-      await invoke(page, "request_string_scan_reset", { sessionId, resultsPath: start.results_path });
+      await invoke(page, "request_string_scan_reset", { ...run, resultsPath: start.results_path });
 
       // 3. Writable memory across the whole address space (null span bounds):
       // environment strings etc. live in writable pages, so hits exist, and
       // some lie outside the main module.
       await clearCapturedEvents(page, "string-scan-start-result");
       await invoke(page, "request_string_scan_start", {
-        sessionId, startAddress: null, size: null, minLength: 5,
+        ...run, startAddress: null, size: null, minLength: 5,
         regionFilter: "writable", encodings: "both", contains: "",
       });
       start = await waitForCapturedEvent(page, "string-scan-start-result", () => true, 30_000);
       expect(start.match_count).toBeGreaterThan(0);
-      await invoke(page, "request_string_scan_reset", { sessionId, resultsPath: start.results_path });
+      await invoke(page, "request_string_scan_reset", { ...run, resultsPath: start.results_path });
 
       await cleanupSession(page, sessionId);
     } finally {

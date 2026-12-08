@@ -1,5 +1,7 @@
-import { test, expect } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, invoke } from "../helpers/session-helpers";
+import { test, expect, navigateTo } from "../helpers/test-fixtures";
+import { createAndStartSession, cleanupSession, fixtureExe, invoke } from "../helpers/session-helpers";
+import { withActivityPeer, withPeerSession } from "../helpers/activity-peer";
+import { getCapturedEvents, installEventCapture, waitForCapturedEvent } from "../helpers/event-helpers";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
@@ -9,6 +11,7 @@ import {
   waitForDisassemblyLoaded,
   configureMinimalStopSettings,
   restoreDefaultSettings,
+  continueSession, getPcAddress, setArmedBreakpoint, stepAndWaitForNewPc, waitForModuleSymbols, waitForSymbolVa,
 } from "../helpers/wait-helpers";
 import { ASM_PANEL, ASM_ROW, PC_ROW } from "../helpers/selectors";
 
@@ -18,6 +21,92 @@ const ROW_TRACE = `${ASM_PANEL} [data-testid="asm-row-trace"]`;
 const TRACE_LISTING_ROW = `${ASM_PANEL} [data-testid="emulation-trace-row"]`;
 
 test.describe("Emulation", () => {
+  test("keyboard Stop drains this pause's probes without resuming the process or disabling the next trace", async ({ tauriPage: page }) => {
+    await configureMinimalStopSettings(page, { telemetry_enabled: false, telemetry_record_to_file: false });
+    await withActivityPeer(["--offline"], { DEBUGINFOD_URLS: "" }, async peer => {
+      await withPeerSession(page, peer.address, `"${fixtureExe("echo_c")}" --emulation-loop`, async sessionId => {
+        await waitForPaused(page, sessionId);
+        await waitForModuleSymbols(page, sessionId, "echo_c");
+        const loop = await waitForSymbolVa(page, sessionId, "echo_c", "emulation_loop");
+        await setArmedBreakpoint(page, sessionId, loop);
+        await continueSession(page, sessionId);
+        await expect.poll(() => getPcAddress(page, sessionId)).toBe(Number(BigInt(loop)));
+        await stepAndWaitForNewPc(page, sessionId, "step_in_debug_session");
+        const pause = await invoke(page, "get_debug_session", { sessionId });
+
+        await navigateTo(page, "/debugger");
+        await expect(page.locator(ASM_PANEL)).toHaveCount(0);
+        await page.evaluate(() => {
+          localStorage.setItem("assembly-quick-emulation-toggles", JSON.stringify({ syscall: true }));
+          localStorage.setItem("assembly-quick-emulation-max-instructions", "200");
+        });
+        await installEventCapture(page, ["emulation-result", "emulation-error", "emulation-cancelled", "session-activity-changed"]);
+        // Gate the reply before forwarding execution, then wait for native
+        // entry separately. Stop must complete its own ticket exchange while
+        // the execution lane is still unable to deliver its terminal reply.
+        const execution = peer.holdNextExecution();
+        const badge = page.locator('[data-activity-kind="emulation"]');
+        const stop = page.getByRole("button", { name: "Stop emulation", exact: true });
+        try {
+          await navigateTo(page, `/session/${sessionId}`);
+          await expect.poll(execution.nativeStarted, { timeout: 15_000 }).toBe(true);
+          // Queue a second, independently enabled probe behind that exact run.
+          await page.getByTestId("emu-toggle-instructions").click();
+          await expect(badge).toContainText("Emulating (2)");
+          await waitForCapturedEvent(page, "session-activity-changed", event => event.session_id === sessionId &&
+            event.jobs.some((job: { kind: string; count: number; state: string }) =>
+              job.kind === "emulation" && job.count === 2 && job.state === "running"));
+          await stop.focus();
+          await page.keyboard.press("Shift+Tab");
+          await expect(stop).not.toBeFocused();
+          await page.keyboard.press("Tab");
+          await expect(stop).toBeFocused();
+          await page.keyboard.press("Enter");
+          await expect.poll(execution.controlAcknowledged, { timeout: 10_000 }).toBe(true);
+          await expect(async () => {
+            const cancelled = (await getCapturedEvents(page, "emulation-cancelled")).filter(event =>
+              event.session_id === sessionId && event.run_id === pause.run_id && event.pause_id === pause.pause_id);
+            const ids = new Set(cancelled.map(event => event.request_id));
+            expect(ids.size).toBe(2);
+            for (const probe of ["syscall", "trace"]) {
+              expect([...ids].some(id => typeof id === "string" && id.startsWith(`quick-${probe}-`))).toBe(true);
+            }
+          }).toPass();
+          await expect(badge).toContainText("Stopping emulation");
+          await expect(stop).toBeDisabled();
+          const stopping = await invoke(page, "get_session_activity", { sessionId });
+          expect(stopping.jobs.find((job: { kind: string }) => job.kind === "emulation")?.state).toBe("stopping");
+        } finally { peer.release(); }
+        await expect(badge).toHaveCount(0);
+        await expect(page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: /emulat/i })).toHaveCount(0);
+        const drained = await invoke(page, "get_session_activity", { sessionId });
+        expect(drained.jobs.some((job: { kind: string }) => job.kind === "emulation")).toBe(false);
+        const stopped = await invoke(page, "get_debug_session", { sessionId });
+        expect([stopped.status, stopped.run_id, stopped.pause_id, stopped.emulation_stopped])
+          .toEqual(["Paused", pause.run_id, pause.pause_id, true]);
+        await navigateTo(page, "/debugger");
+        await expect(page.locator(ASM_PANEL)).toHaveCount(0);
+        await navigateTo(page, `/session/${sessionId}`);
+        await waitForDisassemblyLoaded(page, ASM_PANEL);
+        await expect(page.getByTestId("emu-toggle-instructions")).toHaveAttribute("aria-pressed", "true");
+        await expect(page.getByTestId("emu-toggle-syscall")).toHaveAttribute("aria-pressed", "true");
+        expect(await page.evaluate(() => localStorage.getItem("assembly-quick-emulation-max-instructions"))).toBe("200");
+        await expect(page.locator(TRACE_LISTING_ROW)).toHaveCount(0);
+        await expect(badge).toHaveCount(0);
+
+        await stepAndWaitForNewPc(page, sessionId, "step_in_debug_session");
+        await expect(page.locator(TRACE_LISTING_ROW).first()).toBeVisible({ timeout: 30_000 });
+        const fresh = await invoke(page, "get_debug_session", { sessionId });
+        expect(fresh.run_id).toBe(pause.run_id);
+        expect(fresh.pause_id).not.toBe(pause.pause_id);
+        const replies = (await getCapturedEvents(page, "emulation-result")).filter(r => r.session_id === sessionId);
+        expect(replies.some(r => r.pause_id === fresh.pause_id)).toBe(true);
+        expect(replies.some(r => r.pause_id === pause.pause_id)).toBe(false);
+        expect((await getCapturedEvents(page, "emulation-error")).filter(r => r.session_id === sessionId)).toEqual([]);
+      });
+    });
+  });
+
   test("lightning trace annotates the disassembly on every pause", async ({
     tauriPage: page,
   }) => {

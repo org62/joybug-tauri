@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
 import { AssemblyView } from '@/components/AssemblyView';
-import { contextToRegisters } from '@/lib/sessionHelpers';
+import { contextToRegisters, isPausedSession } from '@/lib/sessionHelpers';
 import { appNavHistory } from '@/lib/navHistory';
 import { useQuickEmulation } from '@/hooks/useQuickEmulation';
 import { useSymbolResolver } from '@/hooks/useSymbolResolver';
@@ -19,7 +19,7 @@ export const ContextAssemblyView = () => {
 
   const resolveSymbol = useSymbolResolver();
 
-  const isPaused = sessionData.isPaused;
+  const session = sessionData.session;
   const sessionId = sessionData?.session?.id;
 
   // Quick emulation is a session capability, so the hook lives in this wrapper —
@@ -29,7 +29,10 @@ export const ContextAssemblyView = () => {
   // stalled stepping by ~8s each. The user can still trigger a probe by hand.
   const managed = !!sessionData.session?.linux_guest;
   const isSandbox = !!sessionData?.session?.sandbox;
-  const emulation = useQuickEmulation(managed ? undefined : sessionId, isPaused, pcAddress ?? undefined, !isSandbox);
+  const emulation = useQuickEmulation(
+    managed ? undefined : sessionId, isPausedSession(session?.status), undefined, !isSandbox,
+    { runId: session?.run_id, pauseId: session?.pause_id, stopped: session?.emulation_stopped },
+  );
 
   const { breakpoints, toggleBreakpoint, setHardwareBreakpoint } = sessionData.breakpointState;
   const { assemblePatch, restoreImageBytes } = sessionData.patchState;

@@ -7,61 +7,55 @@ use joybug_core::protocol::LineInfoState;
 use joybug_core::protocol_io::{PdbLoadOutcome, SymbolLoadState};
 use super::types::{ModuleSymbolStatusData, PdbLoadResultData, PdbMismatchData};
 use tauri::{ipc::Invoke, Manager, State};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
-/// Per-module symbol load status. Pure OOB so it works while Running, Paused, or
-/// non-invasively Open. Errors degrade to an empty list — this is advisory data
-/// polled every second and must not toast-spam (it also keeps compatibility with
-/// older external servers that don't know the request).
+/// Poll the live OOB lane, never the paused queue or webview thread. Failure
+/// means "no new sample", not that the previous work has finished.
 #[tauri::command]
-pub fn get_session_symbol_status(
+pub async fn get_session_symbol_status(
     session_id: String,
+    run_id: Option<u64>,
+    process_id: Option<u32>,
     session_states: State<'_, SessionStatesMap>,
-    oob_pool: State<'_, super::OobPool>,
+    app: tauri::AppHandle,
 ) -> Result<Vec<ModuleSymbolStatusData>> {
-    let session_arc = match super::get_session_arc(&session_id, &session_states) {
-        Ok(arc) => arc,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let statuses = super::with_oob_client(&session_arc, &session_id, &oob_pool, |oob, pid| {
-        oob.get_symbol_status(pid)
-    });
-    match super::flatten_oob(statuses) {
-        Ok(statuses) => {
-            // Sync while the statuses are still typed — the store must not
-            // depend on the stringified UI representation below.
-            crate::session::symbols::sync_failed_symbols(&session_arc, &statuses);
-            let data: Vec<ModuleSymbolStatusData> = statuses.into_iter().map(|s| {
-                let (status, symbol_count, error) = match s.state {
-                    SymbolLoadState::Loaded { symbol_count } => ("loaded", Some(symbol_count), None),
-                    SymbolLoadState::ExportsOnly { export_count, error } => {
-                        ("exports_only", Some(export_count), Some(error))
-                    }
-                    SymbolLoadState::Loading => ("loading", None, None),
-                    SymbolLoadState::Failed { error } => ("failed", None, Some(error)),
-                    SymbolLoadState::NotRequested => ("not_requested", None, None),
-                };
-                ModuleSymbolStatusData {
-                    module_path: s.module_path,
-                    base_address: format!("0x{:X}", s.module_base),
-                    status: status.to_string(),
-                    symbol_count,
-                    error,
-                    pdb_path: s.pdb_path,
-                    line_info: match s.line_info {
-                        LineInfoState::NotLoaded => "none",
-                        LineInfoState::Loading => "loading",
-                        LineInfoState::Ready => "ready",
-                    },
+    let session_arc = super::get_session_arc(&session_id, &session_states)?;
+    let run = run_id.unwrap_or_else(|| session_arc.lock().unwrap().activity.id());
+    super::run_blocking(move || {
+        let (pid, statuses) = super::with_run_client(&session_arc, &session_id, &app.state::<super::OobPool>(), run, super::OobLane::Symbols,
+            |oob, pid| {
+                if process_id.is_some_and(|expected| expected != pid) {
+                    return Err(Error::InvalidSessionState("Process changed".into()));
                 }
-            }).collect();
-            Ok(data)
-        }
-        Err(e) => {
-            warn!("Symbol status query failed for session {}: {}", session_id, e);
-            Ok(Vec::new())
-        }
-    }
+                oob.get_symbol_status(pid).map(|statuses| (pid, statuses)).map_err(|e| Error::InternalCommunication(e.to_string()))
+            })??;
+        crate::session::symbols::sync_failed_symbols(&session_arc, run, pid, &statuses);
+        Ok(statuses.into_iter().map(|s| {
+            let (status, symbol_count, error) = match s.state {
+                SymbolLoadState::Loaded { symbol_count } => ("loaded", Some(symbol_count), None),
+                SymbolLoadState::ExportsOnly { export_count, error } => ("exports_only", Some(export_count), Some(error)),
+                SymbolLoadState::Loading => ("loading", None, None),
+                SymbolLoadState::Failed { error } => ("failed", None, Some(error)),
+                SymbolLoadState::NotRequested => ("not_requested", None, None),
+            };
+            ModuleSymbolStatusData {
+                module_path: s.module_path,
+                base_address: format!("0x{:X}", s.module_base),
+                status: status.to_string(),
+                symbol_count,
+                error,
+                pdb_path: s.pdb_path,
+                line_info: match s.line_info {
+                    LineInfoState::NotLoaded => "none",
+                    LineInfoState::Loading => "loading",
+                    LineInfoState::Ready => "ready",
+                },
+                symbol_jobs: s.symbol_jobs,
+                oldest_symbol_job: s.oldest_symbol_job,
+                line_job: s.line_job,
+            }
+        }).collect())
+    }).await
 }
 
 #[derive(Debug, Clone)]

@@ -1,11 +1,14 @@
+use crate::activity::ActivityKind;
 use crate::error::Result;
 use crate::session::memory::{
     process_dereference_batch, process_dereference_request, process_memory_read,
     process_memory_regions_request, process_memory_search, process_memory_write, protect_range,
 };
 use super::types::{ProtectRange, ProtectResult};
+use crate::session::types::{DebugSession, ScanScope};
 use crate::session::UICommand;
-use crate::state::SessionStatesMap;
+use crate::state::{SessionStateUI, SessionStatesMap};
+use std::sync::{Arc, Mutex};
 use tauri::State;
 use tracing::info;
 
@@ -52,6 +55,7 @@ pub fn request_memory_write(
 #[tauri::command]
 pub fn read_memory_batch(
     session_id: String,
+    run_id: u64,
     addresses: Vec<String>,
     size: usize,
     session_states: State<'_, SessionStatesMap>,
@@ -59,7 +63,7 @@ pub fn read_memory_batch(
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let size = size.clamp(1, 64);
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_client(&session_arc, &session_id, &oob_pool, |client, pid| {
+    super::with_run_client(&session_arc, &session_id, &oob_pool, run_id, super::OobLane::Live, |client, pid| {
         addresses
             .iter()
             .take(256)
@@ -188,12 +192,10 @@ pub fn request_memory_search(
     oob_pool: State<'_, super::OobPool>,
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
-    let handle = Some(app_handle);
-    super::paused_or_oob(
-        &session_id, &session_states, &oob_pool,
-        UICommand::SearchMemory { pattern: pattern.clone(), max_results },
-        move |client, pid| process_memory_search(client, &handle, pid, pattern, max_results),
-    )
+    let session = super::get_session_arc(&session_id, &session_states)?;
+    with_scan_client(&session, &session_id, &oob_pool, Some(ActivityKind::MemorySearch), |client, pid, scope| {
+        process_memory_search(client, &app_handle, scope, pid, pattern, max_results);
+    })
 }
 
 #[tauri::command]
@@ -239,7 +241,7 @@ pub fn request_dereference_batch(
 //
 // These are stateful, multi-step flows whose server-side scanner state lives on a
 // single TCP connection. They always run over the session's dedicated scan-pool
-// connection (`with_oob_scan_client`) — never the paused loop channel — so the
+// connection — never the paused loop channel — so the
 // whole start→next→get_results flow stays on one connection that survives
 // pause↔resume and works identically in non-invasive (Open) sessions. The shared
 // `process_*` helpers emit the same events the debug loop would.
@@ -255,6 +257,22 @@ use crate::session::pointer_scan::{
 use crate::session::string_scan::{
     process_string_scan_get_results, process_string_scan_reset, process_string_scan_start,
 };
+
+/// Stateful scans, their transforms and their ordinary polls share a connection.
+/// Only a worker doing substantial work owns a badge, not a request awaiting its turn.
+pub(super) fn with_scan_client<R>(
+    session: &Arc<Mutex<SessionStateUI>>,
+    session_id: &str,
+    pool: &super::OobPool,
+    kind: Option<ActivityKind>,
+    work: impl FnOnce(&mut DebugSession, u32, ScanScope<'_>) -> R,
+) -> Result<R> {
+    let run = super::guest_ipc::scan_run()?;
+    super::with_run_client(session, session_id, pool, run.id(), super::OobLane::Scan, |client, pid| {
+        let _activity = kind.map(|kind| run.begin(kind));
+        work(client, pid, ScanScope { session_id, run_id: run.id() })
+    })
+}
 
 /// Scanner thread count from settings; `0` (the default) means "all cores",
 /// mapped to `None` for the scanner.
@@ -282,8 +300,8 @@ pub fn request_scan_memory_start(
 ) -> Result<()> {
     let thread_count = scan_thread_count(&settings);
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, pid| {
-        process_scan_memory_start(client, &app_handle, pid, &value_type, &compare_type, value, value2, alignment, float_tolerance, writable_only, thread_count);
+    with_scan_client(&session_arc, &session_id, &oob_pool, Some(ActivityKind::ValueScan), |client, pid, scope| {
+        process_scan_memory_start(client, &app_handle, scope, pid, &value_type, &compare_type, value, value2, alignment, float_tolerance, writable_only, thread_count);
     })?;
     info!("Scan memory start processed for session {}", session_id);
     Ok(())
@@ -303,8 +321,8 @@ pub fn request_scan_memory_next(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, _pid| {
-        process_scan_memory_next(client, &app_handle, scan_id, &value_type, &compare_type, value, value2, float_tolerance);
+    with_scan_client(&session_arc, &session_id, &oob_pool, Some(ActivityKind::ValueScan), |client, _pid, scope| {
+        process_scan_memory_next(client, &app_handle, scope, scan_id, &value_type, &compare_type, value, value2, float_tolerance);
     })?;
     info!("Scan memory next processed for session {}", session_id);
     Ok(())
@@ -321,8 +339,8 @@ pub fn request_scan_memory_get_results(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, _pid| {
-        process_scan_memory_get_results(client, &app_handle, scan_id, offset, count);
+    with_scan_client(&session_arc, &session_id, &oob_pool, None, |client, _pid, scope| {
+        process_scan_memory_get_results(client, &app_handle, scope, scan_id, offset, count);
     })?;
     info!("Scan memory get results processed for session {}", session_id);
     Ok(())
@@ -337,8 +355,8 @@ pub fn request_scan_memory_reset(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, _pid| {
-        process_scan_memory_reset(client, &app_handle, scan_id);
+    with_scan_client(&session_arc, &session_id, &oob_pool, None, |client, _pid, scope| {
+        process_scan_memory_reset(client, &app_handle, scope, scan_id);
     })?;
     info!("Scan memory reset processed for session {}", session_id);
     Ok(())
@@ -361,8 +379,8 @@ pub fn request_pointer_scan_start(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, pid| {
-        process_pointer_scan_start(client, &app_handle, pid, target_address, max_offset, max_depth, max_results, modules, writable_only);
+    with_scan_client(&session_arc, &session_id, &oob_pool, Some(ActivityKind::PointerScan), |client, pid, scope| {
+        process_pointer_scan_start(client, &app_handle, scope, pid, target_address, max_offset, max_depth, max_results, modules, writable_only);
     })?;
     info!("Pointer scan start processed for session {}", session_id);
     Ok(())
@@ -380,8 +398,9 @@ pub fn request_pointer_scan_get_results(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, pid| {
-        process_pointer_scan_get_results(client, &app_handle, pid, results_path, offset, count, offset_filter);
+    let kind = (!offset_filter.is_empty()).then_some(ActivityKind::PointerScan);
+    with_scan_client(&session_arc, &session_id, &oob_pool, kind, |client, pid, scope| {
+        process_pointer_scan_get_results(client, &app_handle, scope, pid, results_path, offset, count, offset_filter);
     })?;
     info!("Pointer scan get results processed for session {}", session_id);
     Ok(())
@@ -396,8 +415,8 @@ pub fn request_pointer_scan_reset(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, _pid| {
-        process_pointer_scan_reset(client, &app_handle, results_path);
+    with_scan_client(&session_arc, &session_id, &oob_pool, None, |client, _pid, scope| {
+        process_pointer_scan_reset(client, &app_handle, scope, results_path);
     })?;
     info!("Pointer scan reset processed for session {}", session_id);
     Ok(())
@@ -413,8 +432,8 @@ pub fn request_pointer_scan_apply_filter(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, _pid| {
-        process_pointer_scan_apply_filter(client, &app_handle, results_path, offset_filter);
+    with_scan_client(&session_arc, &session_id, &oob_pool, Some(ActivityKind::PointerScan), |client, _pid, scope| {
+        process_pointer_scan_apply_filter(client, &app_handle, scope, results_path, offset_filter);
     })?;
     info!("Pointer scan apply-filter processed for session {}", session_id);
     Ok(())
@@ -430,8 +449,8 @@ pub fn request_pointer_scan_rescan(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, pid| {
-        process_pointer_scan_rescan(client, &app_handle, pid, results_path, target_address);
+    with_scan_client(&session_arc, &session_id, &oob_pool, Some(ActivityKind::PointerScan), |client, pid, scope| {
+        process_pointer_scan_rescan(client, &app_handle, scope, pid, results_path, target_address);
     })?;
     info!("Pointer scan rescan processed for session {} (target 0x{:X})", session_id, target_address);
     Ok(())
@@ -460,9 +479,9 @@ pub fn request_string_scan_start(
     let start_address = start_address.unwrap_or(0);
     let size = size.unwrap_or(u64::MAX);
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, pid| {
+    with_scan_client(&session_arc, &session_id, &oob_pool, Some(ActivityKind::StringScan), |client, pid, scope| {
         process_string_scan_start(
-            client, &app_handle, pid, start_address, size, min_length, thread_count,
+            client, &app_handle, scope, pid, start_address, size, min_length, thread_count,
             &region_filter, &encodings, contains,
         );
     })?;
@@ -485,8 +504,10 @@ pub fn request_string_scan_get_results(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, _pid| {
-        process_string_scan_get_results(client, &app_handle, results_path, offset, count, filter, &sort_key, ascending);
+    let sort = sort_key.parse().unwrap_or_default();
+    let transforms_results = !filter.is_empty() || sort != joybug_core::protocol::StringSortKey::Address;
+    with_scan_client(&session_arc, &session_id, &oob_pool, transforms_results.then_some(ActivityKind::StringScan), |client, _pid, scope| {
+        process_string_scan_get_results(client, &app_handle, scope, results_path, offset, count, filter, sort, ascending);
     })?;
     info!("String scan get results processed for session {}", session_id);
     Ok(())
@@ -501,8 +522,8 @@ pub fn request_string_scan_reset(
     app_handle: tauri::AppHandle,
 ) -> Result<()> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    super::with_oob_scan_client(&session_arc, &session_id, &oob_pool, |client, _pid| {
-        process_string_scan_reset(client, &app_handle, results_path);
+    with_scan_client(&session_arc, &session_id, &oob_pool, None, |client, _pid, scope| {
+        process_string_scan_reset(client, &app_handle, scope, results_path);
     })?;
     info!("String scan reset processed for session {}", session_id);
     Ok(())

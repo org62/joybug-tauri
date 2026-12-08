@@ -254,7 +254,8 @@ pub(crate) fn process_memory_regions_request(
 /// Processes a memory search request and emits results to the frontend
 pub(crate) fn process_memory_search(
     session: &mut DebugSession,
-    app_handle_clone: &Option<AppHandle>,
+    handle: &AppHandle,
+    scope: ScanScope<'_>,
     pid: u32,
     pattern: Vec<u8>,
     max_results: usize,
@@ -265,43 +266,20 @@ pub(crate) fn process_memory_search(
         Ok((addresses, capped)) => {
             debug!("📥 Memory search found {} addresses (capped={})", addresses.len(), capped);
 
-            if let Some(ref handle) = app_handle_clone {
-                let session_id = {
-                    let state = session.state.lock().unwrap();
-                    state.id.clone()
-                };
-
-                let result = MemorySearchResult {
-                    session_id,
-                    addresses: addresses.iter().map(|a| format!("0x{:016X}", a)).collect(),
-                    capped,
-                };
-
-                if let Err(e) = handle.emit("memory-search-result", &result) {
-                    error!("Failed to emit memory-search-result event: {}", e);
-                } else {
-                    debug!("📡 Emitted memory-search-result event with {} addresses", result.addresses.len());
-                }
+            let result = MemorySearchResult {
+                scope,
+                addresses: addresses.iter().map(|a| format!("0x{:016X}", a)).collect(),
+                capped,
+            };
+            if let Err(e) = handle.emit("memory-search-result", &result) {
+                error!("Failed to emit memory-search-result event: {}", e);
+            } else {
+                debug!("📡 Emitted memory-search-result event with {} addresses", result.addresses.len());
             }
         }
         Err(e) => {
             error!("Failed to search memory: {}", e);
-
-            if let Some(ref handle) = app_handle_clone {
-                let session_id = {
-                    let state = session.state.lock().unwrap();
-                    state.id.clone()
-                };
-
-                let error_result = MemorySearchError {
-                    session_id,
-                    error: e.to_string(),
-                };
-
-                if let Err(emit_err) = handle.emit("memory-search-error", &error_result) {
-                    error!("Failed to emit memory-search-error event: {}", emit_err);
-                }
-            }
+            emit_scan_error(handle, "memory-search-error", scope, e);
         }
     }
 }
@@ -527,14 +505,14 @@ fn format_scan_value(val: &joybug_core::protocol::ScanValue) -> ScanValueEntry {
 /// value"). Returns false (after emitting the error) when the value didn't parse.
 fn scan_value_parsed(
     handle: &AppHandle,
-    session_id: &str,
+    scope: ScanScope<'_>,
     vt: joybug_core::protocol::ScanValueType,
     raw: Option<&str>,
     parsed: &Option<joybug_core::protocol::ScanValue>,
 ) -> bool {
     if let Some(s) = raw {
         if !s.trim().is_empty() && parsed.is_none() {
-            emit_scan_error(handle, "scan-memory-error", session_id.to_string(), format!("Invalid value '{}' for {:?}", s.trim(), vt));
+            emit_scan_error(handle, "scan-memory-error", scope, format!("Invalid value '{}' for {:?}", s.trim(), vt));
             return false;
         }
     }
@@ -545,6 +523,7 @@ fn scan_value_parsed(
 pub(crate) fn process_scan_memory_start(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     pid: u32,
     value_type_str: &str,
     compare_type_str: &str,
@@ -563,10 +542,8 @@ pub(crate) fn process_scan_memory_start(
 
     debug!("📤 Processing scan memory start: pid={}, type={:?}, compare={:?}, threads={:?}", pid, vt, ct, thread_count);
 
-    let session_id = session.state.lock().unwrap().id.clone();
-
-    if !scan_value_parsed(handle, &session_id, vt, value.as_deref(), &val)
-        || !scan_value_parsed(handle, &session_id, vt, value2.as_deref(), &val2)
+    if !scan_value_parsed(handle, scope, vt, value.as_deref(), &val)
+        || !scan_value_parsed(handle, scope, vt, value2.as_deref(), &val2)
     {
         return;
     }
@@ -574,14 +551,14 @@ pub(crate) fn process_scan_memory_start(
     match session.scan_memory_start(pid, vt, ct, val, val2, alignment, float_tolerance, writable_only, thread_count) {
         Ok((scan_id, match_count, scan_time_us)) => {
             info!("📥 Scan started: scan_id={}, matches={}, time={}μs", scan_id, match_count, scan_time_us);
-            let result = ScanMatchResult { session_id, scan_id, match_count, scan_time_us };
+            let result = ScanMatchResult { scope, scan_id, match_count, scan_time_us };
             if let Err(e) = handle.emit("scan-memory-start-result", &result) {
                 error!("Failed to emit scan-memory-start-result: {}", e);
             }
         }
         Err(e) => {
             error!("Scan memory start failed: {}", e);
-            emit_scan_error(handle, "scan-memory-error", session_id, e);
+            emit_scan_error(handle, "scan-memory-error", scope, e);
         }
     }
 }
@@ -590,6 +567,7 @@ pub(crate) fn process_scan_memory_start(
 pub(crate) fn process_scan_memory_next(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     scan_id: u64,
     value_type_str: &str,
     compare_type_str: &str,
@@ -605,10 +583,8 @@ pub(crate) fn process_scan_memory_next(
 
     debug!("📤 Processing scan memory next: scan_id={}, compare={:?}", scan_id, ct);
 
-    let session_id = session.state.lock().unwrap().id.clone();
-
-    if !scan_value_parsed(handle, &session_id, vt, value.as_deref(), &val)
-        || !scan_value_parsed(handle, &session_id, vt, value2.as_deref(), &val2)
+    if !scan_value_parsed(handle, scope, vt, value.as_deref(), &val)
+        || !scan_value_parsed(handle, scope, vt, value2.as_deref(), &val2)
     {
         return;
     }
@@ -616,14 +592,14 @@ pub(crate) fn process_scan_memory_next(
     match session.scan_memory_next(scan_id, ct, val, val2, float_tolerance) {
         Ok((match_count, scan_time_us)) => {
             info!("📥 Scan next: scan_id={}, matches={}, time={}μs", scan_id, match_count, scan_time_us);
-            let result = ScanMatchResult { session_id, scan_id, match_count, scan_time_us };
+            let result = ScanMatchResult { scope, scan_id, match_count, scan_time_us };
             if let Err(e) = handle.emit("scan-memory-next-result", &result) {
                 error!("Failed to emit scan-memory-next-result: {}", e);
             }
         }
         Err(e) => {
             error!("Scan memory next failed: {}", e);
-            emit_scan_error(handle, "scan-memory-error", session_id, e);
+            emit_scan_error(handle, "scan-memory-error", scope, e);
         }
     }
 }
@@ -632,19 +608,18 @@ pub(crate) fn process_scan_memory_next(
 pub(crate) fn process_scan_memory_get_results(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     scan_id: u64,
     offset: u64,
     count: u64,
 ) {
     debug!("📤 Processing scan memory get results: scan_id={}, offset={}, count={}", scan_id, offset, count);
 
-    let session_id = session.state.lock().unwrap().id.clone();
-
     match session.scan_memory_get_results(scan_id, offset, count) {
         Ok((addresses, values, total_count)) => {
             debug!("📥 Scan results: {} addresses, total={}", addresses.len(), total_count);
             let result = ScanResultsPayload {
-                session_id,
+                scope,
                 scan_id,
                 addresses: addresses.iter().map(|a| format!("0x{:016X}", a)).collect(),
                 values: values.iter().map(format_scan_value).collect(),
@@ -656,7 +631,7 @@ pub(crate) fn process_scan_memory_get_results(
         }
         Err(e) => {
             error!("Scan memory get results failed: {}", e);
-            emit_scan_error(handle, "scan-memory-error", session_id, e);
+            emit_scan_error(handle, "scan-memory-error", scope, e);
         }
     }
 }
@@ -665,14 +640,14 @@ pub(crate) fn process_scan_memory_get_results(
 pub(crate) fn process_scan_memory_reset(
     session: &mut DebugSession,
     handle: &AppHandle,
+    scope: ScanScope<'_>,
     scan_id: u64,
 ) {
     debug!("📤 Processing scan memory reset: scan_id={}", scan_id);
 
     if let Err(e) = session.scan_memory_reset(scan_id) {
         error!("Scan memory reset failed: {}", e);
-        let session_id = session.state.lock().unwrap().id.clone();
-        emit_scan_error(handle, "scan-memory-error", session_id, e);
+        emit_scan_error(handle, "scan-memory-error", scope, e);
     } else {
         debug!("📥 Scan reset complete for scan_id={}", scan_id);
     }

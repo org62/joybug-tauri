@@ -72,6 +72,10 @@ export interface ResolvedBookmark {
 
 export interface DebugSession {
   id: string;
+  snapshot_revision: number;
+  run_id: number;
+  pause_id: number;
+  emulation_stopped: boolean;
   name: string;
   server_url: string;
   launch_command: string;

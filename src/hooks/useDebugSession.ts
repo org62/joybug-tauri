@@ -41,11 +41,37 @@ function sameThreads(a: Thread[], b: Thread[]): boolean {
 
 // `line_info` is deliberately not compared: line tables land one module at a
 // time, and a fresh array for each would re-render every context consumer.
-// Their state is carried separately (`lineTablesReadyKey`, `lineTablesLoading`).
+// Their state is carried separately (`lineTablesReadyKey`, `symbolActivity`).
 function sameSymbolStatuses(a: ModuleSymbolStatus[], b: ModuleSymbolStatus[]): boolean {
   return a.length === b.length && a.every((s, i) =>
-    s.base_address === b[i].base_address && s.status === b[i].status && s.symbol_count === b[i].symbol_count &&
-    s.pdb_path === b[i].pdb_path);
+    s.base_address === b[i].base_address && s.module_path === b[i].module_path && s.status === b[i].status &&
+    s.symbol_count === b[i].symbol_count && s.pdb_path === b[i].pdb_path && s.error === b[i].error);
+}
+
+type WorkSample = { id: number; age_ms: number };
+type PolledSymbols = ModuleSymbolStatus & {
+  symbol_jobs: number;
+  oldest_symbol_job: WorkSample | null;
+  line_job: WorkSample | null;
+};
+export type SymbolActivity = { kind: 'symbols' | 'line_tables'; count: number; startedAt: number };
+type SampledActivity = SymbolActivity & { id: number };
+const noSymbolActivity: SampledActivity[] = [];
+
+function sampleActivity(rows: PolledSymbols[], now: number): SampledActivity[] {
+  const samples: SampledActivity[] = [];
+  for (const kind of ['symbols', 'line_tables'] as const) {
+    let count = 0;
+    let oldest: WorkSample | null = null;
+    for (const row of rows) {
+      const job = kind === 'symbols' ? row.oldest_symbol_job : row.line_job;
+      if (!job) continue;
+      count += kind === 'symbols' ? row.symbol_jobs : 1;
+      if (!oldest || job.age_ms > oldest.age_ms || (job.age_ms === oldest.age_ms && job.id < oldest.id)) oldest = job;
+    }
+    if (oldest) samples.push({ kind, count, id: oldest.id, startedAt: now - oldest.age_ms });
+  }
+  return samples;
 }
 
 export function useDebugSession(sessionId: string | undefined) {
@@ -59,10 +85,13 @@ export function useDebugSession(sessionId: string | undefined) {
   const [modules, setModules] = useState<Module[]>([]);
   const [threads, setThreads] = useState<Thread[]>([]);
   const moduleRequest = useRef(0);
+  const symbolRequest = useRef<{ generation: number; dirty: boolean } | null>(null);
   // Advance before committing session events, not in a later effect: an IPC
   // response can arrive between the event and React's next render.
   const targetRef = useRef({
     sessionId,
+    runId: undefined as number | undefined,
+    canPollSymbols: false,
     processId: undefined as number | undefined,
     generation: 0,
     lastPause: null as PauseLocation | null,
@@ -73,20 +102,23 @@ export function useDebugSession(sessionId: string | undefined) {
   if (targetRef.current.sessionId !== sessionId) {
     targetRef.current = {
       sessionId,
+      runId: undefined,
+      canPollSymbols: false,
       processId: undefined,
       generation: targetRef.current.generation + 1,
       lastPause: null,
       threadRequest: 0,
-      sessionRevision: targetRef.current.sessionRevision + 1,
+      sessionRevision: 0,
       status: undefined,
     };
   }
   const [symbolStatuses, setSymbolStatuses] = useState<ModuleSymbolStatus[]>([]);
   // Line tables are parsed in the background, after the symbols. The key names
   // the modules whose table is ready (the source view asks again when it
-  // changes); `lineTablesLoading` keeps the status poll going until they are.
+  // changes). Activity counts workers separately from this cache state.
   const [lineTablesReadyKey, setLineTablesReadyKey] = useState('');
-  const [lineTablesLoading, setLineTablesLoading] = useState(false);
+  const [activitySample, setActivitySample] = useState({ generation: -1, rows: noSymbolActivity });
+  const symbolActivity = targetRef.current.generation === activitySample.generation ? activitySample.rows : noSymbolActivity;
 
   // Debounced display status - prevents UI flicker during quick stepping
   // operations. Shared with the header's active-session pill so both settle
@@ -153,17 +185,37 @@ export function useDebugSession(sessionId: string | undefined) {
     }
   }, [sessionId]);
 
-  // Advisory data polled every second — failures are silent (the backend already
-  // degrades errors to an empty list) so a transient hiccup never toast-spams.
-  const loadSymbolStatuses = useCallback(async () => {
-    if (!sessionId) return;
+  // At most one outstanding request per process. Lifecycle events invalidate
+  // an in-flight sample and request a trailing refresh; timer ticks only join.
+  const loadSymbolStatuses = useCallback(async (invalidate = true) => {
+    const target = targetRef.current;
+    const { generation, runId } = target;
+    if (!sessionId || target.sessionId !== sessionId || !target.canPollSymbols || runId == null) return;
+    if (symbolRequest.current?.generation === generation) {
+      if (invalidate) symbolRequest.current.dirty = true;
+      return;
+    }
+    const request = { generation, dirty: false };
+    symbolRequest.current = request;
+    const current = () => targetRef.current.generation === generation && targetRef.current.canPollSymbols;
     try {
-      const statuses = await perfInvoke<ModuleSymbolStatus[]>("symbol_status", "get_session_symbol_status", { sessionId }, sessionId);
-      setSymbolStatuses(prev => sameSymbolStatuses(prev, statuses) ? prev : statuses);
-      setLineTablesReadyKey(statuses.filter((s) => s.line_info === 'ready').map((s) => s.base_address).sort().join(','));
-      setLineTablesLoading(statuses.some((s) => s.line_info === 'loading'));
-    } catch (error) {
-      console.error(`Failed to load symbol statuses: ${error}`);
+      do {
+        request.dirty = false;
+        try {
+          const statuses = await perfInvoke<PolledSymbols[]>("symbol_status", "get_session_symbol_status",
+            { sessionId, runId, processId: target.processId }, sessionId);
+          if (!current() || request.dirty) continue;
+          const rows = sampleActivity(statuses, performance.now());
+          setActivitySample(prev => !current() || (prev.generation === generation && prev.rows.length === rows.length &&
+            prev.rows.every((r, i) => r.id === rows[i].id && r.count === rows[i].count)) ? prev : { generation, rows });
+          setSymbolStatuses(prev => !current() || sameSymbolStatuses(prev, statuses) ? prev : statuses);
+          setLineTablesReadyKey(statuses.filter(s => s.line_info === 'ready').map(s => s.base_address).sort().join(','));
+        } catch {
+          // Advisory only. Keep the last successful sample; the next tick retries.
+        }
+      } while (current() && request.dirty);
+    } finally {
+      if (symbolRequest.current === request) symbolRequest.current = null;
     }
   }, [sessionId]);
 
@@ -283,15 +335,21 @@ export function useDebugSession(sessionId: string | undefined) {
   const handleSessionUpdate = useCallback((newSession: DebugSession) => {
     if (newSession.id !== sessionId || targetRef.current.sessionId !== sessionId) return;
     const target = targetRef.current;
+    if (newSession.snapshot_revision <= target.sessionRevision) return;
     const processId = isProcessAvailable(newSession.status)
       ? newSession.current_event?.process_id ?? newSession.attach_pid ?? undefined
       : undefined;
-    target.sessionRevision++;
-    if (target.processId !== processId || isProcessAvailable(target.status) !== isProcessAvailable(newSession.status)) {
+    target.sessionRevision = newSession.snapshot_revision;
+    target.canPollSymbols = isProcessAvailable(newSession.status) && !(newSession.sandbox && !newSession.sandbox.debug);
+    if (target.runId !== newSession.run_id || target.processId !== processId ||
+      isProcessAvailable(target.status) !== isProcessAvailable(newSession.status)) {
+      target.runId = newSession.run_id;
       target.generation++;
       target.threadRequest++;
       target.processId = processId;
       target.lastPause = null;
+      setSymbolStatuses([]);
+      setLineTablesReadyKey('');
       setThreads([]);
     } else if (target.status !== newSession.status) {
       // Counts include the debug freeze on Windows. Neither that count nor a
@@ -337,6 +395,7 @@ export function useDebugSession(sessionId: string | undefined) {
       target.generation++;
       target.threadRequest++;
       target.processId = undefined;
+      target.canPollSymbols = false;
       target.lastPause = null;
       setThreads([]);
       setSession(null);
@@ -348,9 +407,9 @@ export function useDebugSession(sessionId: string | undefined) {
       const revision = targetRef.current.sessionRevision;
       try {
         const result = await invoke<DebugSession | null>("get_debug_session", { sessionId });
-        if (active && mySeq === fetchSeq && revision === targetRef.current.sessionRevision) {
+        if (active && mySeq === fetchSeq) {
           if (result) handleSessionUpdate(result);
-          else clearSession(); // Deleted while the route was open; not an IPC failure.
+          else if (revision === targetRef.current.sessionRevision) clearSession();
         }
       } catch (error) {
         if (active && mySeq === fetchSeq && revision === targetRef.current.sessionRevision) {
@@ -402,9 +461,8 @@ export function useDebugSession(sessionId: string | undefined) {
       setThreads([]);
       setSymbolStatuses([]);
       setLineTablesReadyKey('');
-      setLineTablesLoading(false);
     }
-  }, [sessionId, session?.id, session?.current_event?.process_id, session?.attach_pid, session?.status, loadModules, loadThreads, loadSymbolStatuses]);
+  }, [sessionId, session?.id, session?.run_id, session?.current_event?.process_id, session?.attach_pid, session?.status, loadModules, loadThreads, loadSymbolStatuses]);
 
   // Poll modules/threads while the target runs live (Running or non-invasive
   // Open): thread/module churn produces no status transition to re-trigger the
@@ -444,20 +502,14 @@ export function useDebugSession(sessionId: string | undefined) {
     return () => { active = false; clearInterval(interval); };
   }, [session?.status, sessionId, loadModules, loadThreads, handleSessionUpdate]);
 
-  // Poll symbol statuses while PDB downloads or line-table parses are in flight
-  // (also while Paused — both continue in the background) and while the target
-  // runs live (in Open mode new modules appear without dll events). Once every
-  // module has settled on a paused target the poll stops; the dll-loaded
-  // listener, the explicit refreshes in loadModulePdb/retryModuleSymbols and
-  // the line-table listener below re-arm it.
+  // A second client or saved override may start a parse while already paused,
+  // even over usable symbols. No panel event is required to discover it.
+  const pollSymbols = session?.id === sessionId && isProcessAvailable(session?.status) && !(session?.sandbox && !session.sandbox.debug);
   useEffect(() => {
-    const loading = lineTablesLoading || symbolStatuses.some((s) => s.status === 'loading');
-    if (!isTargetLive(session?.status) && !(loading && isProcessAvailable(session?.status))) return;
-    const interval = setInterval(() => {
-      loadSymbolStatuses();
-    }, 1000);
+    if (!pollSymbols) return;
+    const interval = setInterval(() => { void loadSymbolStatuses(false); }, 1000);
     return () => clearInterval(interval);
-  }, [session?.status, symbolStatuses, lineTablesLoading, loadSymbolStatuses]);
+  }, [pollSymbols, loadSymbolStatuses]);
 
   // A source lookup that found its module's line table still unparsed has just
   // started the parse (in the background, in the debug server). Re-read the
@@ -481,9 +533,10 @@ export function useDebugSession(sessionId: string | undefined) {
       moduleRequest.current++;
       setModules(previous => previous.filter(module => module.guest_scope !== payload.scope));
       void loadModules();
+      void loadSymbolStatuses();
     });
     return () => { alive = false; void unlisten.then(fn => fn()); };
-  }, [sessionId, managed, loadModules]);
+  }, [sessionId, managed, loadModules, loadSymbolStatuses]);
 
   // Listen for dll load/unload targeted events to refresh modules quickly
   useEffect(() => {
@@ -495,7 +548,7 @@ export function useDebugSession(sessionId: string | undefined) {
         "dll-unloaded",
         async (event) => {
           if (event.payload.session_id !== sessionId) return;
-          await loadModules();
+          await Promise.all([loadModules(), loadSymbolStatuses()]);
         }
       );
       unlistenLoad = await listen<{ session_id: string; pid: number; tid: number; dll_name: string; base_of_dll: number; size_of_dll?: number }>(
@@ -740,6 +793,7 @@ export function useDebugSession(sessionId: string | undefined) {
     modules,
     threads,
     symbolStatuses,
+    symbolActivity,
     symbolStates,
     symbolsRefreshKey,
     lineTablesReadyKey,

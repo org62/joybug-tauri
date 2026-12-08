@@ -24,6 +24,7 @@ export const ContextSourceView = () => {
       key={sessionData.graphScope ?? 'no-process'}
       processScope={sessionData.graphScope}
       sessionId={sessionId}
+      runId={sessionData.session?.run_id}
       isPaused={isPaused}
       canUseMemoryOps={sessionData.canUseMemoryOps}
       address={address}

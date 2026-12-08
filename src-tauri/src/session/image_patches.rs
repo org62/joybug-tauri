@@ -36,10 +36,10 @@ struct DiffRun {
 
 /// Both transport setup and the comparison itself can fail. Publish one wire
 /// shape; the view already knows whether its target is managed.
-pub(crate) fn emit_scan_failure(app: &AppHandle, session_id: &str, error: &str) {
+pub(crate) fn emit_scan_failure(app: &AppHandle, session_id: &str, run_id: u64, error: &str) {
     #[derive(Clone, serde::Serialize)]
-    struct Failure<'a> { session_id: &'a str, error: &'a str }
-    let _ = app.emit("image-patches-scan-failed", Failure { session_id, error });
+    struct Failure<'a> { session_id: &'a str, run_id: u64, error: &'a str }
+    let _ = app.emit("image-patches-scan-failed", Failure { session_id, run_id, error });
 }
 
 /// Diff every loaded module's executable sections against its on-disk image
@@ -59,6 +59,7 @@ pub(crate) fn process_scan_image_patches(
     session: &mut DebugSession,
     app_handle_clone: &Option<AppHandle>,
     pid: u32,
+    run_id: u64,
     cancel: &crate::commands::Cancel,
 ) {
     let arch = crate::commands::get_session_arch(&session.state);
@@ -68,6 +69,7 @@ pub(crate) fn process_scan_image_patches(
 
     let (session_id, bp_addrs, patch_ranges, guest) = {
         let state = session.state.lock().unwrap();
+        if state.activity.id() != run_id { return; }
         let bps: HashSet<u64> = state
             .breakpoints
             .iter()
@@ -77,10 +79,12 @@ pub(crate) fn process_scan_image_patches(
         (state.id.clone(), bps, applied_patch_ranges(&state), state.guest_lifecycle.active_run())
     };
 
+    let session_state = session.state.clone();
     let fail = |error: &str| {
-        if !cancel.is_cancelled() && !guest.as_ref().is_some_and(|run| run.is_cancelled()) {
+        if !cancel.is_cancelled() && !guest.as_ref().is_some_and(|run| run.is_cancelled())
+            && session_state.lock().unwrap().activity.id() == run_id {
             if let Some(h) = app_handle_clone {
-                emit_scan_failure(h, &session_id, error);
+                emit_scan_failure(h, &session_id, run_id, error);
             }
         }
     };
@@ -98,7 +102,9 @@ pub(crate) fn process_scan_image_patches(
         .collect();
 
     // Ensure every loaded module has an image entry, then take one snapshot.
-    let images = match ensure_all_and_snapshot_images(&session.state, &module_image_keys(&modules)) {
+    let images = match ensure_all_and_snapshot_images(
+        &session.state, &module_image_keys(&modules), super::image_cache::ImageWork::Included(run_id),
+    ) {
         Ok(images) => images,
         Err(error) => {
             fail(&error);
@@ -272,14 +278,16 @@ pub(crate) fn process_scan_image_patches(
         return;
     }
     if let Some(ref handle) = app_handle_clone {
+        if session.state.lock().unwrap().activity.id() != run_id { return; }
         if let Some(run) = &guest {
             let state = session.state.lock().unwrap();
             if !state.guest_lifecycle.active_run().is_some_and(|r| std::sync::Arc::ptr_eq(&r, run)) { return; }
             if images.iter().any(|image| !state.original_images.get(&image.base()).is_some_and(|current| std::sync::Arc::ptr_eq(image, current))) {
+                drop(state);
                 fail("Guest module unloaded during comparison"); return;
             }
         }
-        let payload = ImagePatchesResult { session_id, patches: entries, capped };
+        let payload = ImagePatchesResult { session_id, run_id, patches: entries, capped };
         if let Err(e) = handle.emit("image-patches-updated", &payload) {
             error!("Failed to emit image-patches-updated event: {}", e);
         }

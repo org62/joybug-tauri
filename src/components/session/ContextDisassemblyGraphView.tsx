@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, Resource } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { GitFork } from "lucide-react";
 import DisassemblyGraphView from "@/components/DisassemblyGraphView";
@@ -12,8 +12,12 @@ import { pointerSizeOf } from "@/lib/sessionHelpers";
 export function ContextDisassemblyGraphView() {
   const { session, graphScope, graphTarget, pauseLocation, patchState, modules, symbolStates } = useSessionContext();
   const sessionId = session?.id;
+  const runId = session?.run_id;
   const { address, sequence, origin } = useSyncExternalStore(graphTarget.subscribe, graphTarget.getSnapshot);
-  const load = useCallback((address: string) => invoke<FunctionGraphResult>("function_graph", { sessionId, address }), [sessionId]);
+  const load = useCallback((address: string) => invoke<FunctionGraphResult>("function_graph", { sessionId, runId, address }), [sessionId, runId]);
+  const beginLayout = useCallback(async () => new Resource(
+    await invoke<number>("begin_graph_layout", { sessionId, runId }),
+  ), [sessionId, runId]);
   const [optionsRevision, setOptionsRevision] = useState(0);
   useEffect(() => {
     const unlisten = listen("disasm-options-changed", () => setOptionsRevision(v => v + 1));
@@ -32,5 +36,5 @@ export function ContextDisassemblyGraphView() {
     target={address === null ? null : `0x${address.toString(16)}`} targetSequence={sequence} targetSelected={origin !== "follow"}
     pc={pauseLocation?.pc == null ? null : `0x${pauseLocation.pc.toString(16)}`}
     onSelectInstruction={graphTarget.selectFromGraph} symbolStates={symbolStates}
-    revision={patchState.revision} annotationRevision={annotationRevision} load={load} formatAddress={format} />;
+    revision={patchState.revision} annotationRevision={annotationRevision} load={load} beginLayout={beginLayout} formatAddress={format} />;
 }

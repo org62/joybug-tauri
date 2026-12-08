@@ -16,7 +16,8 @@ use joybug_core::protocol::ModuleSymbolStatus;
 use serde::Serialize;
 use tauri::{Manager, State};
 
-use super::{get_session_arc, parse_hex_u64, run_blocking, with_oob_client, with_oob_snapshot_client, OobPool};
+use super::{get_session_arc, parse_hex_u64, run_blocking, with_run_client, OobLane, OobPool};
+use crate::activity::{ActivityKind, ActivityRun};
 use crate::error::Result;
 use crate::session::disassembly::build_image_diff_context;
 use crate::session::helpers::{module_containing, modules_or_enumerate};
@@ -138,10 +139,16 @@ fn symbols_key(module_path: &str, file: &str, status: Option<&ModuleSymbolStatus
     format!("{module_path}|{file}|{status}")
 }
 
+impl decompiler::DecompileActivity for ActivityRun {
+    fn run_id(&self) -> u64 { self.id() }
+    fn begin(&self, started: std::time::Instant) -> Box<dyn Send> { Box::new(self.begin_at(ActivityKind::Decompile, started)) }
+}
+
 /// Decompile the function containing `address` in a session's target.
 #[tauri::command]
 pub async fn decompile_function(
     session_id: String,
+    run_id: u64,
     address: String,
     guest_scope: Option<String>,
     client: DecompileClient,
@@ -150,18 +157,25 @@ pub async fn decompile_function(
 ) -> Result<DecompileOutcome> {
     let address = parse_hex_u64(&address, "address")?;
     let session_arc = get_session_arc(&session_id, &session_states)?;
+    let (run, arch) = {
+        let state = session_arc.lock().unwrap();
+        if state.activity.id() != run_id { return Ok(DecompileOutcome::Superseded); }
+        super::target_pid(&state)?;
+        (state.activity.clone(), state.target_arch())
+    };
     run_blocking(move || {
+        let preparation = run.begin(ActivityKind::Decompile);
         let mut span = joybug_core::perf::span("app.decompile");
         // A decompile that never answers records no span: this says one started.
         joybug_core::perf::record("app.decompile.begin", joybug_core::perf::now_us(), 0, &[]);
         let phase = std::time::Instant::now();
         let pool = app_handle.state::<OobPool>();
         let symbol_sets = app_handle.state::<DecompilerSymbols>();
-        let arch = super::get_session_arch(&session_arc);
-        let asked = with_oob_client(&session_arc, &session_id, &pool, |client, pid| {
+        let asked = with_run_client(&session_arc, &session_id, &pool, run_id, OobLane::Live, |client, pid| {
             let modules = modules_or_enumerate(client, pid);
             let module = module_containing(&modules, address)?.clone();
             let state = session_arc.lock().unwrap();
+            if state.activity.id() != run_id { return Some(Err(DecompileOutcome::Superseded)); }
             let mapping = crate::guest_files::Mapping::for_base(&state, module.base);
             let revision = state.breakpoint_modules.file_symbol_revision(module.base);
             drop(state);
@@ -204,7 +218,9 @@ pub async fn decompile_function(
         };
         let key = symbols_key(&module.name, &fingerprint, status.as_ref());
         let key = match &mapping { Some(m) => format!("guest:{}:{revision:?}:{key}", m.scope()), None => key };
-        let image_diff = build_image_diff_context(&session_arc, arch, address, Some(&app_handle));
+        let image_diff = build_image_diff_context(
+            &session_arc, arch, address, Some(&app_handle), crate::session::image_cache::ImageWork::Included(run_id),
+        );
         let differs = bounds.is_some() && image_diff.as_ref().is_some_and(|diff| diff.any_differs(&instructions));
         span.attr("has_bounds", bounds.is_some() as u64);
         // Names are a refinement: a module without symbols decompiles without.
@@ -212,7 +228,7 @@ pub async fn decompile_function(
         // off the live connection.
         let phase = std::time::Instant::now();
         let symbols = symbol_sets.get_or_load(key, || {
-            with_oob_snapshot_client(&session_arc, &session_id, &pool, |client, _| client.list_symbols(&module.name).ok())
+            with_run_client(&session_arc, &session_id, &pool, run_id, OobLane::Snapshot, |client, _| client.list_symbols(&module.name).ok())
                 .ok()
                 .flatten()
                 .map(|symbols| SymbolSet::from_module_symbols(&symbols))
@@ -228,14 +244,16 @@ pub async fn decompile_function(
             symbols,
             client: Some(client),
         };
-        let result = match file {
-            Some(lease) => decompiler::global().decompile_leased(request, lease),
-            None => decompiler::global().decompile(request),
-        };
-        if mapping.is_some_and(|m| {
+        if session_arc.lock().unwrap().activity.id() != run_id { return Ok(DecompileOutcome::Superseded); }
+        drop(preparation);
+        let lease = file.map(|f| f as Arc<dyn decompiler::ImageLease>);
+        let result = decompiler::global().decompile_live(request, lease, Box::new(run));
+        {
             let state = session_arc.lock().unwrap();
-            !m.current(&state) || state.breakpoint_modules.file_symbol_revision(m.base) != revision
-        }) { return Ok(DecompileOutcome::Superseded); }
+            if state.activity.id() != run_id || mapping.is_some_and(|m| {
+                !m.current(&state) || state.breakpoint_modules.file_symbol_revision(m.base) != revision
+            }) { return Ok(DecompileOutcome::Superseded); }
+        }
         span.attr_elapsed("engine_us", phase);
         let outcome = outcome(result, module.base, differs);
         span.attr("outcome", outcome.code());

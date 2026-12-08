@@ -2,18 +2,20 @@ use crate::state::{SessionStateUI, SessionStatusUI};
 use tauri::{AppHandle, Emitter};
 use tracing::info;
 
-use super::types::{DebugSession, ScanError};
+use super::types::{DebugSession, ScanError, ScanScope};
 
 /// Emits a `ScanError` payload on the given scan-domain error event
 /// (e.g. "scan-memory-error", "pointer-scan-error", "string-scan-error").
 pub(crate) fn emit_scan_error(
     handle: &AppHandle,
     event: &str,
-    session_id: String,
+    scope: ScanScope<'_>,
     error: impl std::fmt::Display,
 ) {
-    let err = ScanError { session_id, error: error.to_string() };
-    let _ = handle.emit(event, &err);
+    let err = ScanError { scope, error: error.to_string() };
+    if let Err(e) = handle.emit(event, &err) {
+        tracing::error!("Failed to emit {event}: {e}");
+    }
 }
 
 /// Format bytes into human readable format (KB, MB, GB)
@@ -119,9 +121,21 @@ pub(crate) fn symbolize_address(
     address: u64,
     modules: &[joybug_core::protocol_io::ModuleInfo],
 ) -> Option<String> {
+    symbolize_address_while(session, pid, address, modules, || true)
+}
+
+pub(super) fn symbolize_address_while(
+    session: &mut DebugSession,
+    pid: u32,
+    address: u64,
+    modules: &[joybug_core::protocol_io::ModuleInfo],
+    active: impl Fn() -> bool,
+) -> Option<String> {
+    if !active() { return None; }
     if let Ok((Some(module), Some(sym), Some(offset))) = session.resolve_address_to_symbol(pid, address) {
         return Some(format_symbol(&extract_module_name(&module), &sym.name, offset));
     }
+    if !active() { return None; }
     if let Some(pseudo) = super::pe_anchors::resolve_pseudo_symbol(session, pid, address) {
         return Some(pseudo);
     }

@@ -1,7 +1,7 @@
 import React from 'react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Activity, Square, Play, RedoDot, ArrowDownToDot, ArrowUpFromDot, Pause, Plus, ChevronDown, Unplug, Loader2, AlertTriangle, RotateCcw, HardDriveDownload, FileDown, Unlink } from 'lucide-react';
+import { Activity, Square, Play, RedoDot, ArrowDownToDot, ArrowUpFromDot, Pause, Plus, ChevronDown, Unplug, AlertTriangle, RotateCcw, HardDriveDownload, FileDown, Unlink } from 'lucide-react';
 import { exceptionName, formatExceptionCode, EXCEPTION_SINGLE_STEP } from '@/lib/exceptionNames';
 import {
   DropdownMenu,
@@ -24,6 +24,8 @@ import { useKeybindingContext } from '@/contexts/KeybindingContext';
 import { useDebugSettings } from '@/hooks/useDebugSettings';
 import { useTelemetryStatus, type TelemetryStatus } from '@/lib/perf';
 import { cn } from '@/lib/utils';
+import { SessionActivityBadges } from './SessionActivityBadges';
+import type { SymbolActivity } from '@/hooks/useDebugSession';
 
 export interface SessionHeaderProps {
   session: DebugSession;
@@ -52,8 +54,7 @@ export interface SessionHeaderProps {
   toggleTab: (tabId: string) => void;
   resetLayout: () => void;
   addNewMemoryTab?: () => void;
-  /** Number of modules whose symbols are still downloading (0 hides the indicator). */
-  symbolLoadingCount?: number;
+  symbolActivity: readonly SymbolActivity[];
 }
 
 /** Target architecture, shown once a process exists. WOW64 gets its own
@@ -210,7 +211,7 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
   resetLayout,
   addNewMemoryTab,
   dockingRef,
-  symbolLoadingCount = 0,
+  symbolActivity,
 }) => {
   const { getKeybinding } = useKeybindingContext();
 
@@ -242,8 +243,8 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
   }));
 
   return (
-    <div className="mb-2 flex items-center justify-between">
-      <div className="flex items-center gap-4">
+    <div className="mb-2 grid shrink-0 grid-cols-1 items-start gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+      <div className="row-start-2 min-w-0 sm:row-start-1">
         {/* The Back button moved to the app header (brand + nav). The name
             stays: this bar anchors the top-left of the session view, and an
             empty corner reads as a bug. It is smaller than the old page-title
@@ -251,7 +252,7 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
             The status badge stays too — its data-session-status attribute is
             the e2e suite's paused signal (e2e/helpers/wait-helpers.ts) and
             must resolve to exactly one node. */}
-        <div className="flex items-center gap-3">
+        <div className="flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1">
           <h1 className="text-sm font-semibold truncate max-w-[28ch]">
             {sessionDisplayName(session)}
           </h1>
@@ -264,16 +265,11 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
           <ArchBadge session={session} />
           <ExceptionBadge event={session.current_event} />
           <DiagnosticsBadges />
-          {symbolLoadingCount > 0 && (
-            <Badge variant="outline" size="xs" title="Symbol downloads in progress">
-              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-              Downloading symbols ({symbolLoadingCount})
-            </Badge>
-          )}
+          <SessionActivityBadges session={session} symbolActivity={symbolActivity} />
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
+      <div data-testid="session-controls" className="row-start-1 flex flex-wrap items-center gap-2 sm:col-start-2">
         {/* The command-palette hint lives in the app header now — one per
             screen, not one per bar. */}
         {canStart && (

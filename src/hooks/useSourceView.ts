@@ -89,6 +89,7 @@ function fileKey(moduleBase: string, filePath: string, grant?: string): string {
 
 export interface UseSourceViewOptions {
   sessionId: string | undefined;
+  runId?: number;
   processScope: string | null;
   isPaused?: boolean;
   /** False when the session has no process (Stopped): the view clears. */
@@ -147,7 +148,7 @@ interface OpenFile {
 }
 
 export function useSourceView(options: UseSourceViewOptions): SourceViewState & SourceViewActions {
-  const { sessionId, processScope, isPaused, canUseMemoryOps, pcAddress: pcAddressProp, symbolsRefreshKey } = options;
+  const { sessionId, runId, processScope, isPaused, canUseMemoryOps, pcAddress: pcAddressProp, symbolsRefreshKey } = options;
 
   const [filePath, setFilePath] = useState<string | null>(null);
   const [moduleBase, setModuleBase] = useState<string | null>(null);
@@ -257,7 +258,9 @@ export function useSourceView(options: UseSourceViewOptions): SourceViewState & 
       try {
         const win = await perfInvoke<SourceWindow>('source.window', 'read_source_window', {
           resolvedPath: of.resolvedPath,
-          sessionId: manualPathsRef.current.has(of.key) ? null : sessionId,
+          sessionId,
+          runId,
+          localOverride: manualPathsRef.current.has(of.key),
           startLine: Math.max(1, start),
           count,
         }, sessionId, (w) => ({ lines: w.lines.length }));
@@ -290,7 +293,7 @@ export function useSourceView(options: UseSourceViewOptions): SourceViewState & 
         if (!isBenignSessionError(msg)) console.warn('read_source_window failed:', msg);
       }
     },
-    [sessionId],
+    [sessionId, runId],
   );
 
   // Open a file (if not already open) and reveal `targetLine`. Loads a window
@@ -350,7 +353,9 @@ export function useSourceView(options: UseSourceViewOptions): SourceViewState & 
               const override = manualPathsRef.current.get(key);
               const result = await perfInvoke<SourceFileMeta>('source.open', 'open_source_file', {
                 filePath: override ?? fPath,
-                sessionId: override ? null : sessionId,
+                sessionId,
+                runId,
+                localOverride: !!override,
                 guestGrant: override ? null : grant,
                 moduleBase: mBase,
                 refresh,
@@ -385,7 +390,7 @@ export function useSourceView(options: UseSourceViewOptions): SourceViewState & 
       applyMeta(meta);
       setIsLoading(false);
     },
-    [sessionId, loadWindow, cacheMeta, requestScroll, release],
+    [sessionId, runId, loadWindow, cacheMeta, requestScroll, release],
   );
 
   // --- Edge extensions (called by the view on scroll near a boundary) ---

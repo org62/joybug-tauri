@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useSnapshotOnPause } from '@/hooks/useSnapshotOnPause';
+import { useScanRun } from '@/hooks/useScanRun';
 import { formatTauriError } from '@/lib/sessionHelpers';
 
 /** One contiguous run of in-memory code differing from the on-disk image. */
@@ -19,12 +20,14 @@ export interface ImagePatch {
 
 interface ImagePatchesPayload {
   session_id: string;
+  run_id: number;
   patches: ImagePatch[];
   capped: boolean;
 }
 
 interface ImagePatchScanFailed {
   session_id: string;
+  run_id: number;
   error: string;
 }
 
@@ -43,27 +46,29 @@ interface ImagePatchScanFailed {
  * running target — or a non-invasive `Open` one that was never attached — scans
  * just the same.
  */
-export function useImagePatches(sessionId: string | undefined, canScan: boolean, isPaused: boolean, managed: boolean) {
+export function useImagePatches(sessionId: string | undefined, runId: number | undefined, canScan: boolean, isPaused: boolean, managed: boolean) {
+  const run = useScanRun(sessionId, runId, canScan);
   const [patches, setPatches] = useState<ImagePatch[]>([]);
   const [capped, setCapped] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanned, setScanned] = useState(false);
   const [scanError, setScanError] = useState<string>();
 
-  const canScanRef = useRef(canScan);
-  canScanRef.current = canScan;
-
-  // Session cleanup: results describe a live process, so drop everything when
-  // the session goes away. Kept across resumes — stale-but-labeled beats blank.
-  useEffect(() => {
-    if (!sessionId || (managed && !canScan)) {
-      setPatches([]);
-      setCapped(false);
-      setScanning(false);
-      setScanError(undefined);
-      setScanned(false);
+  const clear = useCallback(() => {
+    setPatches([]);
+    setCapped(false);
+    setScanning(false);
+    setScanError(undefined);
+    setScanned(false);
+  }, []);
+  useLayoutEffect(clear, [clear, sessionId, runId]);
+  // Keep a desktop snapshot readable after Stop, never across Restart.
+  useLayoutEffect(() => {
+    if (!canScan) {
+      if (managed) clear();
+      else setScanning(false);
     }
-  }, [sessionId, managed, canScan]);
+  }, [clear, canScan, managed]);
 
   // Resolves once this hook's event listeners are attached. The result comes
   // back as an event, so a scan requested before then is emitted into the void
@@ -83,21 +88,21 @@ export function useImagePatches(sessionId: string | undefined, canScan: boolean,
   }, [managed]);
 
   const scan = useCallback(async () => {
-    if (!sessionId) return;
+    if (!run.current()) return;
     setScanning(true);
     try {
       await listenersReady.current;
-      await invoke('scan_image_patches', { sessionId });
+      if (run.current()) await invoke('scan_image_patches', { sessionId, runId });
     } catch (e) {
-      failed(formatTauriError(e));
+      if (run.current()) failed(formatTauriError(e));
     }
-  }, [sessionId, failed]);
+  }, [sessionId, runId, run, failed]);
 
   useEffect(() => {
-    if (!sessionId) return;
+    if (!run.current()) return;
 
     const unlistenUpdated = listen<ImagePatchesPayload>('image-patches-updated', (event) => {
-      if (event.payload.session_id === sessionId) {
+      if (run.accepts(event.payload)) {
         setScanError(undefined);
         setPatches(event.payload.patches);
         setCapped(event.payload.capped);
@@ -109,7 +114,7 @@ export function useImagePatches(sessionId: string | undefined, canScan: boolean,
     // Preserve legacy scan results if the process goes away. A managed scan
     // with missing image evidence must never present an older clean verdict.
     const unlistenFailed = listen<ImagePatchScanFailed>('image-patches-scan-failed', (event) => {
-      if (event.payload.session_id === sessionId) failed(event.payload.error);
+      if (run.accepts(event.payload)) failed(event.payload.error);
     });
 
     // Patch changes and image-byte restores emit patches-updated; the scan
@@ -118,7 +123,7 @@ export function useImagePatches(sessionId: string | undefined, canScan: boolean,
     // A pause already triggers its own scan below, so only a real change asks
     // for another.
     const unlistenPatches = listen<{ session_id: string; changed: boolean }>('patches-updated', (event) => {
-      if (event.payload.session_id === sessionId && event.payload.changed && canScanRef.current) scan();
+      if (event.payload.session_id === sessionId && event.payload.changed) scan();
     });
 
     listenersReady.current = Promise.all([unlistenUpdated, unlistenFailed, unlistenPatches]);
@@ -129,11 +134,11 @@ export function useImagePatches(sessionId: string | undefined, canScan: boolean,
       unlistenFailed.then(f => f());
       unlistenPatches.then(f => f());
     };
-  }, [sessionId, scan, failed]);
+  }, [sessionId, run, scan, failed]);
 
   // Auto-scan on every (debounced) pause, and once when the target first
   // becomes reachable.
-  useSnapshotOnPause(sessionId, canScan, isPaused, scan);
+  useSnapshotOnPause(runId, canScan, isPaused, scan);
 
   return useMemo(() => ({
     patches,

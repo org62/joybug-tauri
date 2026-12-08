@@ -492,14 +492,15 @@ pub(crate) fn apply_auto_module_breakpoints(
         return false;
     }
 
-    let path = {
+    let (path, run) = {
         let state = session.state.lock().unwrap();
-        state.modules.iter().find(|m| m.base == module_base).map(|m| m.name.clone())
+        (state.modules.iter().find(|m| m.base == module_base).map(|m| m.name.clone()), state.activity.clone())
     };
     let path = match path {
         Some(p) => p,
         None => return false,
     };
+    let _activity = run.begin(crate::activity::ActivityKind::ModuleBreakpoints);
 
     let targets = module_auto_targets(session, pid, module_base, &path, toggles);
     if targets.is_empty() {
@@ -535,6 +536,7 @@ pub(crate) fn process_sync_auto_breakpoints(
     let gate = module_breakpoints::gate(&session.state);
     let _guard = gate.lock().unwrap();
     if !can_mutate_live(session, pid) { return; }
+    let _activity = session.state.lock().unwrap().activity.begin(crate::activity::ActivityKind::ModuleBreakpoints);
     let toggles = read_auto_settings(session, app_handle_clone);
 
     // Desired address -> (group, name) across every loaded module. Empty when all
@@ -957,7 +959,7 @@ pub(crate) fn reapply_breakpoints_for_module(
     module_name: &str,
     module_base: u64,
 ) -> bool {
-    let (breakpoints_to_apply, module_path) = {
+    let (breakpoints_to_apply, module_path, run) = {
         let state = session.state.lock().unwrap();
         if state.linux_guest.is_some() { return false; } // Raw-address rows never bind in a managed run.
         let rows = state.breakpoints.iter()
@@ -970,8 +972,9 @@ pub(crate) fn reapply_breakpoints_for_module(
             return false;
         }
         let path = state.modules.iter().find(|m| m.base == module_base).map(|m| m.name.clone());
-        (rows, path)
+        (rows, path, state.activity.clone())
     };
+    let _activity = run.begin(crate::activity::ActivityKind::ModuleBreakpoints);
     let current_fp = module_path.as_deref().and_then(|path| target_fingerprint(session, module_base, path));
     let guest = session.state.lock().unwrap().linux_guest.is_some();
 

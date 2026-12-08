@@ -7,6 +7,7 @@ import { useDelayedFlag, LOADING_STATE_DELAY_MS } from "@/hooks/useDelayedFlag";
 import { useFunctionGraph } from "@/hooks/useFunctionGraph";
 import { useGraphCamera } from "@/hooks/useGraphCamera";
 import { graphAddress, type AddressFormatter, type GraphLoader } from "@/lib/functionGraph";
+import type { BeginLayoutActivity } from "@/lib/layoutFunctionGraph";
 import { DisassemblyGraphScene } from "./DisassemblyGraphScene";
 import { DATA_ROW_HEIGHT } from "@/lib/utils";
 import { GraphOverviewFrame, OVERVIEW_MAX_FRACTION } from "./GraphOverviewFrame";
@@ -22,6 +23,7 @@ interface Props {
   annotationRevision?: string | number;
   revision: number | string;
   load: GraphLoader;
+  beginLayout?: BeginLayoutActivity;
   formatAddress: AddressFormatter;
 }
 
@@ -30,7 +32,7 @@ export default function DisassemblyGraphView(props: Props) {
   return <ScopedGraph key={props.scope} {...props} />;
 }
 
-function ScopedGraph({ target, targetSequence, targetSelected, pc, onSelectInstruction, symbolStates, annotationRevision, revision, load, formatAddress }: Props) {
+function ScopedGraph({ target, targetSequence, targetSelected, pc, onSelectInstruction, symbolStates, annotationRevision, revision, load, beginLayout, formatAddress }: Props) {
   const overview = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -48,7 +50,7 @@ function ScopedGraph({ target, targetSequence, targetSelected, pc, onSelectInstr
   const margin = Math.ceil(size.height * OVERVIEW_MAX_FRACTION) + 2 * DATA_ROW_HEIGHT;
 
   const address = graphAddress(target);
-  const { display, refresh } = useFunctionGraph(address, revision, formatAddress, load, viewport, visible, symbolStates, annotationRevision);
+  const { display, refresh } = useFunctionGraph(address, revision, formatAddress, load, viewport, visible, symbolStates, annotationRevision, beginLayout);
   const loading = useDelayedFlag(visible && address != null && !display, LOADING_STATE_DELAY_MS);
   const scene = display?.status === "ready" ? display.scene : null;
   const camera = useGraphCamera(viewport, !!scene, margin);

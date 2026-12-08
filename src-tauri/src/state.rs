@@ -313,6 +313,11 @@ impl LinuxGuest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugSessionUI {
     pub id: String,
+    pub snapshot_revision: u64,
+    pub run_id: u64,
+    pub pause_id: u64,
+    /// Stop emulation suppresses this physical pause only, across panel mounts.
+    pub emulation_stopped: bool,
     pub name: String,
     pub server_url: String,
     pub launch_command: String,
@@ -553,6 +558,7 @@ pub struct SessionStateUI {
     pub sandbox: Option<SandboxSettings>,
     pub linux_guest: Option<LinuxGuest>,
     pub(crate) guest_lifecycle: crate::commands::GuestLifecycle,
+    pub(crate) scan_queue: crate::commands::guest_ipc::ScanQueue,
     /// Session-level ETW config (host ETW). Present ⇒ collect ETW for this target
     /// even outside a sandbox. `None` for sessions with no host ETW. (Sandbox
     /// sessions carry their ETW config inside `sandbox` for now.)
@@ -574,6 +580,9 @@ pub struct SessionStateUI {
     pub created_at: String,
 
     // Runtime state
+    pub(crate) activity: crate::activity::ActivityRun,
+    snapshot_revision: u64,
+    pub(crate) emulations: crate::commands::EmulationPause,
     pub status: SessionStatusUI,
     pub events: Vec<joybug_core::protocol_io::DebugEvent>,
     pub modules: Vec<joybug_core::protocol_io::ModuleInfo>,
@@ -603,10 +612,9 @@ pub struct SessionStateUI {
     pub ui_sender: Option<mpsc::Sender<QueuedCommand>>,
     pub ui_receiver: Option<mpsc::Receiver<QueuedCommand>>,
     pub debug_result: Option<Result<(), String>>, // Track if debug session succeeded or failed
-    /// Join handle of the debug-loop thread while one is running. Taken by
-    /// restart so it can wait for the old loop to fully unwind before starting
-    /// the next run (starting early races the old thread's final status write).
-    pub debug_loop_handle: Option<std::thread::JoinHandle<()>>,
+    /// Completion of the desktop run's lifecycle owner, not its independent
+    /// read-only jobs. A replacement cannot overlap its final session writes.
+    pub(crate) desktop_exit: Option<Arc<crate::commands::DesktopExit>>,
     /// In-memory mirror of this target's persisted failed-symbols list, lazily
     /// loaded on first use. The status poll runs every second; diffing against
     /// this keeps it off the disk entirely except on real transitions. Not
@@ -713,6 +721,8 @@ impl SessionStateUI {
         } = init;
         let (step_sender, step_receiver) = mpsc::channel();
         Self {
+            activity: crate::activity::ActivityRun::new(&id, None),
+            snapshot_revision: 0,
             id,
             name,
             server_url,
@@ -725,6 +735,7 @@ impl SessionStateUI {
             sandbox,
             linux_guest,
             guest_lifecycle: Default::default(),
+            scan_queue: Default::default(),
             etw,
             effective_launch_command: None,
             effective_working_directory: None,
@@ -733,6 +744,7 @@ impl SessionStateUI {
             embedded_server_port: None,
             created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             status: SessionStatusUI::Stopped,
+            emulations: Default::default(),
             events: Vec::new(),
             modules: Vec::new(),
             breakpoint_gate: Default::default(),
@@ -746,7 +758,7 @@ impl SessionStateUI {
             ui_sender: Some(step_sender),
             ui_receiver: Some(step_receiver),
             debug_result: None,
-            debug_loop_handle: None,
+            desktop_exit: None,
             failed_symbols_cache: None,
             is_disassembly_window_open: false,
             is_registers_window_open: false,
@@ -791,6 +803,7 @@ impl SessionStateUI {
     /// stale server-side freeze handles. Called on stop (so a stopped session
     /// holds no memory for a dead target) and as part of `reset()`.
     pub fn clear_runtime_caches(&mut self) {
+        self.emulations.end();
         self.events.clear();
         self.modules.clear();
         self.clear_breakpoint_bindings();
@@ -882,10 +895,16 @@ impl SessionStateUI {
         u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
     }
 
-    // Create a serializable snapshot of this session state
-    pub fn to_debug_session(&self) -> DebugSessionUI {
+    /// Order snapshots at capture, before their IPC delivery can race another
+    /// thread publishing Stop, a step, or the next physical pause.
+    pub fn to_debug_session(&mut self) -> DebugSessionUI {
+        self.snapshot_revision += 1;
         DebugSessionUI {
             id: self.id.clone(),
+            snapshot_revision: self.snapshot_revision,
+            run_id: self.activity.id(),
+            pause_id: self.emulations.id,
+            emulation_stopped: self.emulations.stopped,
             name: self.name.clone(),
             server_url: self.server_url.clone(),
             launch_command: self.launch_command.clone(),

@@ -33,10 +33,10 @@ pub enum UICommand {
     Dereference{ address: u64, count: usize },
     DereferenceBatch{ addresses: Vec<u64> },
     Emulate {
+        probe: crate::commands::EmulationProbe,
         max_instructions: usize,
         mode: joybug_core::protocol_io::EmulationMode,
         exit_condition: Option<joybug_core::protocol_io::TraceExitCondition>,
-        request_id: Option<String>,
         memory_reads: Vec<(u64, usize)>,
     },
     SetRegister { register_name: String, value: u64 },
@@ -64,7 +64,6 @@ pub enum UICommand {
     ResolveAddressToLine { address: u64 },
     GetSourceFileLineMap { module_base: u64, file_path: String, start_line: Option<u32>, end_line: Option<u32> },
     ListSourceFiles { module_base: u64 },
-    SearchMemory { pattern: Vec<u8>, max_results: usize },
     AssemblePatch { address: u64, assembly_text: String, arch: joybug_core::interfaces::Architecture, nop_pad: bool },
     UndoPatch { patch_id: String },
     UndoPatches { patch_ids: Vec<String> },
@@ -99,7 +98,7 @@ pub enum UICommand {
     ToggleBookmarkLock { id: String, locked: bool },
     RefreshBookmarks,
     /// Write a minidump of the paused target to `path`.
-    WriteMinidump { path: String, kind: MinidumpKind },
+    WriteMinidump { path: String, kind: MinidumpKind, run: crate::activity::ActivityRun },
 }
 
 /// A command on its way to the session thread, stamped when it was sent so
@@ -266,19 +265,21 @@ pub struct DereferenceError {
     pub error: String,
 }
 
-/// Event payload for successful memory search
-#[derive(serde::Serialize)]
-pub struct MemorySearchResult {
-    pub session_id: String,
-    pub addresses: Vec<String>,
-    pub capped: bool,
+/// Captured at scan admission; an event never takes its identity from mutable
+/// session state after waiting for a reply.
+#[derive(serde::Serialize, Clone, Copy)]
+pub struct ScanScope<'a> {
+    pub session_id: &'a str,
+    pub run_id: u64,
 }
 
-/// Event payload for memory search error
+/// Event payload for successful memory search
 #[derive(serde::Serialize)]
-pub struct MemorySearchError {
-    pub session_id: String,
-    pub error: String,
+pub struct MemorySearchResult<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
+    pub addresses: Vec<String>,
+    pub capped: bool,
 }
 
 // Types that were in commands.rs but are produced by session's process_* functions
@@ -347,6 +348,7 @@ pub struct ImagePatchEntry {
 #[derive(serde::Serialize)]
 pub struct ImagePatchesResult {
     pub session_id: String,
+    pub run_id: u64,
     pub patches: Vec<ImagePatchEntry>,
     /// True when scanning stopped early because the entry cap was hit.
     pub capped: bool,
@@ -423,16 +425,18 @@ pub struct MemorySnapshotEntry {
 }
 
 #[derive(serde::Serialize)]
-pub struct ScanMatchResult {
-    pub session_id: String,
+pub struct ScanMatchResult<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
     pub scan_id: u64,
     pub match_count: u64,
     pub scan_time_us: u64,
 }
 
 #[derive(serde::Serialize)]
-pub struct ScanResultsPayload {
-    pub session_id: String,
+pub struct ScanResultsPayload<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
     pub scan_id: u64,
     pub addresses: Vec<String>,
     pub values: Vec<ScanValueEntry>,
@@ -446,15 +450,17 @@ pub struct ScanValueEntry {
 }
 
 #[derive(serde::Serialize)]
-pub struct ScanError {
-    pub session_id: String,
+pub struct ScanError<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
     pub error: String,
 }
 
 /// Event payload for a started pointer scan.
 #[derive(serde::Serialize)]
-pub struct PointerScanStartResult {
-    pub session_id: String,
+pub struct PointerScanStartResult<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
     pub results_path: String,
     pub match_count: u64,
     pub scan_time_us: u64,
@@ -475,8 +481,9 @@ pub struct PointerPathEntry {
 
 /// Event payload for a page of pointer scan results.
 #[derive(serde::Serialize)]
-pub struct PointerScanResultsPayload {
-    pub session_id: String,
+pub struct PointerScanResultsPayload<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
     pub results_path: String,
     pub paths: Vec<PointerPathEntry>,
     pub total_count: u64,
@@ -484,8 +491,9 @@ pub struct PointerScanResultsPayload {
 
 /// Event payload for a started string scan.
 #[derive(serde::Serialize)]
-pub struct StringScanStartResult {
-    pub session_id: String,
+pub struct StringScanStartResult<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
     pub results_path: String,
     pub match_count: u64,
     pub scan_time_us: u64,
@@ -506,8 +514,9 @@ pub struct StringEntry {
 
 /// Event payload for a page of string scan results.
 #[derive(serde::Serialize)]
-pub struct StringScanResultsPayload {
-    pub session_id: String,
+pub struct StringScanResultsPayload<'a> {
+    #[serde(flatten)]
+    pub scope: ScanScope<'a>,
     pub results_path: String,
     pub strings: Vec<StringEntry>,
     pub total_count: u64,

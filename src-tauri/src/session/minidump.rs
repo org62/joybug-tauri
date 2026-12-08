@@ -32,6 +32,7 @@ pub(super) fn process_write_minidump(
     pid: u32,
     path: String,
     kind: MinidumpKind,
+    run: crate::activity::ActivityRun,
 ) {
     let (session_id, guest) = {
         let state = session.state.lock().unwrap();
@@ -53,7 +54,11 @@ pub(super) fn process_write_minidump(
         crate::ui_logger::log_info(handle, &format!("Writing {} to {}…", label, path), Some(session_id.clone()));
     }
 
-    let result = match session.write_minidump(pid, &path, kind) {
+    let written = {
+        let _activity = run.begin(crate::activity::ActivityKind::Dump);
+        session.write_minidump(pid, &path, kind)
+    };
+    let result = match written {
         Ok(size) => {
             let message = format!("{} written: {} ({})", noun, path, format_bytes(size));
             info!("{}", message);

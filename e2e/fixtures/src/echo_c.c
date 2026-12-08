@@ -5,6 +5,7 @@
 // target instead — `echo_c!main`, DWARF lines, libc/ld.so loaded by the time
 // the initial breakpoint (the entry point) is reached.
 #include "portable.h"
+#include <string.h>
 #ifdef _WIN32
 #include <intrin.h>
 #endif
@@ -30,8 +31,17 @@ NOINLINE void e2e_text_padding(void)
 #endif
 }
 
+/* A breakpoint at this function enters code with no calls or syscalls. The
+ * real process never has to run the loop; the tests step it under the debugger. */
+static volatile unsigned emulation_counter;
+NOINLINE void emulation_loop(void)
+{
+    while (emulation_counter != 1) emulation_counter += 2;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--emulation-loop") == 0) emulation_loop();
     for (int i = 1; i < argc; i++)
         printf("%s%s", i > 1 ? " " : "", argv[i]);
     printf("\n");

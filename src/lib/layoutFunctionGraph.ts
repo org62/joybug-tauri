@@ -34,6 +34,9 @@ export interface GraphScene {
   height: number;
 }
 
+/** Live views lease activity from the process that owns the decoded graph. */
+export type BeginLayoutActivity = () => Promise<{ close(): Promise<void> }>;
+
 export interface LayoutWorker {
   layout: (input: ElkNode) => Promise<ElkNode>;
   readonly closed: boolean;
@@ -77,6 +80,7 @@ export async function createLayoutWorker(): Promise<LayoutWorker> {
 export async function layoutGraph(
   worker: LayoutWorker, graph: FunctionGraph, rows: Map<string, GraphRowLocation>,
   format: AddressFormatter, viewport: HTMLElement, stillWanted: () => boolean,
+  beginLayout?: BeginLayoutActivity,
 ): Promise<GraphScene | null> {
   const style = getComputedStyle(viewport);
   const font = `${style.fontSize} ${style.fontFamily}`;
@@ -130,7 +134,15 @@ export async function layoutGraph(
       };
     }),
   };
-  const result = await worker.layout(diagram);
+  const activity = beginLayout && await beginLayout();
+  let result: ElkNode;
+  try {
+    // The session or the visible function may have changed during IPC.
+    if (!stillWanted()) return null;
+    result = await worker.layout(diagram);
+  } finally {
+    if (activity) await activity.close();
+  }
   if (!result.width || !result.height) throw new Error("Graph layout has no extent");
   for (const { id, x, y } of result.children ?? []) {
     const node = blocks.get(id)!;

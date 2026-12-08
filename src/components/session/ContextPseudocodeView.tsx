@@ -9,12 +9,13 @@ import { perfInvoke } from "@/lib/perf";
 export const ContextPseudocodeView = () => {
   const { session, graphScope, isPaused, canUseMemoryOps, modules, symbolStatuses, breakpointState, patchState, onNavigateToDisassembly } = useSessionContext();
   const sessionId = session?.id;
+  const runId = session?.run_id;
   const address = session?.current_event?.address;
 
   const decompile = useMemo<DecompileFn | null>(() => {
     if (!sessionId) return null;
-    return (target, client, guestScope) => perfInvoke<DecompileOutcome>("decompile", "decompile_function", { sessionId, address: target, client, guestScope }, sessionId);
-  }, [sessionId]);
+    return (target, client, guestScope) => perfInvoke<DecompileOutcome>("decompile", "decompile_function", { sessionId, runId, address: target, client, guestScope }, sessionId);
+  }, [sessionId, runId]);
 
   // The view follows the PC only while the target stands still on it.
   const pcAddress = isPaused && address != null ? BigInt(address) : null;

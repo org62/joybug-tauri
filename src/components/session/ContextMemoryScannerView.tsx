@@ -1,3 +1,4 @@
+import { useLayoutEffect } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
 import { isTargetLive } from '@/lib/sessionHelpers';
 import { cn, CHANGED_VALUE_CLASS } from '@/lib/utils';
@@ -47,12 +48,14 @@ export const ContextMemoryScannerView = () => {
   // scan values must be polled; Paused is static and refreshes only after a step.
   const isLive = isTargetLive(sessionData.displayStatus);
   const sessionId = sessionData?.session?.id;
+  const runId = sessionData.session?.run_id;
   const onNavigateToDisassembly = sessionData.onNavigateToDisassembly;
   const onNavigateToMemory = sessionData.onNavigateToMemory;
   const { addBookmark } = sessionData.bookmarkState;
 
-  const scanner = useMemoryScanner(sessionId, canUse, isLive, sessionData.processId);
+  const scanner = useMemoryScanner(sessionId, runId, canUse, isLive);
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<{ address: string }>();
+  useLayoutEffect(closeContextMenu, [sessionId, runId, canUse, closeContextMenu]);
 
   const compareTypes = scanner.isFirstScan ? FIRST_SCAN_COMPARE_TYPES : NEXT_SCAN_COMPARE_TYPES;
   const showValue = needsValue(scanner.compareType);

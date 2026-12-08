@@ -100,8 +100,16 @@ fn dedup_commands(commands: Vec<UICommand>) -> Vec<UICommand> {
     }
 
     let mut result = Vec::with_capacity(commands.len());
-    for (i, cmd) in commands.into_iter().enumerate() {
-        if !keep[i] {
+    // Reuse the consumed queue slots to defer probes behind a resume. A
+    // successful resume drops them; if stepping fails and we remain at the
+    // same pause, they still run and deliver their terminal events.
+    let has_resume = commands.iter().any(UICommand::is_resume);
+    let mut commands = std::collections::VecDeque::from(commands);
+    for keep in keep {
+        let cmd = commands.pop_front().unwrap();
+        if !keep { continue; }
+        if has_resume && matches!(cmd, UICommand::Emulate { .. }) {
+            commands.push_back(cmd);
             continue;
         }
         // Replace the surviving DereferenceBatch with merged addresses if we merged
@@ -114,14 +122,7 @@ fn dedup_commands(commands: Vec<UICommand>) -> Vec<UICommand> {
         result.push(cmd);
     }
 
-    // A resume in the batch means the user stepped/continued: any quick
-    // Emulate queued for the CURRENT PC is now stale (the frontend re-fires
-    // it at the next pause) and a full-trace run is slow — processing it
-    // ahead of the resume is exactly the "step takes a second" lag. Drop it
-    // so the resume happens immediately.
-    if result.iter().any(UICommand::is_resume) {
-        result.retain(|c| !matches!(c, UICommand::Emulate { .. }));
-    }
+    result.extend(commands);
 
     result
 }
@@ -188,7 +189,7 @@ pub(crate) fn handle_ui_commands(
             // it returns immediately and `runner.rs` clears the cache when the
             // next debug event arrives, before any reader can run.
             let mutates_target = command.mutates_target();
-            let result = process_command(command, session, app_handle_clone, event);
+            let result = process_command(command, session, app_handle_clone, event)?;
             if mutates_target {
                 invalidate_callstack_cache(session);
             }
@@ -196,6 +197,7 @@ pub(crate) fn handle_ui_commands(
             match result {
                 CommandResult::Continue => {}
                 CommandResult::ResumeExecution => {
+                    session.state.lock().unwrap().emulations.end();
                     super::module_breakpoints::reconcile_adds_before_resume(session, app_handle_clone, event.pid());
                     // A worker that observed Paused may be finishing a deferred
                     // auto one-shot; serialize physical continuation after it.
@@ -282,15 +284,15 @@ fn process_command(
     session: &mut DebugSession,
     app_handle_clone: &Option<AppHandle>,
     event: &joybug_core::protocol_io::DebugEvent,
-) -> CommandResult {
-    match command {
+) -> Result<CommandResult> {
+    Ok(match command {
         UICommand::Go | UICommand::GoPassException => {
             let pass = matches!(command, UICommand::GoPassException);
             if event.can_pass_exception() {
                 session.set_exception_resume(pass);
             } else if pass {
                 report_step_error(session, app_handle_clone, "No guest exception to pass at this stop");
-                return CommandResult::Continue;
+                return Ok(CommandResult::Continue);
             }
             debug!(pass_exception = pass, "Continuing execution");
             if let Some(handle) = app_handle_clone.as_ref() {
@@ -318,7 +320,7 @@ fn process_command(
                 let msg = format!("Step in failed: {}", e);
                 report_step_error(session, app_handle_clone, &msg);
                 debug!("StepIn failed; staying paused and awaiting next command");
-                return CommandResult::Continue;
+                return Ok(CommandResult::Continue);
             }
 
             if let Some(handle) = app_handle_clone.as_ref() {
@@ -345,7 +347,7 @@ fn process_command(
                 let msg = format!("Step over failed: {}", e);
                 report_step_error(session, app_handle_clone, &msg);
                 debug!("StepOver failed; staying paused and awaiting next command");
-                return CommandResult::Continue;
+                return Ok(CommandResult::Continue);
             }
 
             if let Some(handle) = app_handle_clone.as_ref() {
@@ -372,7 +374,7 @@ fn process_command(
                 let msg = format!("Step out failed: {}", e);
                 report_step_error(session, app_handle_clone, &msg);
                 debug!("StepOut failed; staying paused and awaiting next command");
-                return CommandResult::Continue;
+                return Ok(CommandResult::Continue);
             }
 
             if let Some(handle) = app_handle_clone.as_ref() {
@@ -413,7 +415,7 @@ fn process_command(
                 let msg = format!("{} failed: {}", label, e);
                 report_step_error(session, app_handle_clone, &msg);
                 debug!("{} failed; staying paused and awaiting next command", label);
-                return CommandResult::Continue;
+                return Ok(CommandResult::Continue);
             }
 
             if let Some(handle) = app_handle_clone.as_ref() {
@@ -481,8 +483,8 @@ fn process_command(
             process_dereference_batch(session, app_handle_clone, event.pid(), addresses);
             CommandResult::Continue
         }
-        UICommand::Emulate { max_instructions, mode, ref exit_condition, ref request_id, ref memory_reads } => {
-            process_emulation_request(session, app_handle_clone, event, max_instructions, mode, exit_condition.clone(), request_id.clone(), memory_reads.clone());
+        UICommand::Emulate { probe, max_instructions, mode, exit_condition, memory_reads } => {
+            process_emulation_request(session, app_handle_clone, event, probe, max_instructions, mode, exit_condition, memory_reads)?;
             CommandResult::Continue
         }
         UICommand::SetRegister { ref register_name, value } => {
@@ -559,10 +561,6 @@ fn process_command(
             process_module_extra_info_request(session, app_handle_clone, event.pid(), module_base);
             CommandResult::Continue
         }
-        UICommand::SearchMemory { pattern, max_results } => {
-            process_memory_search(session, app_handle_clone, event.pid(), pattern, max_results);
-            CommandResult::Continue
-        }
         UICommand::AssemblePatch { address, ref assembly_text, arch, nop_pad } => {
             process_assemble_patch(session, app_handle_clone, event, address, assembly_text.clone(), arch, nop_pad);
             CommandResult::Continue
@@ -619,8 +617,8 @@ fn process_command(
             process_refresh_bookmarks(session, app_handle_clone, event.pid());
             CommandResult::Continue
         }
-        UICommand::WriteMinidump { path, kind } => {
-            process_write_minidump(session, app_handle_clone, event.pid(), path, kind);
+        UICommand::WriteMinidump { path, kind, run } => {
+            process_write_minidump(session, app_handle_clone, event.pid(), path, kind, run);
             CommandResult::Continue
         }
         UICommand::Detach => {
@@ -645,7 +643,7 @@ fn process_command(
                         crate::ui_logger::log_error(handle, &msg, Some(session_id.clone()));
                         crate::ui_logger::toast_error(handle, &msg);
                     }
-                    return CommandResult::Continue;
+                    return Ok(CommandResult::Continue);
                 }
             }
             let mut state = session.state.lock().unwrap();
@@ -663,5 +661,5 @@ fn process_command(
             state.status = SessionStatusUI::Stopped;
             CommandResult::StopSession
         }
-    }
+    })
 }

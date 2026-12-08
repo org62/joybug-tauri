@@ -11,6 +11,7 @@ export function ContextImagePatchesView() {
   const isPaused = sessionData.isPaused;
   const { patches, capped, scanning, scanned, scanError, scan } = useImagePatches(
     sessionData.session?.id,
+    sessionData.session?.run_id,
     sessionData.canUseMemoryOps,
     isPaused,
     !!sessionData.session?.linux_guest,

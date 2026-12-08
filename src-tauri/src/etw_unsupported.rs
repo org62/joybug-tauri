@@ -40,6 +40,7 @@ pub fn start_standalone_etw(
     _etw: EtwConfig,
     _session_state: Arc<Mutex<SessionStateUI>>,
     _app_handle: tauri::AppHandle,
+    _desktop: crate::commands::DesktopOwner,
 ) -> Result<(), String> {
     Err(MESSAGE.to_string())
 }
