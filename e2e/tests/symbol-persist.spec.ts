@@ -2,7 +2,7 @@ import { writeFileSync, copyFileSync, readFileSync } from "fs";
 import { IS_WINDOWS, dataDir } from "../helpers/launch-commands";
 import path from "path";
 import { test, expect } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, fixtureExe, invoke, moduleBase } from "../helpers/session-helpers";
+import { createAndStartSession, cleanupSession, fixtureExe, goToWindow, invoke, moduleBase } from "../helpers/session-helpers";
 import {
   waitForPaused,
   configureMinimalStopSettings,
@@ -49,6 +49,52 @@ test.describe("Manual PDB persistence", () => {
     // Isolate from other runs / prior state.
     try { writeFileSync(OVERRIDES_FILE, "{}", "utf-8"); } catch { /* dir may not exist yet */ }
     copyFileSync(PDB_SRC, PDB_COPY);
+  });
+
+  test("Modules logs PDB errors and requires confirmation before overriding a mismatch", async ({ tauriPage: page }) => {
+    test.skip(!IS_WINDOWS, "PE/PDB validation");
+    await configureMinimalStopSettings(page);
+    const sessionId = await createAndStartSession(page, "Manual symbols", `${fixtureExe("hello_c")} manual-symbols`);
+    try {
+      await waitForPaused(page, sessionId);
+      await goToWindow(page, "Modules");
+      await page.getByPlaceholder("Filter modules (name, path, address)…").fill(MODULE_FILE);
+      await page.getByRole("heading", { name: MODULE_FILE }).click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Load PDB from file…" }).click();
+      const dialog = page.getByRole("dialog");
+      const input = dialog.getByLabel("PDB path");
+      const load = dialog.getByRole("button", { name: "Load", exact: true });
+      const confirm = dialog.getByRole("button", { name: "Load anyway" });
+      // A real file, but not a PDB. Neither mode can bypass parsing.
+      const invalid = path.join(DATA_DIR, "Session Notes.pdb");
+      writeFileSync(invalid, "Not a PDB");
+      await input.fill(invalid);
+      await load.click();
+      await expect(dialog.getByRole("alert")).toContainText("PDB parsing failed");
+      await expect(async () => {
+        const logs: { level: string; session_id: string; message: string }[] = await invoke(page, "get_logs");
+        expect(logs.some(entry => entry.session_id === sessionId && entry.level === "ERROR"
+          && entry.message.includes(MODULE_FILE) && entry.message.includes(invalid)
+          && entry.message.includes("PDB parsing failed"))).toBe(true);
+      }).toPass({ intervals: [50, 100] });
+      await dialog.getByRole("button", { name: "Force load…" }).click();
+      await confirm.click();
+      await expect(dialog.getByRole("alert")).toContainText("PDB parsing failed");
+
+      const wrong = fixtureExe("echo_c").replace(/\.exe$/i, ".pdb");
+      await input.fill(wrong);
+      await load.click();
+      await expect(dialog).toContainText("GUID/age mismatch");
+      const current = (await getStatuses(page, sessionId)).find(s => s.module_path.endsWith(MODULE_FILE));
+      expect(current).toBeTruthy();
+      expect(current!.pdb_path).not.toBe(wrong);
+      await confirm.click();
+      await expect(dialog).toBeHidden();
+      await waitForHelloCPdb(page, sessionId, "echo_c.pdb");
+    } finally {
+      await cleanupSession(page, sessionId);
+      await restoreDefaultSettings(page);
+    }
   });
 
   test("a manually-loaded PDB persists and is auto-applied to a fresh session on the same target", async ({

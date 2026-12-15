@@ -1,23 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
 import { toast } from 'sonner';
-import { useSessionContext, Module, ModuleSymbolStatus, PdbLoadResult, isPdbMissing, hasUsableSymbols } from '@/contexts/SessionContext';
+import { LoadSymbolsDialog } from '@/components/LoadSymbolsDialog';
+import { useSessionContext, Module, ModuleSymbolStatus, isPdbMissing, hasUsableSymbols } from '@/contexts/SessionContext';
+import { logWarning, toastSuccess } from '@/lib/logger';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { DockPanel, PanelToolbar } from '@/components/ui/panel';
 import { VirtualizedList } from '@/components/ui/virtualized-list';
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { useContextMenu } from '@/hooks/useContextMenu';
-import { moduleBasename, isProcessAvailable, isPausedSession } from '@/lib/sessionHelpers';
+import { moduleBasename, isProcessAvailable, isPausedSession, reportSessionError } from '@/lib/sessionHelpers';
 import { parseAddress } from '@/lib/hexUtils';
 import { imageTerms } from '@/lib/imageTerms';
 import { useTargetPlatform } from '@/contexts/SessionTarget';
@@ -66,12 +59,6 @@ interface ContextModulesViewProps {
 // of truncated text), so a fixed height avoids per-row getBoundingClientRect measurement.
 const MODULE_ROW_HEIGHT = 44;
 
-interface PdbMismatchPrompt {
-  module: Module;
-  pdbPath: string;
-  mismatch: NonNullable<PdbLoadResult['mismatch']>;
-}
-
 function SymbolStatusBadge({ status }: { status: ModuleSymbolStatus | undefined }) {
   const terms = imageTerms(useTargetPlatform().os);
   if (!status) return null;
@@ -114,14 +101,11 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
   const target = useTargetPlatform();
   const terms = imageTerms(target.os);
   const sessionData = useSessionContext();
-  const [guestFile, setGuestFile] = useState<Module | null>(null);
-  const canChangeSymbols = !target.managed || isPausedSession(sessionData.session?.status);
+  const [loadTarget, setLoadTarget] = useState<{ module: Module; scope: string } | null>(null);
+  const { graphScope, session } = sessionData;
+  const canChangeSymbols = !!graphScope && (!target.managed || isPausedSession(session?.status));
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<Module>();
-  const [mismatchPrompt, setMismatchPrompt] = useState<PdbMismatchPrompt | null>(null);
   const [filter, setFilter] = useState('');
-  useEffect(() => {
-    if (!canChangeSymbols) setGuestFile(null);
-  }, [canChangeSymbols]);
 
   // Load modules when component mounts or session changes
   useEffect(() => {
@@ -157,39 +141,34 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
   );
 
   const menuStatus = contextMenu ? statusByBase.get(contextMenu.data.base_address) : undefined;
-  const canChangeMenuModule = canChangeSymbols && (!target.managed ||
-    (!!contextMenu?.data.guest_scope && modules.some(m => m.guest_scope === contextMenu.data.guest_scope)));
+  const isCurrentModule = (module: Module) => modules.some(m => target.managed
+    ? !!module.guest_scope && m.guest_scope === module.guest_scope
+    : m.base_address === module.base_address && m.path === module.path);
+  const canChangeMenuModule = canChangeSymbols && !!contextMenu && isCurrentModule(contextMenu.data);
+  const selected = loadTarget && canChangeSymbols && graphScope === loadTarget.scope && isCurrentModule(loadTarget.module)
+    ? loadTarget.module : null;
+  useEffect(() => {
+    if (loadTarget && !selected) setLoadTarget(null);
+  }, [loadTarget, selected]);
 
-  const loadPdbForModule = async (module: Module, pdbPath: string, force: boolean) => {
-    try {
-      const result = await sessionData.loadModulePdb(module.base_address, pdbPath, force, module.guest_scope);
-      if (result.loaded) {
-        toast.success(`Loaded ${result.symbol_count ?? 0} symbols for ${moduleBasename(module.name)}`);
-      } else if (result.mismatch && target.managed) {
-        toast.error("The guest debug file does not match this module’s build ID.");
-      } else if (result.mismatch) {
-        setMismatchPrompt({ module, pdbPath, mismatch: result.mismatch });
-      }
-    } catch (error) {
-      toast.error(`Failed to load ${terms.debugFile}: ${error}`);
+  const loadSymbols = async (module: Module, path: string, force: boolean) => {
+    const name = moduleBasename(module.name);
+    const result = await sessionData.loadModulePdb(module.base_address, path, force, module.guest_scope);
+    if (result.loaded) {
+      void toastSuccess(`Loaded ${result.symbol_count ?? 0} symbols for ${name}${force ? ' (forced)' : ''}`, session?.id);
+    } else if (result.mismatch) {
+      const m = result.mismatch;
+      const reason = terms.format === 'PE'
+        ? `GUID/age mismatch: module ${m.pe_guid} age ${m.pe_age}, PDB ${m.pdb_guid} age ${m.pdb_age}.`
+        : `Build ID mismatch: module ${m.pe_guid}, debug file ${m.pdb_guid}.`;
+      if (target.managed) throw new Error(reason);
+      void logWarning(`Cannot load ${path} for ${name}: ${reason}`, session?.id);
+      return reason;
     }
   };
 
-  const handleLoadPdbFromFile = async (module: Module) => {
-    if (target.managed) {
-      if (canChangeMenuModule) setGuestFile(module);
-      return;
-    }
-    const selected = await open({
-      multiple: false,
-      directory: false,
-      filters: [
-        terms.debugFileFilter,
-        { name: 'All Files', extensions: ['*'] },
-      ],
-    });
-    if (typeof selected !== 'string') return;
-    await loadPdbForModule(module, selected, false);
+  const reportLoadError = (error: unknown) => {
+    if (selected) reportSessionError(`load symbols for ${moduleBasename(selected.name)}`, error, session?.id);
   };
 
   const handleRetrySymbols = async (module: Module) => {
@@ -197,7 +176,7 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
       await sessionData.retryModuleSymbols(module.base_address, module.guest_scope);
       toast.success(`Retrying symbol download for ${moduleBasename(module.name)}`);
     } catch (error) {
-      toast.error(`Failed to retry symbol download: ${error}`);
+      reportSessionError('retry symbol download', error, session?.id);
     }
   };
 
@@ -209,7 +188,7 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
       await Promise.all(failedStatuses.map(s => sessionData.retryModuleSymbols(s.base_address, scopes.get(s.base_address))));
       toast.success(`Retrying symbol download for ${failedStatuses.length} module${failedStatuses.length === 1 ? '' : 's'}`);
     } catch (error) {
-      toast.error(`Failed to retry symbol downloads: ${error}`);
+      reportSessionError('retry symbol downloads', error, session?.id);
     }
   };
 
@@ -333,7 +312,7 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
           <ContextMenuItem
             icon={<FileSymlink className="h-3.5 w-3.5" />}
             disabled={!canChangeMenuModule}
-            onClick={() => handleLoadPdbFromFile(contextMenu.data)}
+            onClick={() => graphScope && setLoadTarget({ module: contextMenu.data, scope: graphScope })}
           >
             Load {terms.debugFile} from {target.managed ? "guest file" : "file"}…
           </ContextMenuItem>
@@ -367,48 +346,19 @@ export const ContextModulesView: React.FC<ContextModulesViewProps> = ({ onOpenMo
         </ContextMenu>
       )}
 
-      {guestFile && canChangeSymbols && modules.some(m => m.guest_scope === guestFile.guest_scope) && (
+      {selected && (target.managed ? (
         <GuestPathDialog title="Load guest debug file" action="Load symbols"
           description="Enter the path to a matching debug file inside the guest, not on the desktop."
-          onClose={() => setGuestFile(null)}
-          onSubmit={path => { setGuestFile(null); void loadPdbForModule(guestFile, path, false); }} />
-      )}
-      <Dialog open={mismatchPrompt !== null} onOpenChange={(isOpen) => { if (!isOpen) setMismatchPrompt(null); }}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{terms.debugFile} doesn't match the module</DialogTitle>
-            <DialogDescription>
-              The selected {terms.debugFile} was not built from this exact binary. Symbols may resolve to wrong addresses.
-            </DialogDescription>
-          </DialogHeader>
-          {mismatchPrompt && (
-            <div className="text-sm space-y-1 font-mono">
-              {/* PE: GUID + age; ELF: build-ids (the ages are meaningless). */}
-              <p className="truncate" title={mismatchPrompt.module.name}>
-                Module: {mismatchPrompt.mismatch.pe_guid}{terms.format === 'PE' && ` age ${mismatchPrompt.mismatch.pe_age}`}
-              </p>
-              <p className="truncate" title={mismatchPrompt.pdbPath}>
-                {terms.debugFile}: {mismatchPrompt.mismatch.pdb_guid}{terms.format === 'PE' && ` age ${mismatchPrompt.mismatch.pdb_age}`}
-              </p>
-            </div>
-          )}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setMismatchPrompt(null)}>
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={() => {
-                const prompt = mismatchPrompt;
-                setMismatchPrompt(null);
-                if (prompt) loadPdbForModule(prompt.module, prompt.pdbPath, true);
-              }}
-            >
-              Load anyway
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          onClose={() => setLoadTarget(null)}
+          onSubmit={path => {
+            setLoadTarget(null);
+            void loadSymbols(selected, path, false).catch(reportLoadError);
+          }} />
+      ) : (
+        <LoadSymbolsDialog terms={terms} moduleName={selected.name} allowForce
+          onLoad={(path, force) => loadSymbols(selected, path, force)}
+          onError={reportLoadError} onClose={() => setLoadTarget(current => current === loadTarget ? null : current)} />
+      ))}
     </DockPanel>
   );
 };

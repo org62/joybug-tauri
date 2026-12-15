@@ -1,14 +1,13 @@
-import { useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Download } from "lucide-react";
-import { browsePdbPath } from "@/components/pe/OpenPeDialog";
+import { LoadSymbolsDialog } from "@/components/LoadSymbolsDialog";
+import { imageTerms } from "@/lib/imageTerms";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
   DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { toastError } from "@/lib/logger";
 import { imageWorkspace, type ImageDocument } from "@/lib/peWorkspace";
 import { formatTauriError, moduleBasename } from "@/lib/sessionHelpers";
@@ -40,64 +39,11 @@ export function ImageSymbolsMenu({ active }: { active: ImageDocument | null }) {
         </DropdownMenuContent>
       </DropdownMenu>
       {pdbDocument && imageWorkspace.documents.includes(pdbDocument) && (
-        <LoadPdbDialog document={pdbDocument} onClose={() => setPdbDocument(null)} returnFocus={() => trigger.current?.focus()} />
+        <LoadSymbolsDialog terms={imageTerms("windows")} moduleName={pdbDocument.path}
+          busy={Boolean(pdbDocument.symbolRequest)} onLoad={path => imageWorkspace.loadSymbols(pdbDocument, path.trim())}
+          onClose={() => setPdbDocument(null)} returnFocus={() => trigger.current?.focus()} />
       )}
     </>
-  );
-}
-
-function LoadPdbDialog({ document, onClose, returnFocus }: {
-  document: ImageDocument;
-  onClose: () => void;
-  returnFocus: () => void;
-}) {
-  const id = useId();
-  const [path, setPath] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const busy = Boolean(document.symbolRequest);
-
-  const load = async () => {
-    const selected = path.trim();
-    if (!selected || busy) return;
-    setError(null);
-    try {
-      await imageWorkspace.loadSymbols(document, selected);
-      onClose();
-    } catch (err) {
-      setError(formatTauriError(err));
-    }
-  };
-
-  const browse = async () => {
-    try {
-      const selected = await browsePdbPath();
-      if (selected !== null) setPath(selected);
-    } catch (err) {
-      setError(formatTauriError(err));
-    }
-  };
-
-  return (
-    <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
-      <DialogContent onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus(); }}>
-        <DialogHeader>
-          <DialogTitle>Load PDB from file</DialogTitle>
-          <DialogDescription className="break-all">Load symbols for {moduleBasename(document.path)}.</DialogDescription>
-        </DialogHeader>
-        <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void load(); }}>
-          <Label htmlFor={id}>PDB path</Label>
-          <div className="flex gap-2">
-            <Input id={id} className="min-w-0 flex-1 font-mono" value={path} disabled={busy} onChange={(e) => setPath(e.target.value)} />
-            <Button variant="outline" type="button" disabled={busy} onClick={browse}>Browse…</Button>
-          </div>
-          {error && <p className="break-words text-sm text-destructive" role="alert">{error}</p>}
-          <DialogFooter>
-            <Button variant="outline" type="button" disabled={busy} onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy || !path.trim()}>Load</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
   );
 }
 

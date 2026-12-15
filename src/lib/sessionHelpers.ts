@@ -119,7 +119,11 @@ export function isBenignSessionError(message: string): boolean {
  */
 export function reportSessionError(label: string, err: unknown, sessionId?: string): void {
   const message = formatTauriError(err);
-  if (isBenignSessionError(message)) return;
+  // Only session-state rejections can be benign. Other Tauri variants
+  // include user text (e.g. a PDB named "Session Notes.pdb").
+  if (typeof err === 'object' && err !== null && !('message' in err)) {
+    if ('SessionNotFound' in err || ('InvalidSessionState' in err && isBenignSessionError(message))) return;
+  } else if (isBenignSessionError(message)) return;
   void toastError(`Failed to ${label}: ${message}`, sessionId);
 }
 

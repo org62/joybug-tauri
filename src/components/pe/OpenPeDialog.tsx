@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen } from "lucide-react";
+import { browseDebugFile } from "@/components/LoadSymbolsDialog";
+import { imageTerms } from "@/lib/imageTerms";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,14 +16,6 @@ interface OpenPeDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Called with the chosen file, optional load base (hex), and optional PDB path. */
   onConfirm: (path: string, base: string | null, pdbPath: string | null) => void;
-}
-
-export async function browsePdbPath(): Promise<string | null> {
-  const path = await openFileDialog({
-    multiple: false, directory: false,
-    filters: [{ name: "PDB", extensions: ["pdb"] }],
-  });
-  return typeof path === "string" ? path : null;
 }
 
 /**
@@ -46,7 +40,7 @@ export const OpenPeDialog: React.FC<OpenPeDialogProps> = ({ open, onOpenChange, 
     if (typeof sel === "string") setPath(sel);
   };
   const browsePdb = async () => {
-    const selected = await browsePdbPath();
+    const selected = await browseDebugFile(imageTerms("windows"));
     if (selected !== null) setPdb(selected);
   };
 
