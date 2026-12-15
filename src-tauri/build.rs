@@ -20,7 +20,14 @@ fn main() {
 
     build_id();
     linux_guest_payload();
-    tauri_build::build()
+    tauri_build::build();
+
+    // Let the library test harness link Tauri's generated resource.lib too.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-search=native={}", env::var("OUT_DIR").unwrap());
+    }
 }
 
 /// Embed the *verified copy* of the helper, not a reference to the artifact path

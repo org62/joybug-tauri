@@ -2,6 +2,12 @@
 
 use std::path::PathBuf;
 
+// Tauri links its manifest only into binary targets. The lib test executable
+// also imports TaskDialogIndirect, which requires Common Controls v6 at startup.
+#[cfg(all(windows, target_env = "msvc"))]
+#[link(name = "resource", kind = "static")]
+extern "C" {}
+
 /// A scratch directory that removes itself, so tests can work on real files
 /// without a dev-dependency.
 pub(crate) struct TempDir(pub PathBuf);
