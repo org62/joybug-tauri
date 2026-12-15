@@ -32,7 +32,7 @@ import { EmulationQuickView } from "./EmulationQuickView";
 import { QuickEmulationState } from "@/hooks/useQuickEmulation";
 import { Badge } from "./ui/badge";
 import { formatStepValues, type RowTrace } from "@/lib/emulationTrace";
-import { TraceStepDetails } from "./EmulationTraceStep";
+import { TraceStepDetails, TraceValues } from "./EmulationTraceStep";
 import { useHoverPopup } from "@/hooks/useHoverPopup";
 import { HoverPopupPanel } from "@/components/ui/hover-popup";
 import { Virtualizer } from "@tanstack/react-virtual";
@@ -75,9 +75,10 @@ interface AssemblyViewProps {
   registers?: RegisterContext;
   resolveSymbol?: SymbolResolver;
   breakpointAddresses?: Set<string>;
-  /** Quick-emulation state (session hosts only) — enables the footer and
-   * executed-row highlighting. The PE viewer passes nothing. */
+  /** Enables the footer and executed-row highlighting from the current origin. */
   emulation?: QuickEmulationState;
+  /** File hosts restrict trace destinations to bytes in the open image. */
+  canNavigateToTraceAddress?: (va: string) => boolean;
   onToggleBreakpoint?: (address: string) => void;
   onToggleSingleShotBreakpoint?: (address: string) => void;
   onSetHardwareBreakpoint?: (address: string, hwType: string, hwSize: number) => void;
@@ -121,7 +122,7 @@ interface AssemblyViewProps {
   scrollAnchor?: React.MutableRefObject<bigint | null>;
 }
 
-export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad, pcAddress, stopAddress, registers, resolveSymbol, breakpointAddresses, emulation, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStates, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
+export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad, pcAddress, stopAddress, registers, resolveSymbol, breakpointAddresses, emulation, canNavigateToTraceAddress, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStates, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
   const [addressInput, setAddressInput] = useState("");
   // Inline assembly input state
   const [assembleTarget, setAssembleTarget] = useState<{ address: string; defaultText: string } | null>(null);
@@ -341,6 +342,13 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
   // cheap (and the handler identities are stable, so memoized rows stay memoized).
   const tracePopup = useHoverPopup<string>();
   const tracePopupRow = tracePopup.target ? lightning?.byAddress.get(tracePopup.target) ?? null : null;
+  useLayoutEffect(tracePopup.dismiss, [tracePopup.dismiss, lightning]);
+  const traceNavigation = {
+    onNavigateToAddress: handleNavigateToEmulationAddress,
+    onNavigateToMemory: onNavigateToMemory ? handleMemRefClick : undefined,
+    canNavigateToTraceAddress,
+  };
+  const popupNavigation = { ...traceNavigation, dismiss: tracePopup.dismiss };
 
   const handleJumpTargetHover = useCallback((target: string, rowRoute?: JumpRoute) => {
     if (!target.trim()) {
@@ -630,6 +638,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
         const addr = selectedAddress ?? (pcAddress !== null ? `0X${pcAddress.toString(16).toUpperCase()}` : null);
         if (addr && onToggleBreakpoint) onToggleBreakpoint(addr);
       } else if (chord === " " && selectedAddress && onAssemblePatch && !assembleTarget) {
+        if (e.defaultPrevented || (e.target instanceof HTMLElement &&
+          (e.target.isContentEditable || e.target.closest("input, textarea, select, button, [role=button]")))) return;
         e.preventDefault();
         const inst = instructions.find(i => i.address.toUpperCase() === selectedAddress);
         const defaultText = inst ? `${inst.mnemonic} ${inst.op_str}`.trim() : "";
@@ -935,7 +945,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
                 onMouseEnter={handleRowMouseEnter}
                 onJumpTargetClick={handleJumpTargetClick}
                 onJumpTargetHover={handleJumpTargetHover}
-                onMemRefClick={onNavigateToMemory ? handleMemRefClick : undefined}
+                onMemRefClick={onNavigateToMemory && inst.mem_ref && canNavigateToTraceAddress?.(inst.mem_ref) !== false
+                  ? handleMemRefClick : undefined}
                 onContextMenu={handleRowContextMenu}
                 onTraceHover={tracePopup.show}
                 onTraceMove={tracePopup.move}
@@ -968,8 +979,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
         </PanelBody>
       )}
 
-      {/* Quick Emulation footer — session hosts pass `emulation`; the PE viewer doesn't */}
-      {emulation && <EmulationQuickView emulation={emulation} onNavigateToAddress={handleNavigateToEmulationAddress} />}
+      {emulation && <EmulationQuickView emulation={emulation} {...traceNavigation} />}
 
       {/* Lightning-trace hover popup (beside the cursor, interactive) */}
       {tracePopupRow && (
@@ -982,31 +992,21 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
           className="max-w-lg"
           {...tracePopup.popupProps}
         >
-          {/* The row itself, untruncated: operands and values are clipped in the listing. */}
-          <div className="mb-1 pb-1 border-b border-border/50">
-            <div className="text-muted-foreground">
-              {tracePopupRow.last.address.toLowerCase()}
-              {tracePopupRow.last.symbol && <span className="ml-2">{tracePopupRow.last.symbol}</span>}
-            </div>
-            <div className="whitespace-pre-wrap">
-              {tracePopupRow.last.mnemonic} {tracePopupRow.last.opStr}
-            </div>
-            {tracePopupRow.last.changes && (
-              <div className="text-syn-accent whitespace-pre-wrap">{tracePopupRow.last.changes}</div>
+          <TraceStepDetails step={tracePopupRow.last} navigation={popupNavigation}>
+            {tracePopupRow.count > 1 && (
+              <div className="mb-1">
+                <div className="font-medium mb-0.5">Executed ×{tracePopupRow.count}</div>
+                <pre className="text-[10px] text-muted-foreground whitespace-pre-wrap">
+                  {tracePopupRow.steps.slice(-TRACE_POPUP_MAX_PASSES).map((step, i) => (
+                    <span key={step.index}>
+                      {i > 0 && "\n"}#{step.index}: <TraceValues step={step} navigation={popupNavigation} separator=" | " />
+                    </span>
+                  ))}
+                  {tracePopupRow.count > TRACE_POPUP_MAX_PASSES ? `\n… and ${tracePopupRow.count - TRACE_POPUP_MAX_PASSES} earlier` : ""}
+                </pre>
+              </div>
             )}
-          </div>
-          {tracePopupRow.count > 1 && (
-            <div className="mb-1">
-              <div className="font-medium mb-0.5">Executed ×{tracePopupRow.count}</div>
-              <pre className="text-[10px] text-muted-foreground whitespace-pre-wrap">
-                {tracePopupRow.steps.slice(-TRACE_POPUP_MAX_PASSES).map((st) =>
-                  `#${st.index}: ${formatStepValues(st, " | ")}`
-                ).join("\n")}
-                {tracePopupRow.count > TRACE_POPUP_MAX_PASSES ? `\n… and ${tracePopupRow.count - TRACE_POPUP_MAX_PASSES} earlier` : ""}
-              </pre>
-            </div>
-          )}
-          <TraceStepDetails step={tracePopupRow.last} />
+          </TraceStepDetails>
         </HoverPopupPanel>
       )}
 

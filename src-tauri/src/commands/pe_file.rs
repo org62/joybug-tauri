@@ -75,9 +75,19 @@ pub struct PeFileSummary {
     pub size: usize,
     /// Load base as a hex string (JS bigint-safe).
     pub base: String,
-    pub info: ModuleExtraInfo,
+    info: ImageInfo,
     pub symbols_loaded: bool,
     pub symbol_count: usize,
+}
+
+#[derive(Serialize)]
+struct ImageInfo {
+    #[serde(flatten)]
+    headers: ModuleExtraInfo,
+    /// High ELF link-time addresses lose low bits as JSON numbers. Compute
+    /// these RVAs before IPC, in program header order, for such images.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elf_segment_rvas: Option<Vec<Option<u32>>>,
 }
 
 /// Open a PE file from disk, parse its structures, and hold its bytes in memory.
@@ -105,12 +115,20 @@ fn pe_open_impl(
     let image = StaticFile::open(&path, base, pdb_path.as_deref().map(Path::new))
         .map_err(Error::InvalidParameter)?;
     let status = image.symbol_load().clone();
+    let headers = image.info().clone();
+    let elf_segment_rvas = headers.elf.as_ref().and_then(|elf| {
+        elf.program_headers.iter().any(|ph| ph.p_vaddr >= 1 << 53).then(|| {
+            elf.program_headers.iter().map(|ph| {
+                ph.p_vaddr.checked_sub(elf.min_vaddr).and_then(|rva| u32::try_from(rva).ok())
+            }).collect()
+        })
+    });
     let summary = PeFileSummary {
         path: path.clone(),
         format: image.format(),
         size: image.file_size(),
         base: format!("0x{:X}", image.base()),
-        info: image.info().clone(),
+        info: ImageInfo { headers, elf_segment_rvas },
         symbols_loaded: status.loaded,
         symbol_count: status.count,
     };

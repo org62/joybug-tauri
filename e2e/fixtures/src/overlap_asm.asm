@@ -33,6 +33,10 @@ overlap_fn PROC FRAME
     DB      0Fh, 31h                    ; imm64 byte 0-1: rdtsc
     DB      0C3h                        ; imm64 byte 2:   ret
     DB      90h, 90h, 90h, 90h, 90h     ; imm64 byte 3-7: nop padding
+    ; Traces capture explicit accesses, not the implicit push by call.
+    mov     QWORD PTR [rsp+10h], rax    ; spill into main's shadow space
+    lea     rdx, __imp_ExitProcess
+    mov     rax, QWORD PTR [rdx]        ; backed read without a static operand VA
     pop     rbp
     ret
 overlap_fn ENDP

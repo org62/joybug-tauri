@@ -398,6 +398,10 @@ pub struct EmulationInstructionInfo {
     pub symbol: Option<String>,
     pub mnemonic: String,
     pub op_str: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jump_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_ref: Option<String>,
 }
 
 #[derive(serde::Serialize)]

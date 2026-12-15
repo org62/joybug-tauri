@@ -11,7 +11,7 @@ import {
 } from "@/lib/sessionTabs";
 import { appNavHistory } from "@/lib/navHistory";
 import { useNavHistoryDock } from "@/hooks/useNavHistoryDock";
-import { parseAddress, type ViewMode } from "@/lib/hexUtils";
+import type { ViewMode } from "@/lib/hexUtils";
 import { ArrowLeft, AlertCircle } from "lucide-react";
 import DockingLayout, { DockingLayoutRef } from "@/components/DockingLayout";
 import { DebuggerDockingConfig } from "@/lib/dockingConfigs";
@@ -219,16 +219,17 @@ export default function SessionDocked() {
   // Navigate to memory view at a specific address, reusing an existing tab if open.
   // initialViewMode is used only when creating a new tab (no existing memory tab).
   const navigateToMemoryTab = React.useCallback((address: string, initialViewMode?: ViewMode) => {
-    const activeTabs = dockingRef.current?.getActiveTabs() ?? [];
-    const existingMemoryTab = activeTabs.find(id => id === 'memory' || id.startsWith('memory-'));
+    const dock = dockingRef.current;
+    if (!dock) return;
+    const existingMemoryTab = dock.getActiveTabs().find(id => id === 'memory' || id.startsWith('memory-'));
     if (existingMemoryTab) {
-      dockingRef.current?.showTab(existingMemoryTab);
-      memoryNavigation.request(address);
+      dock.showTab(existingMemoryTab);
     } else {
-      dockingRef.current?.addTypedTab('memory', (tabId) => (
-        <ContextHexView memoryViewId={tabId} initialAddress={parseAddress(address) ?? undefined} initialViewMode={initialViewMode} />
+      dock.addTypedTab('memory', (tabId) => (
+        <ContextHexView memoryViewId={tabId} initialViewMode={initialViewMode} />
       ));
     }
+    memoryNavigation.request({ address, selectLength: 1 });
   }, []);
 
   const handleNavigateToMemory = React.useCallback((address: string) => {

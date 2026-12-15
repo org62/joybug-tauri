@@ -44,7 +44,7 @@ test.describe("PC follow across steps", () => {
       const input = page.locator(`${ASM_PANEL} input`).first();
       await input.fill("overlap_asm!overlap_fn");
       await input.press("Enter");
-      const context = { highlight: "selected", after: address + 0xCn } as const; // past ret
+      const context = { highlight: "selected", after: address + 0x1Bn } as const; // past ret
       await expectAssemblyContext(page, address, context);
       await refreshUnderPointer(page);
       await expectAssemblyContext(page, address, context);

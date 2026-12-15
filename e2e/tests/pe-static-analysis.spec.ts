@@ -1,7 +1,7 @@
 import type { Locator } from "../helpers/test-fixtures";
 import { test, expect } from "../helpers/test-fixtures";
-import { ASM_PANEL, ASM_ROW, PC_ROW, SELECTED_ROW } from "../helpers/selectors";
-import { openPe, leafLink, pick } from "../helpers/pe-helpers";
+import { ASM_PANEL, ASM_ROW, PC_ROW, SELECTED_ROW, hexPanelFor } from "../helpers/selectors";
+import { activeFile, gotoVa, openPe, leafLink, pick } from "../helpers/pe-helpers";
 import { fixtureExe, rowAddress } from "../helpers/session-helpers";
 
 const ROW_TRACE = '[data-testid="asm-row-trace"]';
@@ -131,5 +131,113 @@ test.describe("PE Viewer static analysis", () => {
     await expect(moduleRow).toBeVisible();
     await expect(moduleRow).not.toContainText("...", { timeout: 30_000 });
     await expect(moduleRow).toContainText(/\w+!\w+/);
+  });
+
+  test("offline trace links follow code and file-backed accesses without changing the emulation origin", async ({
+    tauriPage: page,
+  }) => {
+    const file = fixtureExe("overlap_asm");
+    await openPe(page, file);
+    await pick(page, "pe-addr-mode", "VA");
+
+    // Read both coordinates from Structures, independently of the trace decoder.
+    if (!(await page.locator(IMPORT_ROW).first().isVisible())) {
+      await page.getByText("Imports", { exact: false }).first().click();
+    }
+    const slot = page.locator(IMPORT_ROW).filter({ hasText: "ExitProcess" }).locator("button").first();
+    await expect(slot).toBeVisible();
+    const slotVa = BigInt(await slot.innerText());
+    await pick(page, "pe-addr-mode", "File offset");
+    const slotOffset = BigInt(await slot.innerText());
+    expect(slotOffset).not.toBe(slotVa);
+
+    const disassembly = page.getByText("Disassembly", { exact: true }).first();
+    await disassembly.click();
+    await gotoVa(page, "overlap_asm!main");
+    const selected = page.locator(SELECTED_ROW);
+    await expect(selected).toContainText(/sub\s*rsp/i);
+    const origin = BigInt((await selected.getAttribute("data-address"))!);
+    // The sub is four bytes. Use the listing's decoded destination since an
+    // incremental build can route the direct call through a linker thunk.
+    const callPc = origin + 4n;
+    const call = page.locator(`${ASM_ROW}[data-address="${rowAddress(callPc)}"]`);
+    const target = call.locator('[title^="Jump to "]');
+    await expect(target).toBeVisible();
+    const callee = BigInt((await target.getAttribute("title"))!.slice("Jump to ".length));
+    expect(callee).not.toBe(callPc);
+
+    await selected.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Emulate from Here" }).click();
+    const panel = page.locator(ASM_PANEL);
+    const instructions = panel.getByTestId("emu-toggle-instructions");
+    await expect(instructions).toBeVisible();
+    if ((await instructions.getAttribute("aria-pressed")) !== "true") await instructions.click();
+    const filter = panel.getByPlaceholder("Filter trace");
+    const rows = panel.getByTestId("emulation-trace-row");
+    const asm = ":scope > :nth-child(3)";
+    const values = ":scope > :nth-child(4)";
+
+    // overlap_fn loads the literal, then stores it in main's shadow space.
+    // Neither the literal nor the private stack address or bytes are links.
+    await filter.fill("movabs");
+    const immediate = rows.first().locator(asm);
+    await expect(immediate).toContainText(/movabs\s+rax,/i, { timeout: 15_000 });
+    await expect(immediate.locator("button")).toHaveCount(0);
+    await filter.fill("W 0x");
+    const store = rows.filter({ hasText: /0f31c39090909090/i });
+    await expect(store.locator(asm)).toContainText(/mov.*\[rsp/i);
+    await expect(store.locator(values)).toContainText(/W 0x[0-9a-f]+ \[0f31c39090909090\]/i);
+    await expect(store.locator(`${values} button`)).toHaveCount(0);
+
+    await filter.fill("call");
+    await expect(rows).toHaveCount(2);
+    const direct = rows.first().locator(`${asm} button`);
+    await expect(direct).toHaveAttribute("title", new RegExp(`^Jump to 0x0*${callee.toString(16)}$`, "i"));
+    await direct.click();
+    await expect(selected).toHaveAttribute("data-address", rowAddress(callee));
+
+    // Require both links to reopen Hex themselves, not inherit an earlier cursor.
+    const hexTab = page.locator(".dock-tab", { hasText: /^Hex$/ });
+    const hex = page.locator(hexPanelFor("pe-hex"));
+    const indirect = rows.last();
+    const operand = indirect.locator(`${asm} button`);
+    const read = indirect.locator(`${values} button`);
+    await expect(operand).toHaveText(/^\[.+\]$/);
+    await expect(indirect.locator(values)).toContainText(new RegExp(`R 0x0*${slotVa.toString(16)} \\[`, "i"));
+    await expect(read).toHaveText(new RegExp(`^0x0*${slotVa.toString(16)}$`, "i"));
+    const slotTitle = new RegExp(`^Open memory at 0x0*${slotVa.toString(16)}$`, "i");
+    const checkSlot = async (link: Locator, expandRow?: Locator) => {
+      await hexTab.locator(".dock-tab-close-btn").click();
+      await expect(hexTab).toHaveCount(0);
+      await expect(link).toHaveAttribute("title", slotTitle);
+      if (expandRow) {
+        // After the register delta the access can be clipped in a narrow pane.
+        await expandRow.hover();
+        const popup = page.getByTestId("emulation-trace-popup");
+        await popup.getByTitle(slotTitle).click();
+        await expect(popup).toHaveCount(0);
+      } else {
+        await link.click();
+      }
+      await expect(hexTab).toHaveClass(/dock-tab-active/);
+      await expect(hex).toContainText(new RegExp(`Cursor: 0x0*${slotOffset.toString(16)}\\b`, "i"));
+      await disassembly.click();
+    };
+    await checkSlot(operand);
+    await checkSlot(read);
+
+    // The same slot, through a register: only the recorded access can link.
+    await filter.fill("[rdx]");
+    const viaRegister = rows.first();
+    await expect(viaRegister.locator(asm)).toContainText(/mov.*\[rdx\]/i);
+    await expect(viaRegister.locator(`${asm} button`)).toHaveCount(0);
+    await checkSlot(viaRegister.locator(`${values} button`), viaRegister);
+
+    await expect(activeFile(page)).toHaveAttribute("title", file);
+    // The callee may be outside main's virtualized window. Reveal main again
+    // without starting another emulation and check its independent origin marker.
+    await gotoVa(page, rowAddress(origin));
+    await expect(selected).toHaveAttribute("data-address", rowAddress(origin));
+    await expect(selected.locator('[title="Emulation origin"]')).toBeVisible();
   });
 });

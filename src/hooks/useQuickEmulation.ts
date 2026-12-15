@@ -3,34 +3,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useLocalStorageState } from "./useLocalStorageState";
 import { useDebugSettings } from "./useDebugSettings";
-import { buildTraceSteps, indexTraceByAddress, type RowTrace } from "@/lib/emulationTrace";
+import { buildTraceSteps, indexTraceByAddress, type RowTrace, type TraceResultLike } from "@/lib/emulationTrace";
 import { reportSessionError } from "@/lib/sessionHelpers";
-
-interface EmulationInstructionInfo {
-  address: string;
-  symbol: string | null;
-  mnemonic: string;
-  op_str: string;
-}
 
 interface MemorySnapshotEntry {
   address: string;
   data: number[];
 }
 
-export interface QuickEmulationResult {
+export interface QuickEmulationResult extends TraceResultLike {
   session_id: string;
   request_id: string | null;
-  mode: string;
   final_pc: string | null;
   instructions_executed: number;
   stop_reason: string;
   emulation_time_us: number;
   pages_loaded: number | null;
-  basic_blocks: string[];
-  trace_text: string | null;
   trace_time_us: number | null;
-  instruction_info: EmulationInstructionInfo[];
   stats_text: string;
   memory_snapshots: MemorySnapshotEntry[];
 }

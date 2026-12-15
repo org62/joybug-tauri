@@ -31,7 +31,7 @@ async function fileKey(path: string, windows: boolean): Promise<string> {
 export class ImageDocument {
   readonly scope: string;
   readonly path: string;
-  readonly hexNavigation = new NavigationChannel<string | MemoryNavRequest>();
+  readonly hexNavigation = new NavigationChannel<MemoryNavRequest>();
   readonly disasmNavigation = new NavigationChannel<string>();
   readonly graphTarget = new DisassemblyGraphTarget();
   readonly historyRestore = new NavigationChannel<bigint>();

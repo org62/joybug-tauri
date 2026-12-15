@@ -17,7 +17,6 @@ import { buildHexRows, dataRowForOffset, displayIndexForOffset, HexRow } from "@
 import { TruncatedSymbol } from "@/components/ui/truncated-symbol";
 import { isProcessAvailable } from "@/lib/sessionHelpers";
 import { CHANGED_VALUE_CLASS, DATA_ROW_HEIGHT } from "@/lib/utils";
-import { useNavigationChannel } from "@/hooks/useNavigationChannel";
 import { memoryNavigation, type MemoryNavRequest, type NavigationChannel } from "@/lib/navigationStore";
 import {
   ViewMode,
@@ -25,7 +24,6 @@ import {
   pointerIntegerMode,
   formatAddress,
   formatSignedOffset,
-  parseAddress,
   byteToAscii,
   BYTES_PER_ROW,
   DEFAULT_CHUNK_SIZE,
@@ -74,7 +72,7 @@ interface HexViewProps {
    *  opts an embedded view (the Stack tab) out of it, leaving the payload for
    *  the Memory tab(s). */
   navScope?: "shared" | "private";
-  navigation?: NavigationChannel<string | MemoryNavRequest>;
+  navigation?: NavigationChannel<MemoryNavRequest>;
   /** Absolute file offset of the first visible row; owned by the document. */
   scrollAnchor?: React.MutableRefObject<bigint | null>;
   /** Lets document actions commit valid cell input before reading the draft. */
@@ -101,10 +99,6 @@ const EDGE_EXTEND_THRESHOLD = ROW_HEIGHT * 6;
 // rows: at most one full chunk's worth of rows.
 const MAX_WHEEL_REVEAL = (DEFAULT_CHUNK_SIZE / BYTES_PER_ROW) * ROW_HEIGHT;
 
-// navScope="private": subscribe to the shared memory channel but never claim a
-// payload, so an embedded view can't swallow a "Go to Memory" meant for a Memory tab.
-const CLAIM_NOTHING = () => false;
-
 export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}, resolveSymbol, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, readOnly = false, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation = memoryNavigation, scrollAnchor, flushEdit, symbolSource, extraLabels, pointerSize = 8 }: HexViewProps) {
   // Stable identity: feeds the gutterLabel useCallback below.
   const fmtAddr = useMemo(
@@ -112,6 +106,12 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     [addressFormatter, pointerSize],
   );
   const initialScrollAnchor = useRef(scrollAnchor?.current);
+  const fileCommit = useRef<(() => void) | null>(null);
+  const flushFileEdit = useCallback(() => {
+    const commit = fileCommit.current;
+    fileCommit.current = null;
+    commit?.();
+  }, []);
   const {
     baseAddress,
     memoryData,
@@ -166,20 +166,18 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     copySelection,
     pasteBytes,
     toggleOffsetOrigin,
-  } = useHexEditor({ sessionId, memoryViewId, sessionStatus, registers, resolveSymbol, initialAddress, initialViewMode, dataSource, readOnly, symbolsRefreshKey, followAddress, followKey, scrollAnchor: initialScrollAnchor.current });
+  } = useHexEditor({
+    sessionId, memoryViewId, sessionStatus, registers, resolveSymbol, initialAddress, initialViewMode,
+    dataSource, readOnly, symbolsRefreshKey, followAddress, followKey, scrollAnchor: initialScrollAnchor.current,
+    navigation, navScope, flushFileEdit,
+  });
 
   const [addressInput, setAddressInput] = useState("");
   const hexViewContainerRef = useRef<HTMLDivElement>(null);
 
   // Blur does not fire reliably when a focused pane is removed. Keep the
   // latest commit available to document actions and flush it once on unmount.
-  const fileCommit = useRef<(() => void) | null>(null);
   useLayoutEffect(() => { fileCommit.current = dataSource?.draft ? commitEdit : null; }, [dataSource, commitEdit]);
-  const flushFileEdit = useCallback(() => {
-    const commit = fileCommit.current;
-    fileCommit.current = null;
-    commit?.();
-  }, []);
   useLayoutEffect(() => {
     if (flushEdit) flushEdit.current = flushFileEdit;
     return () => {
@@ -202,19 +200,6 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     refreshKey: symbolsRefreshKey,
     extra: extraLabels,
   });
-
-  // External navigation (e.g., from symbol click or "Go to Memory"); object
-  // payloads carry a byte range to select at the target (PE field spans).
-  useNavigationChannel(
-    navigation,
-    (payload) => {
-      flushFileEdit();
-      const address = typeof payload === "string" ? payload : payload.address;
-      const fileOffset = dataSource ? parseAddress(address) : null;
-      void goToAddress(fileOffset ?? address, typeof payload === "string" ? undefined : payload.selectLength);
-    },
-    navScope === "private" ? CLAIM_NOTHING : undefined,
-  );
 
   // Context menu state
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu();

@@ -4,6 +4,8 @@ import { listen } from '@tauri-apps/api/event';
 import { toastError, toastSuccess, toastInfo } from '@/lib/logger';
 import { formatTauriError, isProcessAvailable, isTargetLive } from '@/lib/sessionHelpers';
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { useNavigationChannel } from './useNavigationChannel';
+import type { MemoryNavRequest, NavigationChannel } from '@/lib/navigationStore';
 import {
   ViewMode,
   VIEW_MODE_CONFIGS,
@@ -11,6 +13,7 @@ import {
   pointerIntegerMode,
   BYTES_PER_ROW,
   DEFAULT_CHUNK_SIZE,
+  parseAddress,
   parseAddressExpression,
   RegisterContext,
   SymbolResolver,
@@ -197,6 +200,9 @@ export interface HexDataSource {
 }
 
 export interface UseHexEditorOptions {
+  navigation: NavigationChannel<MemoryNavRequest>;
+  navScope?: "shared" | "private";
+  flushFileEdit: () => void;
   sessionId: string | undefined;
   memoryViewId?: string;
   sessionStatus?: string;
@@ -1111,6 +1117,13 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
     setOffsetOrigin(followAddress);
     goToAddress(followAddress);
   }, [followKey, followAddress, listenersReady, sessionId, dataSource, sessionStatus, goToAddress, setOffsetOrigin]);
+
+  // Claim the requested byte before restoring a saved window, but only once
+  // this tab can receive the read reply. Embedded stack views never claim it.
+  useNavigationChannel(options.navigation, ({ address, selectLength }) => {
+    options.flushFileEdit();
+    void goToAddress(parseAddress(address) ?? address, selectLength);
+  }, undefined, options.navScope !== 'private' && listenersReady);
 
   // Load memory on mount: persisted address > initialAddress
   useEffect(() => {

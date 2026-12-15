@@ -105,6 +105,44 @@ export function tripleFromVa(m: PeMapping, va: bigint): AddrTriple {
   return { va, rva, file: rvaToOffset(m, rva) };
 }
 
+/** Exact image navigation, unlike display triples which map gaps identically.
+ *  Emulator-private pages and zero-fill have no corresponding byte in Hex. */
+export function fileOffsetForImageVa(info: ModuleExtraInfo, base: bigint, fileSize: number, va: bigint): number | null {
+  const rva = va - base;
+  const { SizeOfImage, SizeOfHeaders } = info.nt_headers.OptionalHeader;
+  if (rva < 0n || rva >= BigInt(SizeOfImage)) return null;
+
+  if (info.elf) {
+    // The loader maps PT_LOAD segments, even for a sectionless ELF.
+    // Later copies win where file-backed spans overlap.
+    const { program_headers, min_vaddr } = info.elf;
+    for (let i = program_headers.length - 1; i >= 0; i--) {
+      const ph = program_headers[i];
+      if (ph.p_type !== 1) continue;
+      const start = info.elf_segment_rvas ? info.elf_segment_rvas[i] : ph.p_vaddr - min_vaddr;
+      if (start === null || start < 0) continue;
+      const delta = rva - BigInt(start);
+      if (delta < 0n || delta >= BigInt(Math.min(ph.p_filesz, ph.p_memsz))) continue;
+      const offset = BigInt(ph.p_offset) + delta;
+      if (offset < BigInt(fileSize)) return Number(offset);
+    }
+    return null;
+  }
+
+  // PE RVAs and raw pointers are 32-bit; the image bound above makes this exact.
+  const pos = Number(rva);
+  for (let i = info.sections.length - 1; i >= 0; i--) {
+    const section = info.sections[i];
+    const delta = pos - section.VirtualAddress;
+    if (delta < 0 || delta >= section.SizeOfRawData) continue;
+    // MappedImage caps initialized data at the page-rounded virtual size.
+    if (section.VirtualSize && delta >= Math.ceil(section.VirtualSize / 4096) * 4096) continue;
+    const offset = section.PointerToRawData + delta;
+    if (offset < fileSize) return offset;
+  }
+  return pos < SizeOfHeaders && pos < fileSize ? pos : null;
+}
+
 /** Interpret a user-typed numeric address (goto boxes). Values at or above
  * the load base are VAs regardless of display mode — a pasted VA works
  * anywhere; smaller values follow the display mode: RVA in VA/RVA modes, raw

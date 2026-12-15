@@ -102,8 +102,12 @@ pub(crate) fn instruction_info(
 
 fn instruction_row((inst, symbol): (Instruction, Option<String>)) -> EmulationInstructionInfo {
     EmulationInstructionInfo {
-        address: format!("0x{:X}", inst.address), symbol,
-        op_str: effective_op_str(&inst), mnemonic: inst.mnemonic,
+        address: format!("0x{:X}", inst.address),
+        symbol,
+        op_str: effective_op_str(&inst),
+        mnemonic: inst.mnemonic,
+        jump_target: inst.jump_target.filter(|_| inst.is_jump || inst.is_call).map(|addr| format!("{addr:#X}")),
+        mem_ref: inst.mem_ref.map(|addr| format!("{addr:#X}")),
     }
 }
 

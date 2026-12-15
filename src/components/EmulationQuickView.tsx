@@ -1,4 +1,4 @@
-import { useMemo, useCallback, memo } from "react";
+import { useMemo, useCallback, useLayoutEffect, useState, memo } from "react";
 import { useResizablePaneHeight } from "@/hooks/useResizablePaneHeight";
 import { Copy, Loader2, Save } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
@@ -9,12 +9,14 @@ import { formatTauriError } from "@/lib/sessionHelpers";
 import { ScrollArea } from "./ui/scroll-area";
 import { VirtualizedList } from "./ui/virtualized-list";
 import { Button } from "./ui/button";
+import { Input } from "./ui/input";
+import { EmptyState } from "./ui/empty-state";
 import { HistoryInput } from "./ui/history-input";
 import { pushInputHistory } from "@/lib/inputHistory";
 import { cn, DATA_ROW_HEIGHT } from "@/lib/utils";
 import { QuickEmulationState, QuickEmulationResult, EmulationToggle, TraceMode } from "@/hooks/useQuickEmulation";
 import { buildTraceSteps, buildCallSteps, formatStepValues, stepLabel, type TraceStep } from "@/lib/emulationTrace";
-import { TraceStepDetails } from "./EmulationTraceStep";
+import { TraceLink, TraceAssembly, TraceValues, TraceStepDetails, type TraceNavigation, type InteractiveTrace } from "./EmulationTraceStep";
 import { useHoverPopup } from "@/hooks/useHoverPopup";
 import { HoverPopupPanel } from "@/components/ui/hover-popup";
 import { useColumnWidths } from "@/hooks/useColumnWidths";
@@ -22,9 +24,8 @@ import { useHeaderScrollSync } from "@/hooks/useHeaderScrollSync";
 import { ResizableHeaderCell } from "./ui/resizable-header-cell";
 import { Badge } from "./ui/badge";
 
-interface EmulationQuickViewProps {
+interface EmulationQuickViewProps extends TraceNavigation {
   emulation: QuickEmulationState;
-  onNavigateToAddress?: (hexAddress: string) => void;
 }
 
 function formatTimingUs(us: number): string {
@@ -62,9 +63,10 @@ function parseSummaryRow(result: QuickEmulationResult | null, kind: "syscall" | 
   // Process-less (PE file) emulation: leaving the image means calling an
   // import — "ImportCall(kernel32!WriteFile@0x4a554f)" — or returning past
   // the routine's entry frame.
-  const importMatch = reason.match(/^ImportCall\((.+)@(0x[0-9A-Fa-f]+)\)$/);
+  const importMatch = reason.match(/^ImportCall\((.+?)(?:@(0x[0-9A-Fa-f]+))?\)$/);
   if (importMatch) {
-    return { label: importMatch[1], muted: false, finalPc: importMatch[2] };
+    const from = importMatch[2];
+    return { label: importMatch[1], muted: false, finalPc: from && BigInt(from) !== 0n ? from : null };
   }
   if (reason === "ReturnedToCaller") {
     return { label: "Returned to caller", muted: true, finalPc: null };
@@ -95,9 +97,24 @@ const TRACE_MODE_LABEL: Record<TraceMode, string> = {
   Calls: "Calls",
 };
 
+function stepAssembly(step: TraceStep) {
+  return step.opStr ? `${step.mnemonic} ${step.opStr}` : step.mnemonic;
+}
+
+function matchesTraceStep(step: TraceStep, query: string) {
+  return String(step.index).includes(query)
+    || step.address.toLowerCase().includes(query)
+    || step.symbol?.toLowerCase().includes(query)
+    || stepAssembly(step).toLowerCase().includes(query)
+    || (step.kind && `${step.kind} →`.includes(query))
+    || formatStepValues(step).toLowerCase().includes(query);
+}
+
 function VirtualizedTraceLines({
   height,
   traceLines,
+  total,
+  navigation,
   hasAnyData,
   isLoading,
   idleHint,
@@ -107,12 +124,13 @@ function VirtualizedTraceLines({
 }: {
   height: number;
   traceLines: TraceStep[];
+  total: number;
+  navigation: InteractiveTrace;
   hasAnyData: boolean;
   isLoading: boolean;
   /** Shown while nothing has run yet (a file host has no "pause" to wait for). */
   idleHint?: string;
-  /** `position` is the row's index in `traceLines` (not the trace step). */
-  onRowEnter: (e: React.MouseEvent, position: number) => void;
+  onRowEnter: (e: React.MouseEvent, step: TraceStep) => void;
   onRowMove: (e: React.MouseEvent) => void;
   onRowLeave: () => void;
 }) {
@@ -130,7 +148,11 @@ function VirtualizedTraceLines({
       </ScrollArea>
     );
   } else if (traceLines.length === 0) {
-    body = <ScrollArea className="flex-1 min-h-0" />;
+    body = (
+      <ScrollArea className="flex-1 min-h-0">
+        {total > 0 && !isLoading && <EmptyState icon={null} title="No matching trace steps" />}
+      </ScrollArea>
+    );
   } else {
     body = (
       <VirtualizedList
@@ -139,11 +161,11 @@ function VirtualizedTraceLines({
         className="flex-1 min-h-0"
         minContentWidth={rowMinWidth}
         onViewportScroll={handleViewportScroll}
-        renderItem={(line, position) => (
+        renderItem={(line) => (
           <div
             data-testid="emulation-trace-row"
             className="flex items-center px-2 whitespace-nowrap hover:bg-muted/50 h-full"
-            onMouseEnter={(e) => onRowEnter(e, position)}
+            onMouseEnter={(e) => onRowEnter(e, line)}
             onMouseMove={onRowMove}
             onMouseLeave={onRowLeave}
           >
@@ -151,11 +173,10 @@ function VirtualizedTraceLines({
               {line.index}
             </span>
             <span className="text-muted-foreground shrink-0 truncate pr-1" style={{ width: columnWidths.address }} title={stepLabel(line)}>
-              {stepLabel(line)}
+              <TraceLink navigation={navigation} va={line.address}>{stepLabel(line)}</TraceLink>
             </span>
             <span className="shrink-0 truncate pr-1" style={{ width: columnWidths.asm }}>
-              {line.mnemonic}
-              {line.opStr && <> {line.opStr}</>}
+              <TraceAssembly step={line} navigation={navigation} />
             </span>
             <span className="flex-1 truncate flex items-center gap-1" style={{ minWidth: TRACE_VALUES_MIN }}>
               {line.kind && (
@@ -163,9 +184,7 @@ function VirtualizedTraceLines({
                   {line.kind} →
                 </Badge>
               )}
-              {line.changes && <span className="text-syn-accent">{line.changes}</span>}
-              {line.changes && line.memory && <span className="text-muted-foreground">, </span>}
-              {line.memory && <span className="text-foreground">{line.memory}</span>}
+              <span className="truncate"><TraceValues step={line} navigation={navigation} /></span>
             </span>
           </div>
         )}
@@ -199,7 +218,7 @@ function VirtualizedTraceLines({
   );
 }
 
-export const EmulationQuickView = memo(function EmulationQuickView({ emulation, onNavigateToAddress }: EmulationQuickViewProps) {
+export const EmulationQuickView = memo(function EmulationQuickView({ emulation, ...host }: EmulationQuickViewProps) {
   // Reserve 80px of the parent for the toolbar + status bar above the strip.
   const { height, handleResizeStart, ref: rootRef } = useResizablePaneHeight({
     storageKey: "assembly-quick-emulation-height",
@@ -224,7 +243,9 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
   // Two delayed hover popups over the footer: the per-row trace tooltip and
   // the stats popover behind each timing value. Both share the trigger/grace
   // contract with the disassembly listing's lightning popup.
-  const tooltip = useHoverPopup<number>();
+  const tooltip = useHoverPopup<TraceStep>();
+  const navigation = { ...host, dismiss: tooltip.dismiss };
+  const [filter, setFilter] = useState("");
   const stats = useHoverPopup<string>(500);
 
   const syscall = parseSummaryRow(syscallResult, "syscall");
@@ -237,23 +258,29 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
     () => (toggles.instructions ? buildTraceSteps(traceResult) : []),
     [traceResult, toggles.instructions],
   );
-  const traceLines = useMemo(
+  const modeRows = useMemo(
     () => (traceMode === "Calls" ? buildCallSteps(traceSteps) : traceSteps),
     [traceSteps, traceMode],
   );
+  const query = filter.trim().toLowerCase();
+  const traceLines = useMemo(
+    () => query ? modeRows.filter((step) => matchesTraceStep(step, query)) : modeRows,
+    [modeRows, query],
+  );
+  useLayoutEffect(tooltip.dismiss, [tooltip.dismiss, traceLines, filter]);
 
   // Derive accurate distances from trace data when available
   // (the separate Syscall/ModuleTransition emulations may count differently)
   const traceDistances = useMemo(() => {
     const result: { syscall?: number } = {};
-    for (const line of traceLines) {
+    for (const line of modeRows) {
       if (result.syscall === undefined && SYSCALL_MNEMONICS.has(line.mnemonic)) {
         result.syscall = line.index;
         break;
       }
     }
     return result;
-  }, [traceLines]);
+  }, [modeRows]);
 
   const hasAnyData = syscallResult || moduleResult || traceResult;
   const anyToggle = toggles.module || toggles.syscall || toggles.instructions;
@@ -284,7 +311,7 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
     if (traceLines.length > 0) {
       lines.push("");
       const addrTexts = traceLines.map(stepLabel);
-      const asmTexts = traceLines.map((l) => (l.opStr ? `${l.mnemonic} ${l.opStr}` : l.mnemonic));
+      const asmTexts = traceLines.map(stepAssembly);
       // A loop, not Math.max(...): spreading a long trace (hundreds of
       // thousands of steps) as arguments overflows the call stack.
       let addrWidth = 0;
@@ -293,7 +320,7 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
         addrWidth = Math.max(addrWidth, addrTexts[i].length);
         asmWidth = Math.max(asmWidth, asmTexts[i].length);
       }
-      const idxWidth = String(traceLines.length - 1).length;
+      const idxWidth = String(traceLines[traceLines.length - 1].index).length;
       traceLines.forEach((l, i) => {
         const extras = [l.kind && `${l.kind} →`, formatStepValues(l)].filter(Boolean).join(", ");
         lines.push(
@@ -402,18 +429,8 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
             {toggles.syscall && (
               <div className="flex items-center gap-2" data-testid="emu-row-syscall">
                 <span className="text-muted-foreground w-24 shrink-0">Next Syscall:</span>
-                <span
-                  className={cn(
-                    syscall.muted ? "text-muted-foreground" : "text-syn-link",
-                    !syscall.muted && onNavigateToAddress && syscall.finalPc && "cursor-pointer hover:underline"
-                  )}
-                  onClick={() => {
-                    if (!syscall.muted && onNavigateToAddress && syscall.finalPc) {
-                      onNavigateToAddress(syscall.finalPc);
-                    }
-                  }}
-                >
-                  {syscall.label}
+                <span className={syscall.muted ? "text-muted-foreground" : undefined}>
+                  <TraceLink navigation={navigation} va={syscall.finalPc}>{syscall.label}</TraceLink>
                 </span>
                 {traceDistances.syscall !== undefined && (
                   <span className="text-muted-foreground ml-auto">
@@ -425,18 +442,8 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
             {toggles.module && (
               <div className="flex items-center gap-2" data-testid="emu-row-module">
                 <span className="text-muted-foreground w-24 shrink-0">Next Module:</span>
-                <span
-                  className={cn(
-                    module.muted ? "text-muted-foreground" : "text-syn-link",
-                    !module.muted && onNavigateToAddress && module.finalPc && "cursor-pointer hover:underline"
-                  )}
-                  onClick={() => {
-                    if (!module.muted && onNavigateToAddress && module.finalPc) {
-                      onNavigateToAddress(module.finalPc);
-                    }
-                  }}
-                >
-                  {module.label}
+                <span className={module.muted ? "text-muted-foreground" : undefined}>
+                  <TraceLink navigation={navigation} va={module.finalPc}>{module.label}</TraceLink>
                 </span>
               </div>
             )}
@@ -487,6 +494,19 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
                 </span>
               )}
               <span className="ml-auto flex items-center gap-1">
+                {toggles.instructions && (
+                  <>
+                    {query && <span className="whitespace-nowrap">{traceLines.length} / {modeRows.length}</span>}
+                    <Input
+                      inputSize="xs"
+                      className="w-36 text-foreground"
+                      aria-label="Filter trace"
+                      placeholder="Filter trace"
+                      value={filter}
+                      onChange={(e) => setFilter(e.target.value)}
+                    />
+                  </>
+                )}
                 limit
                 <HistoryInput
                   historyKey="emu-instr-limit"
@@ -527,6 +547,8 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
             <VirtualizedTraceLines
               height={height}
               traceLines={traceLines}
+              total={modeRows.length}
+              navigation={navigation}
               hasAnyData={!!traceResult}
               isLoading={isLoading}
               idleHint={emulation.idleHint}
@@ -564,24 +586,17 @@ export const EmulationQuickView = memo(function EmulationQuickView({ emulation, 
       )}
 
       {/* Hover tooltip (appears after 1s delay, interactive so user can copy) */}
-      {tooltip.target !== null && traceLines[tooltip.target] && (() => {
-        const line = traceLines[tooltip.target];
-        const label = stepLabel(line);
-        return (
-          <HoverPopupPanel
-            x={tooltip.pos.x}
-            y={tooltip.pos.y}
-            className="max-w-md"
-            {...tooltip.popupProps}
-          >
-            {label.length > 35 && <div className="text-foreground mb-1">{label}</div>}
-            <TraceStepDetails
-              step={line}
-              label={traceMode === "BasicBlock" ? `Block #${line.index}:` : undefined}
-            />
-          </HoverPopupPanel>
-        );
-      })()}
+      {tooltip.target && (
+        <HoverPopupPanel
+          data-testid="emulation-trace-popup"
+          x={tooltip.pos.x}
+          y={tooltip.pos.y}
+          className="max-w-md"
+          {...tooltip.popupProps}
+        >
+          <TraceStepDetails step={tooltip.target} navigation={navigation} />
+        </HoverPopupPanel>
+      )}
     </div>
   );
 });

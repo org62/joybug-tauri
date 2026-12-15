@@ -1,7 +1,8 @@
 import { test, expect, navigateTo } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, fixtureExe, invoke } from "../helpers/session-helpers";
+import { createAndStartSession, cleanupSession, closeWindow, fixtureExe, invoke, rowAddress } from "../helpers/session-helpers";
 import { withActivityPeer, withPeerSession } from "../helpers/activity-peer";
-import { getCapturedEvents, installEventCapture, waitForCapturedEvent } from "../helpers/event-helpers";
+import { clearCapturedEvents, getCapturedEvents, installEventCapture, waitForCapturedEvent } from "../helpers/event-helpers";
+import { parseTenetTrace } from "../../src/lib/tenetParser";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
@@ -13,7 +14,7 @@ import {
   restoreDefaultSettings,
   continueSession, getPcAddress, setArmedBreakpoint, stepAndWaitForNewPc, waitForModuleSymbols, waitForSymbolVa,
 } from "../helpers/wait-helpers";
-import { ASM_PANEL, ASM_ROW, PC_ROW } from "../helpers/selectors";
+import { ASM_PANEL, ASM_ROW, PC_ROW, SELECTED_ROW, hexPanelFor } from "../helpers/selectors";
 
 const EXECUTED_ROW = `${ASM_ROW}[data-highlight="executed"]`;
 const GHOST_PC_ROW = `${ASM_ROW}[data-highlight="ghost-pc"]`;
@@ -152,6 +153,143 @@ test.describe("Emulation", () => {
     }
   });
 
+  test("filtering a live trace preserves step identities, clipboard output and navigation without rerunning", async ({ tauriPage: page }) => {
+    await configureMinimalStopSettings(page);
+    const sessionId = await createAndStartSession(page, "Emu Filter", `"${fixtureExe("watch_c")}"`);
+    try {
+      await waitForPaused(page, sessionId);
+      await waitForModuleSymbols(page, sessionId, "watch_c");
+      const loop = await waitForSymbolVa(page, sessionId, "watch_c", "access_loop");
+      const target = BigInt(await waitForSymbolVa(page, sessionId, "watch_c", "g_watch_target"));
+      await setArmedBreakpoint(page, sessionId, loop);
+      await continueSession(page, sessionId);
+      await expect.poll(() => getPcAddress(page, sessionId)).toBe(Number(BigInt(loop)));
+      const pc = await stepAndWaitForNewPc(page, sessionId, "step_in_debug_session");
+      const pause = await invoke(page, "get_debug_session", { sessionId });
+
+      // Mount with both probes enabled so a manual toggle cannot race the pause's automatic run.
+      await navigateTo(page, "/debugger");
+      await expect(page.locator(ASM_PANEL)).toHaveCount(0);
+      await page.evaluate(() => {
+        localStorage.setItem("assembly-quick-emulation-toggles", JSON.stringify({ syscall: true, instructions: true }));
+        localStorage.setItem("assembly-quick-emulation-max-instructions", "200");
+      });
+      await installEventCapture(page, ["emulation-result", "session-activity-changed"]);
+      await navigateTo(page, `/session/${sessionId}`);
+      const trace = await waitForCapturedEvent(page, "emulation-result", event =>
+        event.session_id === sessionId && event.pause_id === pause.pause_id && event.mode === "InstructionTrace", 30_000);
+
+      // Use the actual accesses, not displayed positions or compiler-specific instruction offsets.
+      const steps = parseTenetTrace(trace.trace_text);
+      const panel = page.locator(ASM_PANEL);
+      const filter = panel.getByLabel("Filter trace");
+      const rows = page.locator(TRACE_LISTING_ROW);
+      const step = (index: number) => rows.filter({ has: page.locator(`:scope > :first-child:text-is("${index}")`) });
+      const summary = panel.getByTestId("emu-row-syscall");
+      await expect(summary).not.toContainText("...");
+      await expect(step(0)).toBeVisible();
+      await expect(page.locator('[data-activity-kind="emulation"]')).toHaveCount(0);
+      await clearCapturedEvents(page, "session-activity-changed");
+
+      // Native ARM64 traces carry PCs and register deltas but no memory operands.
+      if (pause.current_event.context.arch === "Arm64") {
+        const nextPc = steps[1].registers.pc;
+        await filter.fill(`  ${nextPc.toUpperCase()}  `);
+        await expect(step(0)).toHaveCount(0);
+        await step(1).locator(":scope > :nth-child(2) button").press("Enter");
+        await expect(page.locator(SELECTED_ROW)).toHaveAttribute("data-address", rowAddress(BigInt(nextPc)));
+        await filter.clear();
+        await expect(step(0)).toBeVisible();
+        expect(await getPcAddress(page, sessionId)).toBe(pc);
+        return;
+      }
+      const writes = steps.flatMap((s, i) => s.memoryWrites.length ? [i] : []);
+      const write = steps.findIndex(s => s.memoryWrites.some(m => BigInt(m.address) === target));
+      const read = steps.findIndex(s => s.memoryReads.some(m => BigInt(m.address) === target));
+      expect(write).toBeGreaterThan(0);
+      expect(read).toBeGreaterThan(write);
+      expect(writes).not.toContain(read);
+      const writePc = BigInt(steps[write].registers.rip);
+      expect(writePc).not.toBe(BigInt(loop));
+      expect(writePc).not.toBe(BigInt(pc));
+
+      const vaQuery = `  ${rowAddress(target).toUpperCase()}  `;
+      await filter.fill(vaQuery);
+      await expect(step(write)).toContainText(new RegExp(`W ${rowAddress(target)} `, "i"));
+      await expect(step(read)).toContainText(new RegExp(`R ${rowAddress(target)} `, "i"));
+      await expect(step(0)).toHaveCount(0);
+      const location = step(write).locator(":scope > :nth-child(2) button");
+      await expect(location).toContainText(/access_loop\+0x/i);
+      await location.press("Enter");
+      await expect(page.locator(SELECTED_ROW)).toHaveAttribute("data-address", rowAddress(writePc));
+      expect(await getPcAddress(page, sessionId)).toBe(pc);
+
+      // The listing now has a selection, but Space in the filter must not start assembly.
+      await filter.fill("W");
+      await page.keyboard.press("Space");
+      expect(await filter.inputValue()).toBe("W ");
+      await expect(panel.getByPlaceholder("e.g. nop, mov eax, 1")).toHaveCount(0);
+      await page.keyboard.type("0x");
+      await expect(filter).toHaveValue("W 0x");
+      await expect(step(write)).toBeVisible();
+      await expect(step(read)).toHaveCount(0);
+      await expect(panel.getByText(`${writes.length} / ${steps.length}`, { exact: true })).toBeVisible();
+
+      await panel.getByTestId("emu-copy-log").click();
+      await expect(page.getByText("Copied emulation log", { exact: true })).toBeVisible();
+      await filter.clear();
+      await filter.press("Control+v");
+      await expect(filter).toHaveValue(/^Next Syscall: /);
+      const copied = await filter.inputValue();
+      expect(copied).toContain("Emulation: syscall ");
+      // Pasting into a single-line input removes line breaks. The original indices
+      // still precede the location column, including repeated writes at one PC.
+      const copiedIndices = Array.from(copied.matchAll(/(\d+)  \S*!access_loop\+0x/gi), m => Number(m[1]));
+      expect(copiedIndices).toEqual(writes);
+
+      await filter.fill("no such trace step");
+      await expect(panel.getByText("No matching trace steps")).toBeVisible();
+      await expect(rows).toHaveCount(0);
+      await filter.fill(vaQuery);
+      await step(write).hover();
+      await expect(page.getByText(`Registers at step #${write}:`)).toBeVisible();
+      await expect(page.getByText(`Memory at step #${write}:`)).toBeVisible();
+      // Clear without moving the pointer: even a different step's details must not linger.
+      await filter.clear();
+      await expect(page.getByText(/^(Registers|Memory) at step #/)).toHaveCount(0);
+      await expect(step(0)).toBeVisible();
+      await expect(step(write)).toBeVisible();
+
+      await filter.fill(vaQuery);
+      await step(read).hover();
+      const popup = page.getByTestId("emulation-trace-popup");
+      await expect(popup).toContainText(`Memory at step #${read}:`);
+      await expect(popup.getByTitle(new RegExp(`^Open memory at ${rowAddress(target)}$`, "i"))).toBeVisible();
+      await popup.getByTitle(/^Jump to /).first().click();
+      await expect(popup).toHaveCount(0);
+      await expect(page.locator(SELECTED_ROW)).toHaveAttribute("data-address", rowAddress(BigInt(steps[read].registers.rip)));
+      await location.press("Space");
+      await expect(page.locator(SELECTED_ROW)).toHaveAttribute("data-address", rowAddress(writePc));
+      await expect(panel.getByPlaceholder("e.g. nop, mov eax, 1")).toHaveCount(0);
+      const activity = await getCapturedEvents(page, "session-activity-changed");
+      expect(activity.some(event => event.session_id === sessionId &&
+        event.jobs.some((job: { kind: string }) => job.kind === "emulation"))).toBe(false);
+
+      await closeWindow(page, "Memory");
+      const access = step(write).locator(":scope > :nth-child(4)");
+      await access.getByTitle(new RegExp(`^Open memory at ${rowAddress(target)}$`, "i")).click();
+      const memory = page.locator(hexPanelFor("memory"));
+      await expect(memory).toBeVisible({ timeout: 10_000 });
+      await expect(memory).toContainText(new RegExp(`Cursor: 0x0*${target.toString(16)}\\b`, "i"));
+      const after = await invoke(page, "get_debug_session", { sessionId });
+      expect([after.status, after.run_id, after.pause_id]).toEqual(["Paused", pause.run_id, pause.pause_id]);
+      expect(await getPcAddress(page, sessionId)).toBe(pc);
+    } finally {
+      await cleanupSession(page, sessionId);
+      await restoreDefaultSettings(page);
+    }
+  });
+
   test("quick emulation probes toggle independently", async ({ tauriPage: page }) => {
     await configureMinimalStopSettings(page);
     // Nothing asserted here depends on trace length, so keep each probe's
@@ -171,8 +309,10 @@ test.describe("Emulation", () => {
       const instructionsToggle = panel.getByTestId("emu-toggle-instructions");
       const syscallRow = panel.getByTestId("emu-row-syscall");
       const moduleRow = panel.getByTestId("emu-row-module");
+      const filter = panel.getByLabel("Filter trace");
 
       // All probes start off: no summary rows, no listing.
+      await expect(filter).toHaveCount(0);
       await expect(syscallRow).toHaveCount(0);
       await expect(moduleRow).toHaveCount(0);
       await expect(page.locator(TRACE_LISTING_ROW)).toHaveCount(0);
@@ -209,15 +349,40 @@ test.describe("Emulation", () => {
 
       // Sub-mode cycles Per instruction → Basic blocks → Calls; Calls is a
       // view over the instruction trace, listing call/ret destinations.
-      const modeButton = panel.getByRole("button", { name: "Per instruction" });
-      await modeButton.click();
-      await expect(panel.getByRole("button", { name: "Basic blocks" })).toBeVisible();
-      await panel.getByRole("button", { name: "Basic blocks" }).click();
-      await expect(panel.getByRole("button", { name: "Calls" })).toBeVisible();
-      await expect(page.locator(TRACE_LISTING_ROW).first()).toBeVisible({ timeout: 30_000 });
-      await expect(page.locator(TRACE_LISTING_ROW).first()).toContainText(/call|ret/);
-      await panel.getByRole("button", { name: "Calls" }).click();
+      const first = page.locator(TRACE_LISTING_ROW).first();
+      const noMatches = panel.getByText("No matching trace steps");
+      await panel.getByRole("button", { name: "Per instruction" }).click();
+      const blocks = panel.getByRole("button", { name: "Basic blocks" });
+      await expect(blocks).toBeVisible();
+      await expect(first).toBeVisible({ timeout: 30_000 });
+      const blockPc = (await first.locator(":scope > :nth-child(2) button").getAttribute("title"))!.slice("Jump to ".length);
+      await filter.fill("no such block");
+      await expect(noMatches).toBeVisible();
+      await expect(first).toHaveCount(0);
+      await filter.fill(blockPc);
+      await expect(first.locator(":scope > :first-child")).toHaveText("0");
+
+      await filter.fill("no such arrival");
+      await blocks.click();
+      const calls = panel.getByRole("button", { name: "Calls" });
+      await expect(calls).toBeVisible();
+      await expect(filter).toHaveValue("no such arrival");
+      await expect(noMatches).toBeVisible({ timeout: 30_000 });
+      await filter.clear();
+      await expect(first).toBeVisible({ timeout: 30_000 });
+      const arrivalIndex = await first.locator(":scope > :first-child").innerText();
+      const badge = first.getByText(/^(call|ret) →$/);
+      await expect(badge).toBeVisible();
+      const arrival = await badge.innerText();
+      // Only the *arrival* has this badge; filtering the input instructions
+      // instead would discard the destination or tag the wrong next step.
+      await filter.fill(arrival);
+      await expect(first.locator(":scope > :first-child")).toHaveText(arrivalIndex);
+      await expect(badge).toHaveText(arrival);
+      await calls.click();
       await expect(panel.getByRole("button", { name: "Per instruction" })).toBeVisible();
+      await expect(filter).toHaveValue(arrival);
+      await filter.clear();
 
       // Module adds its row.
       await moduleToggle.click();
@@ -233,6 +398,7 @@ test.describe("Emulation", () => {
 
       // Turning instructions off removes the listing; module stays.
       await instructionsToggle.click();
+      await expect(filter).toHaveCount(0);
       await expect(page.locator(TRACE_LISTING_ROW)).toHaveCount(0);
       await expect(moduleRow).toBeVisible();
 

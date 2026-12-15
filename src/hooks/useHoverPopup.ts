@@ -46,6 +46,9 @@ export function useHoverPopup<T>(showDelay = 1000, hideGrace = 150): HoverPopupS
 
   const dismiss = useCallback(() => {
     setTarget(null);
+    // Programmatic dismissal unmounts the panel without a mouseleave.
+    overPopup.current = false;
+    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
     if (showTimer.current) { clearTimeout(showTimer.current); showTimer.current = null; }
   }, []);
 

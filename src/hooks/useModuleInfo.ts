@@ -136,6 +136,8 @@ export interface ModuleExtraInfo {
   /** An ELF module's headers as they really are; the PE-shaped fields above
    *  are synthesized from them (see `joybug_core::elf::info`). Absent for PE. */
   elf?: ElfInfo | null;
+  /** Exact program-header RVAs when link-time VAs exceed JS integer precision. */
+  elf_segment_rvas?: (number | null)[];
 }
 
 // ---- ELF (joybug_core::pe_types::ElfInfo) ----

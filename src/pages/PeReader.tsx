@@ -32,7 +32,7 @@ import type { DecompileFn, DecompileOutcome } from "@/hooks/usePseudocode";
 import { ModuleExtraInfo } from "@/hooks/useModuleInfo";
 import { PeScanFn, PeStringScanResult } from "@/hooks/usePeStringScan";
 import { SymbolResolver } from "@/lib/hexUtils";
-import { PeMapping, AddrMode, AddrTriple, buildMapping, formatOffset, formatVa, rvaToVa, tripleFromInput, tripleFromVa } from "@/lib/peAddress";
+import { PeMapping, AddrMode, AddrTriple, buildMapping, fileOffsetForImageVa, formatOffset, formatVa, rvaToVa, tripleFromInput, tripleFromVa } from "@/lib/peAddress";
 import { appNavHistory } from "@/lib/navHistory";
 import { imageWorkspace, type ImageDocument, type PeFileSummary } from "@/lib/peWorkspace";
 import { useNavHistoryDock } from "@/hooks/useNavHistoryDock";
@@ -164,6 +164,8 @@ const PeDisasmTab: React.FC = () => {
     true, { runner, idleHint: "Right-click an instruction and choose “Emulate from Here”" },
   );
   if (!document || !disassemble || !mapping) return <NoFilePlaceholder />;
+  const { info, size } = document.summary;
+  const fileOffset = (va: string) => fileOffsetForImageVa(info, mapping.base, size, BigInt(va));
   const emulating = emuOrigin !== null;
   return (
     <AssemblyView
@@ -175,8 +177,11 @@ const PeDisasmTab: React.FC = () => {
       resolveSymbol={resolveSymbol}
       addressFormatter={(va) => formatVa(mapping, va, mode)}
       translateGotoInput={(addr) => tripleFromInput(mapping, addr, mode).va}
-      // Memory operands link into the hex view (VA → file offset).
-      onNavigateToMemory={(addr) => onGoToHex(tripleFromVa(mapping, BigInt(addr)).file)}
+      canNavigateToTraceAddress={(va) => fileOffset(va) !== null}
+      onNavigateToMemory={(va) => {
+        const offset = fileOffset(va);
+        if (offset !== null) onGoToHex(offset);
+      }}
       navHistory={appNavHistory}
       navigation={document.disasmNavigation}
       scrollAnchor={document.disasmAnchor}
@@ -433,7 +438,7 @@ export default function PeReader() {
   const onGoToHex = useCallback((offset: number) => {
     if (!active || imageWorkspace.active !== active || !dockingRef.current) return;
     dockingRef.current.showTab("pe-hex");
-    active.hexNavigation.request(`0x${offset.toString(16)}`);
+    active.hexNavigation.request({ address: `0x${offset.toString(16)}`, selectLength: 1 });
   }, [active]);
 
   const onGoToDisasm = useCallback((va: bigint) => {
