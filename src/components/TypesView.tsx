@@ -11,17 +11,20 @@ import {
   type AnchoredDropdownRect,
 } from "@/hooks/usePopoverDismiss";
 import { usePanelFocus } from "@/hooks/usePanelFocus";
-import { reportSessionError } from "@/lib/sessionHelpers";
+import { formatTauriError, reportSessionError } from "@/lib/sessionHelpers";
+import { ImportHeaderDialog } from "@/components/ImportHeaderDialog";
 import { cn, CHANGED_VALUE_CLASS } from "@/lib/utils";
 import type { RegisterContext, SymbolResolver } from "@/lib/hexUtils";
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
 import {
   addHex,
+  arrayLeaf,
   isExpandable,
   renderValue,
   toHex,
   type CustomFieldDef,
   type CustomTypeDef,
+  type TypeEnumValue,
   type TypeLayout,
   type TypeMember,
   type TypeRef,
@@ -459,6 +462,22 @@ interface ChildInstance {
   address: string | null;
 }
 
+function EnumRows({ values, current, depth = 0 }: { values: TypeEnumValue[]; current?: bigint; depth?: number }) {
+  return (
+    <div>
+      {values.map((ev) => (
+        <div key={ev.name} className="flex items-center gap-2 px-1 py-0.5 font-mono"
+          style={{ paddingLeft: depth * 12 + 4 }}>
+          <span className={current !== undefined && BigInt(ev.value) === current ? "text-primary font-semibold" : "text-muted-foreground"}>
+            {ev.value}
+          </span>
+          <span className="min-w-0 break-all">{ev.name}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function TypeNode({ ts, layout, address, depth, refreshTick, onNavigateToMemory }: TypeNodeProps) {
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -520,22 +539,7 @@ function TypeNode({ ts, layout, address, depth, refreshTick, onNavigateToMemory 
   // Enum layout: render its enumerators, marking the live value.
   if (layout.kind === "enum") {
     const current = bytes ? renderValue({ name: layout.name, size: layout.size || 4, class: { kind: "enum", index: layout.index } }, bytes, 0, null, null).numeric : undefined;
-    return (
-      <div>
-        {layout.enum_values.map((ev) => (
-          <div
-            key={ev.name}
-            className="flex items-center gap-2 px-1 py-0.5 font-mono"
-            style={{ paddingLeft: depth * 12 + 4 }}
-          >
-            <span className={current !== undefined && BigInt(ev.value) === current ? "text-primary font-semibold" : "text-muted-foreground"}>
-              {ev.value}
-            </span>
-            <span>{ev.name}</span>
-          </div>
-        ))}
-      </div>
-    );
+    return <EnumRows values={layout.enum_values} current={current} depth={depth} />;
   }
 
   const toggle = async (m: TypeMember, key: string) => {
@@ -668,15 +672,24 @@ async function resolveChildren(
 
   // Array of UDT/enum: one node per element (capped).
   if (cls.kind === "array") {
-    const layout = await fetchByRef(cls.element);
+    const leaf = arrayLeaf(cls.element);
+    const layout = await fetchByRef(leaf);
     if (!layout) return [];
-    const count = Math.min(cls.count, MAX_ARRAY_EXPAND);
-    const elemSize = cls.element.size || layout.size || 1;
     const out: ChildInstance[] = [];
-    for (let i = 0; i < count; i++) {
-      const addr = parentAddr ? addHex(parentAddr, m.offset + i * elemSize) : null;
-      out.push({ label: `[${i}]`, layout, address: addr });
-    }
+    // One expansion limit across the whole row-major array, not per dimension.
+    const visit = (ref: TypeRef, offset: number, label: string) => {
+      if (ref.class.kind !== "array") {
+        out.push({ label, layout, address: parentAddr ? addHex(parentAddr, offset) : null });
+        return;
+      }
+      const { count, element } = ref.class;
+      if (count <= 0 || (element.class.kind === "array" && !element.size)) return;
+      const stride = element.size || layout.size || 1;
+      for (let i = 0; i < count && out.length < MAX_ARRAY_EXPAND; i++) {
+        visit(element, offset + i * stride, `${label}[${i}]`);
+      }
+    };
+    visit(m.type_ref, m.offset, "");
     return out;
   }
 
@@ -690,7 +703,7 @@ async function resolveChildren(
 interface CustomProps {
   ts: UseTypes;
   customTypes: CustomTypeDef[];
-  onChanged: () => void;
+  onChanged: () => Promise<void>;
 }
 
 const BLANK_TYPE: CustomTypeDef = {
@@ -704,18 +717,28 @@ const BLANK_TYPE: CustomTypeDef = {
 
 function CustomMode({ ts, customTypes, onChanged }: CustomProps) {
   const [editing, setEditing] = useState<CustomTypeDef | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [enumId, setEnumId] = useState<string | null>(null);
+  const selectedEnum = enumId ? customTypes.find((c) => c.id === enumId && c.enum_values) : undefined;
+  const parseRequest = useRef(0);
   const [textMode, setTextMode] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const startNew = () => {
+    ++parseRequest.current;
+    setEnumId(null);
+    setTextMode(false);
     setEditing({ ...BLANK_TYPE, fields: [{ name: "", type_expr: "", offset: null, comment: null }] });
     setText("");
     setError(null);
   };
 
   const edit = (def: CustomTypeDef) => {
-    setEditing(JSON.parse(JSON.stringify(def)));
+    ++parseRequest.current;
+    setEnumId(def.enum_values ? def.id : null);
+    setEditing(def.enum_values ? null : def);
+    setTextMode(false);
     setError(null);
   };
 
@@ -726,24 +749,30 @@ function CustomMode({ ts, customTypes, onChanged }: CustomProps) {
       setEditing(null);
       onChanged();
     } catch (e) {
-      setError(String(e));
+      setError(formatTauriError(e));
     }
   };
 
   const remove = async (id: string) => {
-    await ts.deleteCustomType(id);
-    if (editing?.id === id) setEditing(null);
-    onChanged();
+    try {
+      await ts.deleteCustomType(id);
+      if (editing?.id === id) setEditing(null);
+      await onChanged();
+    } catch (e) {
+      setError(formatTauriError(e));
+    }
   };
 
   const parseText = async () => {
+    const request = ++parseRequest.current;
     try {
       const def = await ts.parseCustomTypeText(text);
-      setEditing((prev) => ({ ...def, id: prev?.id ?? "" }));
+      if (request !== parseRequest.current) return;
+      setEditing((prev) => prev && { ...def, id: prev.id });
       setTextMode(false);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      if (request === parseRequest.current) setError(formatTauriError(e));
     }
   };
 
@@ -757,15 +786,19 @@ function CustomMode({ ts, customTypes, onChanged }: CustomProps) {
 
   return (
     <>
-      <PanelToolbar>
+      <PanelToolbar overflow="wrap">
         <Button size="xs" variant="outline" onClick={startNew}>
           <Plus className="h-3 w-3" /> New Type
+        </Button>
+        <Button size="xs" variant="outline" disabled={!!editing} onClick={() => setImporting(true)}>
+          Import Header…
         </Button>
         {editing && (
           <Button
             size="xs"
             variant={textMode ? "default" : "ghost"}
             onClick={() => {
+              ++parseRequest.current;
               setTextMode((v) => !v);
               setError(null);
             }}
@@ -774,28 +807,29 @@ function CustomMode({ ts, customTypes, onChanged }: CustomProps) {
           </Button>
         )}
       </PanelToolbar>
-      <PanelBody>
+      {importing && <ImportHeaderDialog ts={ts} onImported={onChanged} onClose={() => setImporting(false)} />}
+      <PanelBody className="@container" key={selectedEnum?.id ?? editing?.id ?? "list"}>
+        {!editing && error && <p className="p-2 text-xs text-destructive">{error}</p>}
         <div className="flex gap-2 p-2 text-xs">
-          {/* List */}
-          <div className="w-40 shrink-0 border-r pr-2">
+          {/* In narrow docks, show the list or the selected detail, never crush both. */}
+          <div className={cn("w-full shrink-0 pr-2 @lg:block @lg:w-48 @lg:border-r", (editing || selectedEnum) && "hidden")}>
             {customTypes.length === 0 ? (
               <p className="text-muted-foreground">No custom types yet.</p>
             ) : (
               customTypes.map((c) => (
                 <div
                   key={c.id}
-                  className={`group flex items-center justify-between gap-1 rounded px-1 py-0.5 hover:bg-accent cursor-pointer ${editing?.id === c.id ? "bg-accent" : ""}`}
-                  onClick={() => edit(c)}
+                  className={cn("group flex items-center gap-1 rounded hover:bg-accent", (editing?.id ?? selectedEnum?.id) === c.id && "bg-accent")}
                 >
-                  <span className="font-mono truncate">{c.name}</span>
+                  <Button size="xs" variant="ghost" className="min-w-0 flex-1 justify-start" onClick={() => edit(c)}>
+                    <span className="font-mono truncate" title={c.name}>{c.name}</span>
+                  </Button>
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    className="h-4 w-4 opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      remove(c.id);
-                    }}
+                    aria-label={`Delete ${c.name}`}
+                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-destructive"
+                    onClick={() => void remove(c.id)}
                   >
                     <Trash2 className="h-3 w-3" />
                   </Button>
@@ -805,8 +839,16 @@ function CustomMode({ ts, customTypes, onChanged }: CustomProps) {
           </div>
 
           {/* Editor */}
-          <div className="flex-1 min-w-0">
-            {!editing ? (
+          <div className={cn("min-w-0 flex-1 @lg:block", !editing && !selectedEnum && "hidden")}>
+            {selectedEnum?.enum_values ? (
+              <>
+                <Button size="xs" variant="ghost" className="@lg:hidden" onClick={() => setEnumId(null)}>
+                  Back to types
+                </Button>
+                <div className="break-all font-mono font-semibold">enum {selectedEnum.name}</div>
+                <EnumRows values={selectedEnum.enum_values} />
+              </>
+            ) : !editing ? (
               <p className="text-muted-foreground">Select a type to edit, or create a new one.</p>
             ) : textMode ? (
               <div className="space-y-2">
@@ -816,11 +858,16 @@ function CustomMode({ ts, customTypes, onChanged }: CustomProps) {
                   className="font-mono"
                   placeholder={"struct MyType {\n    unsigned long Flags;\n    void* Next;\n    wchar_t Name[16];\n};"}
                   value={text}
-                  onChange={(e) => setText(e.target.value)}
+                  onChange={(e) => { ++parseRequest.current; setText(e.target.value); }}
                 />
                 <Button size="xs" onClick={parseText}>
                   Parse
                 </Button>
+                <Button size="xs" variant="ghost" onClick={() => {
+                  ++parseRequest.current;
+                  setEditing(null);
+                  setError(null);
+                }}>Cancel</Button>
                 {error && <p className="text-destructive">{error}</p>}
               </div>
             ) : (

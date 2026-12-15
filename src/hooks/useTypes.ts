@@ -4,6 +4,10 @@ import type { CustomTypeDef, TypeLayout, TypeSummary } from "@/lib/typeSystem";
 
 export type NtBlockKind = "teb" | "peb";
 
+export type HeaderImportOutcome =
+  | { status: "imported"; added: number; replaced: number }
+  | { status: "conflicts"; names: string[]; confirmation: string };
+
 interface NtBlockOverlay {
   address: string | null;
   layout: TypeLayout | null;
@@ -69,6 +73,10 @@ export function useTypes(sessionId: string | undefined) {
 
       async deleteCustomType(id: string): Promise<void> {
         await invoke("delete_custom_type", { id });
+      },
+
+      async importCustomTypeHeader(path: string, confirmation?: string): Promise<HeaderImportOutcome> {
+        return invoke<HeaderImportOutcome>("import_custom_type_header", { path, confirmation: confirmation ?? null });
       },
 
       async parseCustomTypeText(text: string): Promise<CustomTypeDef> {

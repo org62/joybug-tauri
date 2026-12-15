@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Page } from "../helpers/test-fixtures";
 import { IS_WINDOWS } from "../helpers/launch-commands";
 import { fixtureExe } from "../helpers/session-helpers";
@@ -301,6 +304,96 @@ test.describe("Type System", () => {
     } finally {
       if (savedId) await invoke(page, "delete_custom_type", { id: savedId }).catch(() => {});
       await restoreDefaultSettings(page);
+    }
+  });
+
+  test("imports a C header, inspects its types and confirms replacements atomically", async ({ tauriPage: page }) => {
+    test.setTimeout(60_000);
+    const dir = await mkdtemp(join(tmpdir(), "joybug-types-"));
+    const path = join(dir, "example.h");
+    const header = `
+      #include <stdint.h>
+      typedef enum { HEADER_ACTIVE = 1u << 3 } E2EHeaderState;
+      struct E2EHeaderRow { uint8_t tag; E2EHeaderState state; uint64_t payload; E2EHeaderState cells[2][2]; };
+    `;
+    const names = ["E2EHeaderRow", "E2EHeaderState", "E2EHeaderPrefix"];
+    const list = async () => (await invoke(page, "list_custom_types", {}) as CustomTypeDef[])
+      .filter((def) => names.includes(def.name));
+    const original = await list();
+    const dialog = page.getByRole("dialog");
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const openImport = async () => {
+      await button("Import Header…").click();
+      await expect(dialog.getByRole("button", { name: "Import", exact: true })).toBeDisabled();
+      await dialog.getByLabel("Header path").fill(path);
+      await button("Import").click();
+    };
+    let sessionId: string | undefined;
+    try {
+      await configureMinimalStopSettings(page);
+      sessionId = await createAndStartSession(page, "Header import", `"${fixtureExe("hello_c")}"`);
+      await waitForPaused(page, sessionId);
+      await goToWindow(page, "Types");
+      await button("Custom Types").click();
+      await button("New Type").click();
+      await expect(button("Import Header…")).toBeDisabled();
+      await button("Cancel").click();
+      await writeFile(path, header);
+      await openImport();
+      await expect(dialog).toBeHidden();
+      const saved = await list();
+      expect(saved.map((d) => d.name).sort()).toEqual(["E2EHeaderRow", "E2EHeaderState"]);
+      await expect(page.getByText("E2EHeaderRow", { exact: true })).toBeVisible();
+      await page.getByText("E2EHeaderState", { exact: true }).click();
+      await expect(page.getByText("HEADER_ACTIVE", { exact: true })).toBeVisible();
+
+      await button("Inspect").click();
+      const inspect = async (name: string) => {
+        await page.getByPlaceholder(/^Type name/).fill(name);
+        await page.getByRole("button", { name: new RegExp(`${name}.*custom`) }).click();
+      };
+      await inspect("E2EHeaderRow");
+      await expect(page.getByText("payload", { exact: true })).toBeVisible();
+      await expect(page.getByText("+0x8", { exact: true })).toBeVisible();
+      await page.getByText("cells", { exact: true }).click();
+      await expect(page.getByText("[1][1]", { exact: false }).first()).toBeVisible();
+      await expect(page.getByText("HEADER_ACTIVE", { exact: true })).toHaveCount(4);
+      await inspect("E2EHeaderState");
+      await expect(page.getByText("HEADER_ACTIVE", { exact: true })).toBeVisible();
+      await expect(page.getByText("enum · 4 bytes", { exact: true })).toBeVisible();
+
+      await button("Custom Types").click();
+      await writeFile(path, header.replace("payload", "updated"));
+      await openImport();
+      await expect(dialog.getByText("E2EHeaderRow", { exact: true })).toBeVisible();
+      await expect(dialog.getByText("E2EHeaderState", { exact: true })).toBeVisible();
+      await button("Cancel").click();
+      await expect(dialog).toBeHidden();
+      expect(await list()).toEqual(saved);
+      await openImport();
+      await button("Replace and import").click();
+      await expect(dialog).toBeHidden();
+      const replaced = await list();
+      expect(replaced.map((d) => d.id)).toEqual(saved.map((d) => d.id));
+      expect(replaced.find((d) => d.name === "E2EHeaderRow")?.fields[2].name).toBe("updated");
+
+      await writeFile(path, "struct E2EHeaderPrefix { int ok; };\nstruct Broken { int bad:1; };");
+      await openImport();
+      await expect(dialog.locator('[role="alert"]')).toContainText(/line 2, column \d+.*Broken.*bitfields/);
+      await expect(dialog.getByLabel("Header path")).toHaveValue(path);
+      await button("Cancel").click();
+      expect(await list()).toEqual(replaced);
+    } finally {
+      try {
+        if (await dialog.isVisible()) await page.keyboard.press("Escape");
+        for (const def of await list()) {
+          if (!original.some((d) => d.id === def.id)) await invoke(page, "delete_custom_type", { id: def.id });
+        }
+        if (sessionId) await cleanupSession(page, sessionId);
+        await restoreDefaultSettings(page);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     }
   });
 

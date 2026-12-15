@@ -71,6 +71,7 @@ export interface CustomTypeDef {
   id: string;
   name: string;
   fields: CustomFieldDef[];
+  enum_values?: TypeEnumValue[];
   is_union: boolean;
   size: number | null;
   comment: string | null;
@@ -206,7 +207,7 @@ export function renderValue(
       const el = ref.class.element;
       if (el.class.kind === "char") return { text: decodeCharArray(bytes, off, ref.class.count) };
       if (el.class.kind === "wchar") return { text: decodeWCharArray(bytes, off, ref.class.count) };
-      return { text: `${el.name}[${ref.class.count}]` };
+      return { text: el.class.kind === "array" ? ref.name : `${el.name}[${ref.class.count}]` };
     }
     case "enum": {
       const v = readInt(bytes, off, size || 4);
@@ -221,6 +222,11 @@ export function renderValue(
   }
 }
 
+export function arrayLeaf(ref: TypeRef): TypeRef {
+  while (ref.class.kind === "array") ref = ref.class.element;
+  return ref;
+}
+
 /** True when a member can be expanded into a nested struct/enum/array view. */
 export function isExpandable(ref: TypeRef): boolean {
   const k = ref.class.kind;
@@ -230,8 +236,8 @@ export function isExpandable(ref: TypeRef): boolean {
     return pk === "udt" || pk === "enum";
   }
   if (k === "array") {
-    const ek = ref.class.element.class.kind;
-    return ek === "udt" || ek === "enum";
+    const leaf = arrayLeaf(ref);
+    return leaf.class.kind === "udt" || leaf.class.kind === "enum";
   }
   return false;
 }

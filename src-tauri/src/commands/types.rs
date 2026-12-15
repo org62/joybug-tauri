@@ -160,7 +160,7 @@ pub struct TypeMemberData {
     pub module_base: Option<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct TypeEnumValueData {
     pub name: String,
     pub value: i64,

@@ -2,8 +2,21 @@
 //! that turns a definition into the same `TypeLayoutData` shape the PDB types use,
 //! so custom and PDB types render and overlay through one UI path.
 
-use crate::commands::types::{TypeClassData, TypeLayoutData, TypeMemberData, TypeRefData};
-use std::sync::Mutex;
+mod header;
+#[cfg(test)]
+mod tests;
+
+use crate::commands::types::{
+    TypeClassData, TypeEnumValueData, TypeLayoutData, TypeMemberData, TypeRefData,
+};
+use crate::error::Error;
+use crate::error::Result as AppResult;
+use header::{FieldType, MAX_DEPTH};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// One field of a user-defined type.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -21,7 +34,7 @@ pub struct CustomFieldDef {
     pub comment: Option<String>,
 }
 
-/// A user-defined struct/union type.
+/// A user-defined struct, union or imported enum.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct CustomTypeDef {
     #[serde(default)]
@@ -29,6 +42,8 @@ pub struct CustomTypeDef {
     pub name: String,
     #[serde(default)]
     pub fields: Vec<CustomFieldDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_values: Option<Vec<TypeEnumValueData>>,
     /// `false` = struct (sequential offsets), `true` = union (all fields at 0).
     #[serde(default)]
     pub is_union: bool,
@@ -45,57 +60,198 @@ pub struct CustomTypeDef {
 
 const CUSTOM_TYPES_FILE: &str = "custom_types.json";
 
-/// Parsed-file cache: `load_custom_types` runs on every type lookup (custom names
-/// shadow PDB names), so avoid re-reading the file each time. `save_custom_types`
-/// is the only writer and keeps the cache in sync.
-static CACHE: Mutex<Option<Vec<CustomTypeDef>>> = Mutex::new(None);
+pub static STORE: LazyLock<CustomStore> =
+    LazyLock::new(|| CustomStore::new(crate::data_dir::joybug_data_dir()));
 
-pub fn load_custom_types() -> Vec<CustomTypeDef> {
-    let mut cache = CACHE.lock().unwrap();
-    if cache.is_none() {
-        *cache = Some(crate::data_dir::load_json(CUSTOM_TYPES_FILE));
-    }
-    cache.as_ref().unwrap().clone()
+pub struct CustomStore {
+    path: PathBuf,
+    cache: Mutex<Option<Arc<Vec<CustomTypeDef>>>>,
 }
 
-pub fn save_custom_types(types: &[CustomTypeDef]) {
-    crate::data_dir::save_json(CUSTOM_TYPES_FILE, types);
-    *CACHE.lock().unwrap() = Some(types.to_vec());
+#[derive(serde::Serialize, Debug)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HeaderImportOutcome {
+    Imported {
+        added: usize,
+        replaced: usize,
+    },
+    Conflicts {
+        names: Vec<String>,
+        confirmation: String,
+    },
+}
+
+impl CustomStore {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            path: dir.join(CUSTOM_TYPES_FILE),
+            cache: Mutex::new(None),
+        }
+    }
+
+    fn read(&self) -> AppResult<Vec<CustomTypeDef>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(self.error(e)),
+        };
+        serde_json::from_slice(&bytes).map_err(|e| self.error(e))
+    }
+
+    fn error(&self, e: impl std::fmt::Display) -> Error {
+        Error::TargetOperation(format!("{}: {e}", self.path.display()))
+    }
+
+    pub fn load(&self) -> AppResult<Arc<Vec<CustomTypeDef>>> {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(snapshot) = &*cache {
+            return Ok(Arc::clone(snapshot));
+        }
+        let snapshot = Arc::new(self.read()?);
+        *cache = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
+    /// Reads use cheap snapshots. Each mutation starts from disk under the same
+    /// lock, so a changed or unreadable file cannot be overwritten from cache.
+    fn update<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<CustomTypeDef>) -> AppResult<(T, bool)>,
+    ) -> AppResult<T> {
+        let mut cache = self.cache.lock().unwrap();
+        let mut candidate = self.read()?;
+        let (outcome, changed) = edit(&mut candidate)?;
+        if changed {
+            self.persist(&candidate).map_err(|e| self.error(e))?;
+            *cache = Some(Arc::new(candidate));
+        }
+        Ok(outcome)
+    }
+
+    fn persist(&self, candidate: &[CustomTypeDef]) -> io::Result<()> {
+        let dir = self.path.parent().unwrap();
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        {
+            let mut writer = io::BufWriter::new(&mut file);
+            serde_json::to_writer_pretty(&mut writer, candidate)?;
+            writer.flush()?;
+        }
+        file.persist(&self.path)?;
+        Ok(())
+    }
+
+    pub fn save(&self, mut def: CustomTypeDef) -> AppResult<CustomTypeDef> {
+        if def.name.trim().is_empty() {
+            return Err(Error::InvalidParameter("Type name is required".into()));
+        }
+        if def.enum_values.is_some() {
+            return Err(Error::InvalidParameter(
+                "Use Import Header to replace an enum".into(),
+            ));
+        }
+        if def.id.trim().is_empty() {
+            def.id = uuid::Uuid::new_v4().to_string();
+        }
+        self.update(move |types| {
+            match types.iter_mut().find(|c| c.id == def.id) {
+                Some(old) => *old = def.clone(),
+                None => types.push(def.clone()),
+            }
+            Ok((def, true))
+        })
+    }
+
+    pub fn delete(&self, id: &str) -> AppResult<()> {
+        self.update(|types| {
+            let before = types.len();
+            types.retain(|c| c.id != id);
+            Ok(((), types.len() != before))
+        })
+    }
+
+    pub fn import(
+        &self,
+        path: &Path,
+        confirmation: Option<&str>,
+    ) -> AppResult<HeaderImportOutcome> {
+        let mut text = String::new();
+        std::fs::File::open(path)
+            .and_then(|f| {
+                f.take(header::MAX_BYTES as u64 + 1)
+                    .read_to_string(&mut text)
+            })
+            .map_err(|e| Error::InvalidParameter(format!("{}: {e}", path.display())))?;
+        let defs = header::parse_header(&text)
+            .map_err(|e| Error::InvalidParameter(format!("{}: {e}", path.display())))?;
+        self.update(move |types| {
+            let incoming: HashSet<_> = defs.iter().map(|d| d.name.as_str()).collect();
+            let mut conflicts = std::collections::BTreeMap::new();
+            for (i, saved) in types.iter().enumerate() {
+                if incoming.contains(saved.name.as_str())
+                    && conflicts.insert(saved.name.clone(), i).is_some()
+                {
+                    return Err(Error::InvalidParameter(format!(
+                        "Multiple saved types named '{}'; remove duplicates before importing",
+                        saved.name
+                    )));
+                }
+            }
+            if !conflicts.is_empty() || confirmation.is_some() {
+                let mut digest = Sha256::new();
+                let mut add = |bytes: &[u8]| {
+                    digest.update((bytes.len() as u64).to_le_bytes());
+                    digest.update(bytes);
+                };
+                add(text.as_bytes());
+                for &i in conflicts.values() {
+                    add(&serde_json::to_vec(&types[i]).map_err(|e| self.error(e))?);
+                }
+                let token = format!("{:x}", digest.finalize());
+                if confirmation != Some(&token) {
+                    if conflicts.is_empty() {
+                        return Err(Error::InvalidParameter(
+                            "Header or saved types changed. Import again to review.".into(),
+                        ));
+                    }
+                    return Ok((
+                        HeaderImportOutcome::Conflicts {
+                            names: conflicts.into_keys().collect(),
+                            confirmation: token,
+                        },
+                        false,
+                    ));
+                }
+            }
+            let replaced = conflicts.len();
+            let added = defs.len() - replaced;
+            for mut def in defs {
+                if let Some(&i) = conflicts.get(&def.name) {
+                    def.id = std::mem::take(&mut types[i].id);
+                    types[i] = def;
+                } else {
+                    def.id = uuid::Uuid::new_v4().to_string();
+                    types.push(def);
+                }
+            }
+            Ok((HeaderImportOutcome::Imported { added, replaced }, true))
+        })
+    }
 }
 
 // -------------------------------------------------------------------------
 // Type-expression parsing
 // -------------------------------------------------------------------------
 
-/// A parsed type expression: a base type name, pointer depth, and optional array count.
-struct ParsedTypeExpr {
-    base: String,
-    pointer: bool,
-    array_count: Option<u32>,
-}
-
-fn parse_type_expr(expr: &str) -> ParsedTypeExpr {
-    let mut s = expr.trim().to_string();
-
-    // Trailing array: `[N]`
-    let mut array_count = None;
-    if let Some(open) = s.rfind('[') {
-        if let Some(close) = s[open..].find(']') {
-            let inner = s[open + 1..open + close].trim();
-            array_count = inner.parse::<u32>().ok().or(Some(0));
-            s.truncate(open);
-            s = s.trim().to_string();
+impl CustomTypeDef {
+    pub fn kind(&self) -> &'static str {
+        if self.enum_values.is_some() {
+            "enum"
+        } else if self.is_union {
+            "union"
+        } else {
+            "struct"
         }
-    }
-
-    // Pointer stars anywhere (collapse `**` to a single pointer for rendering).
-    let pointer = s.contains('*') || s.to_lowercase().ends_with("ptr");
-    let base = s.replace('*', "").trim().to_string();
-
-    ParsedTypeExpr {
-        base,
-        pointer,
-        array_count,
     }
 }
 
@@ -107,27 +263,52 @@ fn primitive_ref(base: &str) -> Option<TypeRefData> {
     let (name, size, class): (&str, u32, TypeClassData) = match key {
         "void" => ("void", 0, TypeClassData::Void),
         "bool" | "boolean" | "_bool" => ("bool", 1, TypeClassData::Bool),
-        "char" | "int8" | "int8_t" | "i8" | "__int8" | "signed char" => ("char", 1, TypeClassData::Char),
-        "u8" | "uint8" | "uint8_t" | "byte" | "uchar" | "unsigned char" => {
+        "char" | "int8" | "int8_t" | "i8" | "__int8" | "signed char" => {
+            ("char", 1, TypeClassData::Char)
+        }
+        "u8" | "uint8" | "uint8_t" | "byte" | "uchar" | "unsigned char" | "unsigned __int8" => {
             ("unsigned char", 1, TypeClassData::UInt)
         }
         "wchar" | "wchar_t" | "wchar16" | "char16_t" => ("wchar_t", 2, TypeClassData::WChar),
-        "i16" | "int16" | "int16_t" | "short" | "short int" | "__int16" => ("short", 2, TypeClassData::Int),
-        "u16" | "uint16" | "uint16_t" | "word" | "ushort" | "unsigned short" => {
-            ("unsigned short", 2, TypeClassData::UInt)
-        }
-        "i32" | "int32" | "int32_t" | "int" | "long" | "long int" | "__int32" | "long32" => {
+        "i16" | "int16" | "int16_t" | "short" | "short int" | "signed short"
+        | "signed short int" | "__int16" => ("short", 2, TypeClassData::Int),
+        "u16" | "uint16" | "uint16_t" | "word" | "ushort" | "unsigned short"
+        | "unsigned short int" | "unsigned __int16" => ("unsigned short", 2, TypeClassData::UInt),
+        "i32" | "int32" | "int32_t" | "int" | "long" | "long int" | "__int32" | "long32"
+        | "signed" | "signed int" | "signed long" | "signed long int" => {
             ("int", 4, TypeClassData::Int)
         }
         "u32" | "uint32" | "uint32_t" | "dword" | "uint" | "unsigned" | "unsigned int"
-        | "unsigned long" | "ulong" | "ulong32" => ("unsigned long", 4, TypeClassData::UInt),
-        "i64" | "int64" | "int64_t" | "__int64" | "longlong" | "long long" | "quad" => {
-            ("__int64", 8, TypeClassData::Int)
+        | "unsigned long" | "unsigned long int" | "unsigned __int32" | "ulong" | "ulong32" => {
+            ("unsigned long", 4, TypeClassData::UInt)
         }
-        "u64" | "uint64" | "uint64_t" | "qword" | "ulonglong" | "unsigned long long"
-        | "ulong64" | "size_t" | "uintptr_t" => ("unsigned __int64", 8, TypeClassData::UInt),
+        "i64"
+        | "int64"
+        | "int64_t"
+        | "__int64"
+        | "longlong"
+        | "long long"
+        | "quad"
+        | "long long int"
+        | "signed long long"
+        | "signed long long int"
+        | "intptr_t"
+        | "ptrdiff_t"
+        | "intmax_t" => ("__int64", 8, TypeClassData::Int),
+        "u64"
+        | "uint64"
+        | "uint64_t"
+        | "qword"
+        | "ulonglong"
+        | "unsigned long long"
+        | "unsigned long long int"
+        | "unsigned __int64"
+        | "uintmax_t"
+        | "ulong64"
+        | "size_t"
+        | "uintptr_t" => ("unsigned __int64", 8, TypeClassData::UInt),
         "f32" | "float" => ("float", 4, TypeClassData::Float),
-        "f64" | "double" => ("double", 8, TypeClassData::Float),
+        "f64" | "double" | "long double" => ("double", 8, TypeClassData::Float),
         "ptr" | "pointer" | "pvoid" | "lpvoid" | "handle" | "hmodule" | "hwnd" => {
             // A bare pointer type: model as void* (size handled by caller as pointer).
             return Some(TypeRefData {
@@ -151,32 +332,6 @@ fn primitive_ref(base: &str) -> Option<TypeRefData> {
     })
 }
 
-/// Wrap a leaf ref per the parsed pointer/array modifiers.
-fn apply_modifiers(base_ref: TypeRefData, parsed: &ParsedTypeExpr) -> TypeRefData {
-    let mut r = base_ref;
-    if parsed.pointer {
-        r = TypeRefData {
-            name: format!("{} *", r.name),
-            size: 8,
-            class: TypeClassData::Pointer {
-                pointee: Box::new(r),
-            },
-        };
-    }
-    if let Some(count) = parsed.array_count {
-        let elem = r;
-        r = TypeRefData {
-            name: format!("{}[{}]", elem.name, count),
-            size: elem.size.saturating_mul(count),
-            class: TypeClassData::Array {
-                element: Box::new(elem),
-                count,
-            },
-        };
-    }
-    r
-}
-
 /// A named-type lookup result: the ref plus, for PDB types, the module base needed
 /// to expand the nested type by index.
 #[derive(Clone)]
@@ -185,238 +340,328 @@ pub struct ResolvedNamed {
     pub module_base: Option<String>,
 }
 
-/// Resolve one field's type expression into a `(TypeRefData, module_base)`. Primitive
-/// aliases resolve locally; other names are looked up via `resolve_named` (PDB/custom).
-/// Unresolved names become an opaque `Unknown` ref (size 0). The returned module_base
-/// is set only when a bare (non-pointer, non-array) PDB type is referenced.
-fn resolve_field_ref(
-    expr: &str,
-    resolve_named: &mut dyn FnMut(&str) -> Option<ResolvedNamed>,
-) -> (TypeRefData, Option<String>) {
-    let parsed = parse_type_expr(expr);
-    if let Some(base) = primitive_ref(&parsed.base) {
-        return (apply_modifiers(base, &parsed), None);
-    }
-    match resolve_named(&parsed.base) {
-        Some(named) => {
-            // module_base only aids expansion of a directly-referenced UDT; once
-            // wrapped in a pointer/array the member isn't index-expandable anyway.
-            let module_base = if parsed.pointer || parsed.array_count.is_some() {
-                None
-            } else {
-                named.module_base
-            };
-            (apply_modifiers(named.type_ref, &parsed), module_base)
-        }
-        None => (
-            apply_modifiers(
-                TypeRefData {
-                    name: parsed.base.clone(),
-                    size: 0,
-                    class: TypeClassData::Unknown,
-                },
-                &parsed,
-            ),
-            None,
-        ),
-    }
+#[derive(Clone, Copy)]
+struct Metrics {
+    size: u32,
+    align: u32,
+    depth: usize,
 }
 
-/// Natural alignment for offset packing: pointers/large scalars → 8, clamped to the
-/// member size, min 1.
-fn field_alignment(r: &TypeRefData) -> u32 {
-    let base_size = match &r.class {
-        TypeClassData::Array { element, .. } => element.size,
-        TypeClassData::Pointer { .. } => 8,
-        _ => r.size,
-    };
-    base_size.clamp(1, 8).max(1)
+fn align_up(n: u32, align: u32) -> Option<u32> {
+    n.checked_add((align - n % align) % align)
 }
 
-fn align_up(offset: u32, align: u32) -> u32 {
-    if align <= 1 {
-        return offset;
-    }
-    offset.div_ceil(align) * align
+struct Frame<'a> {
+    def: &'a CustomTypeDef,
+    next: usize,
+    cursor: u32,
+    budget: usize,
+    metrics: Metrics,
 }
 
-/// Resolve a custom type definition into a full `TypeLayoutData` (source = "custom").
-/// `resolve_named` resolves referenced non-primitive type names (PDB/custom).
-pub fn resolve_custom_type(
-    def: &CustomTypeDef,
-    resolve_named: &mut dyn FnMut(&str) -> Option<ResolvedNamed>,
-) -> TypeLayoutData {
-    let mut members: Vec<TypeMemberData> = Vec::new();
-    let mut cursor: u32 = 0;
-    let mut max_align: u32 = 1;
-
-    for field in &def.fields {
-        let (type_ref, module_base) = resolve_field_ref(&field.type_expr, resolve_named);
-        let align = field_alignment(&type_ref);
-        max_align = max_align.max(align);
-
-        let offset = if let Some(explicit) = field.offset {
-            explicit
-        } else if def.is_union {
-            0
+impl<'a> Frame<'a> {
+    fn new(def: &'a CustomTypeDef) -> Self {
+        let (size, align) = if def.enum_values.is_some() {
+            (4, 4)
         } else {
-            align_up(cursor, align)
+            (0, 1)
         };
-
-        let end = offset.saturating_add(type_ref.size);
-        if def.is_union {
-            cursor = cursor.max(type_ref.size);
-        } else {
-            cursor = end;
+        Self {
+            def,
+            next: 0,
+            cursor: 0,
+            budget: 32 * 1024 * 1024,
+            metrics: Metrics {
+                size,
+                align,
+                depth: 1,
+            },
         }
-
-        members.push(TypeMemberData {
-            name: field.name.clone(),
-            offset,
-            type_ref,
-            bit_position: None,
-            bit_length: None,
-            module_base,
-        });
     }
 
-    let computed = align_up(cursor, max_align);
-    let size = def.size.unwrap_or(computed);
-
-    TypeLayoutData {
-        name: def.name.clone(),
-        size,
-        kind: if def.is_union { "union" } else { "struct" }.to_string(),
-        index: 0,
-        module_base: "0x0".to_string(),
-        members,
-        enum_values: Vec::new(),
-        source: "custom".to_string(),
+    fn place(&mut self, field: &CustomFieldDef, child: Metrics) -> Option<u32> {
+        let m = &mut self.metrics;
+        m.depth = m.depth.max(child.depth + 1);
+        m.align = m.align.max(child.align);
+        let start = if self.def.is_union { 0 } else { self.cursor };
+        let offset = match field.offset {
+            Some(n) => n,
+            None => align_up(start, child.align)?,
+        };
+        self.cursor = offset.checked_add(child.size)?;
+        m.size = m.size.max(self.cursor);
+        self.next += 1;
+        Some(offset)
     }
+}
+
+/// A resolution pass visits only by-value dependencies. Summaries and validation
+/// need metrics only; materialize nested DTOs only for the requested Inspect root.
+pub struct Layouts<'a, 'p> {
+    defs: HashMap<&'a str, &'a CustomTypeDef>,
+    // Manual records can share names. Identity, not the lookup key, determines
+    // which definition has been sized during this immutable snapshot.
+    sizes: HashMap<*const CustomTypeDef, Metrics>,
+    strict: bool,
+    pdb: &'p mut dyn FnMut(&str) -> Option<ResolvedNamed>,
+    pdb_cache: HashMap<String, Option<ResolvedNamed>>,
+}
+
+impl<'a, 'p> Layouts<'a, 'p> {
+    pub fn new(
+        defs: &'a [CustomTypeDef],
+        strict: bool,
+        pdb: &'p mut dyn FnMut(&str) -> Option<ResolvedNamed>,
+    ) -> Self {
+        let mut index = HashMap::new();
+        for def in defs {
+            index.entry(def.name.as_str()).or_insert(def);
+        }
+        Self {
+            defs: index,
+            sizes: HashMap::new(),
+            strict,
+            pdb,
+            pdb_cache: HashMap::new(),
+        }
+    }
+
+    pub fn size(&mut self, def: &'a CustomTypeDef) -> Result<u32, String> {
+        if let Some(m) = self.sizes.get(&std::ptr::from_ref(def)) {
+            return Ok(m.size);
+        }
+        self.compute(def, None)
+    }
+
+    pub fn layout(&mut self, def: &'a CustomTypeDef) -> Result<TypeLayoutData, String> {
+        let mut members = Vec::new();
+        let size = self.compute(def, Some(&mut members))?;
+        Ok(TypeLayoutData {
+            name: def.name.clone(),
+            size,
+            kind: def.kind().into(),
+            index: 0,
+            module_base: "0x0".into(),
+            members,
+            enum_values: def.enum_values.clone().unwrap_or_default(),
+            source: "custom".into(),
+        })
+    }
+
+    fn custom(&self, ty: &FieldType) -> Option<&'a CustomTypeDef> {
+        if let Some((_, tag)) = ty.tag() {
+            return self.defs.get(tag).copied();
+        }
+        // Bare primitive spellings retain their meaning even when another
+        // import or manual save adds a same-name custom record.
+        let def = self.defs.get(ty.base.as_str())?;
+        primitive_ref(&ty.base).is_none().then_some(*def)
+    }
+
+    fn compute(
+        &mut self,
+        root: &'a CustomTypeDef,
+        mut members: Option<&mut Vec<TypeMemberData>>,
+    ) -> Result<u32, String> {
+        let mut stack = vec![Frame::new(root)];
+        let mut visiting = HashSet::from([std::ptr::from_ref(root)]);
+        while let Some(frame) = stack.last_mut() {
+            let def = frame.def;
+            let Some(field) = def.fields.get(frame.next) else {
+                let mut m = frame.metrics;
+                m.size = match def.size {
+                    Some(size) if def.enum_values.is_none() => size,
+                    _ => align_up(m.size, m.align)
+                        .ok_or_else(|| format!("{}: size overflow", def.name))?,
+                };
+                self.sizes.insert(std::ptr::from_ref(def), m);
+                visiting.remove(&std::ptr::from_ref(def));
+                stack.pop();
+                if stack.is_empty() {
+                    return Ok(m.size);
+                }
+                continue;
+            };
+            let context = |why: &str| format!("{}.{}: {why}", def.name, field.name);
+            let ty = match FieldType::parse(&field.type_expr) {
+                Ok(ty) => ty,
+                Err(_) if !self.strict => FieldType {
+                    base: field.type_expr.trim().into(),
+                    ..Default::default()
+                },
+                Err(e) => return Err(context(&e.to_string())),
+            };
+            if ty.pointers == 0 && ty.callback.is_none() {
+                if let Some(dep) = self.custom(&ty) {
+                    if !self.sizes.contains_key(&std::ptr::from_ref(dep)) {
+                        if !visiting.insert(std::ptr::from_ref(dep)) {
+                            return Err(context("by-value cycle"));
+                        }
+                        if visiting.len() > MAX_DEPTH {
+                            return Err(context("dependency depth exceeds 128"));
+                        }
+                        stack.push(Frame::new(dep));
+                        continue;
+                    }
+                }
+            }
+            // Each nested DTO owns a display name, not just a pointer to its
+            // predecessor. Charge a conservative upper bound before wrapping.
+            let levels = 1 + ty.pointers + ty.dimensions.len();
+            let cost = levels.saturating_mul(192 + field.type_expr.len() + levels);
+            frame.budget = frame
+                .budget
+                .checked_sub(cost)
+                .ok_or_else(|| context("expanded layout too large"))?;
+            let emit = members.is_some() && std::ptr::eq(def, root);
+            let (metrics, named) = self.resolve(&ty, emit).map_err(|e| context(&e))?;
+            if metrics.depth >= MAX_DEPTH {
+                return Err(context("dependency depth exceeds 128"));
+            }
+            let offset = frame
+                .place(field, metrics)
+                .ok_or_else(|| context("offset overflow"))?;
+            if let (Some(out), Some(named)) = (members.as_deref_mut(), named) {
+                out.push(TypeMemberData {
+                    name: field.name.clone(),
+                    offset,
+                    type_ref: named.type_ref,
+                    module_base: named.module_base,
+                    bit_length: None,
+                    bit_position: None,
+                });
+            }
+        }
+        unreachable!()
+    }
+
+    fn field_size(&mut self, ty: &FieldType) -> Result<u32, String> {
+        self.resolve(ty, false).map(|(m, _)| m.size)
+    }
+
+    fn resolve(
+        &mut self,
+        ty: &FieldType,
+        emit: bool,
+    ) -> Result<(Metrics, Option<ResolvedNamed>), String> {
+        let indirect = ty.pointers > 0 || ty.callback.is_some();
+        let mut metrics = Metrics {
+            size: 8,
+            align: 8,
+            depth: 0,
+        };
+        if indirect && !emit {
+            return Ok((array_metrics(metrics, ty)?, None));
+        }
+        let name = ty.tag().map_or(ty.base.as_str(), |(_, n)| n);
+        let mut module_base = None;
+        let mut leaf = if ty.callback.is_some() {
+            TypeRefData {
+                name: "code".into(),
+                size: 0,
+                class: TypeClassData::Unknown,
+            }
+        } else if let Some(def) = self.custom(ty) {
+            if !indirect {
+                metrics = self.sizes[&std::ptr::from_ref(def)];
+            }
+            TypeRefData {
+                name: name.into(),
+                size: if indirect { 0 } else { metrics.size },
+                class: if def.enum_values.is_some() {
+                    TypeClassData::Enum { index: 0 }
+                } else {
+                    TypeClassData::Udt { index: 0 }
+                },
+            }
+        } else {
+            let leaf = if let Some(primitive) = primitive_ref(&ty.base) {
+                primitive
+            } else if self.strict {
+                return Err(format!("unresolved type {name}"));
+            } else {
+                if !self.pdb_cache.contains_key(name) {
+                    self.pdb_cache.insert(name.to_owned(), (self.pdb)(name));
+                }
+                match self.pdb_cache[name].clone() {
+                    Some(named) => {
+                        module_base = named.module_base;
+                        named.type_ref
+                    }
+                    None => TypeRefData {
+                        name: name.into(),
+                        size: 0,
+                        class: TypeClassData::Unknown,
+                    },
+                }
+            };
+            if !indirect {
+                if self.strict && leaf.size == 0 {
+                    return Err(format!("incomplete type {name}"));
+                }
+                metrics.size = leaf.size;
+                metrics.align = leaf.size.clamp(1, 8);
+            }
+            leaf
+        };
+        metrics = array_metrics(metrics, ty)?;
+        if !emit {
+            return Ok((metrics, None));
+        }
+        if ty.callback.is_some() {
+            leaf = TypeRefData {
+                name: ty.spelling(),
+                size: 8,
+                class: TypeClassData::Pointer {
+                    pointee: Box::new(leaf),
+                },
+            };
+        } else {
+            for _ in 0..ty.pointers {
+                leaf = TypeRefData {
+                    name: format!("{} *", leaf.name),
+                    size: 8,
+                    class: TypeClassData::Pointer {
+                        pointee: Box::new(leaf),
+                    },
+                };
+            }
+        }
+        let mut suffix = String::new();
+        let base_len = leaf.name.len();
+        for &count in ty.dimensions.iter().rev() {
+            suffix.insert_str(0, &format!("[{count}]"));
+            leaf = TypeRefData {
+                name: format!("{}{suffix}", &leaf.name[..base_len]),
+                size: leaf.size * count,
+                class: TypeClassData::Array {
+                    element: Box::new(leaf),
+                    count,
+                },
+            };
+        }
+        Ok((
+            metrics,
+            Some(ResolvedNamed {
+                type_ref: leaf,
+                module_base,
+            }),
+        ))
+    }
+}
+
+fn array_metrics(mut m: Metrics, ty: &FieldType) -> Result<Metrics, String> {
+    for &count in &ty.dimensions {
+        m.size = m.size.checked_mul(count).ok_or("array size overflow")?;
+    }
+    Ok(m)
 }
 
 // -------------------------------------------------------------------------
 // C-like struct text parser
 // -------------------------------------------------------------------------
 
-/// Strip `//` line comments and `/* */` block comments.
-fn strip_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i += 2;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Parse a C-like struct/union declaration into a `CustomTypeDef`.
-/// Accepts an optional `typedef`/`struct`/`union` keyword, a name, and a `{ ... }`
-/// body of `<type> <field>[N]?;` declarations. Field offsets are left auto (None).
+/// Pasting produces one unsaved draft. Its PDB references need not resolve yet.
 pub fn parse_c_struct(text: &str) -> Result<CustomTypeDef, String> {
-    let text = strip_comments(text);
-    let text = text.trim();
-
-    let open = text
-        .find('{')
-        .ok_or_else(|| "expected a '{' to open the struct body".to_string())?;
-    let close = text
-        .rfind('}')
-        .ok_or_else(|| "expected a '}' to close the struct body".to_string())?;
-    if close <= open {
-        return Err("malformed braces".to_string());
-    }
-
-    let header = &text[..open];
-    let is_union = header.split_whitespace().any(|w| w == "union");
-    // Name = last identifier token in the header (skips typedef/struct/union keywords).
-    let name = header
-        .split_whitespace()
-        .filter(|w| !matches!(*w, "typedef" | "struct" | "union" | "class"))
-        .next_back()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return Err("could not determine the type name from the header".to_string());
-    }
-
-    let body = &text[open + 1..close];
-    let mut fields = Vec::new();
-    for raw in body.split(';') {
-        let decl = raw.trim();
-        if decl.is_empty() {
-            continue;
-        }
-        let (type_expr, field_name) = parse_field_decl(decl)
-            .ok_or_else(|| format!("could not parse field declaration: '{}'", decl))?;
-        fields.push(CustomFieldDef {
-            name: field_name,
-            type_expr,
-            offset: None,
-            comment: None,
-        });
-    }
-
-    Ok(CustomTypeDef {
-        id: String::new(),
-        name,
-        fields,
-        is_union,
-        size: None,
-        comment: None,
-    })
-}
-
-/// Split one field declaration into (type_expr, field_name).
-/// Handles `unsigned long x`, `void *Peb`, `wchar_t name[16]`, `_LIST_ENTRY Links`.
-fn parse_field_decl(decl: &str) -> Option<(String, String)> {
-    // Peel a trailing array off the whole decl and re-attach to the type expr.
-    let mut work = decl.to_string();
-    let mut array_suffix = String::new();
-    if let Some(open) = work.find('[') {
-        if let Some(rel_close) = work[open..].find(']') {
-            array_suffix = work[open..open + rel_close + 1].to_string();
-            work.replace_range(open..open + rel_close + 1, "");
-        }
-    }
-
-    // Normalize `*` to be space-separated so tokenization is simple.
-    let work = work.replace('*', " * ");
-    let tokens: Vec<&str> = work.split_whitespace().collect();
-    if tokens.len() < 2 {
-        return None;
-    }
-
-    // The field name is the last token; everything before is the type.
-    let field_name = tokens.last().unwrap().to_string();
-    let mut type_tokens: Vec<&str> = tokens[..tokens.len() - 1].to_vec();
-
-    // A `*` sits between type and name (`void * Peb`): keep it in the type expr.
-    let has_ptr = type_tokens.contains(&"*");
-    type_tokens.retain(|t| *t != "*");
-    if type_tokens.is_empty() {
-        return None;
-    }
-
-    let mut type_expr = type_tokens.join(" ");
-    if has_ptr {
-        type_expr.push_str(" *");
-    }
-    type_expr.push_str(&array_suffix);
-
-    Some((type_expr, field_name))
+    header::parse_draft(text).map_err(|e| e.to_string())
 }

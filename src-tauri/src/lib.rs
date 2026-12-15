@@ -285,6 +285,7 @@ pub fn run() {
                 commands::save_custom_type,
                 commands::delete_custom_type,
                 commands::parse_custom_type_text,
+                commands::import_custom_type_header,
                 commands::save_text_file,
                 commands::update_window_state,
                 commands::get_debug_settings,
