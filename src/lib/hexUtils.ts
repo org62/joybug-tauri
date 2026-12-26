@@ -351,37 +351,6 @@ export function getUnitsPerRow(viewMode: ViewMode, pointerSize = 8): number {
 }
 
 // ============================================================================
-// Selection utilities
-// ============================================================================
-
-/**
- * Get normalized selection range (start <= end)
- */
-export function getNormalizedSelection(
-  start: number | null,
-  end: number | null
-): { start: number; end: number } | null {
-  if (start === null || end === null) return null;
-  return {
-    start: Math.min(start, end),
-    end: Math.max(start, end),
-  };
-}
-
-/**
- * Get bytes from memory for a selection range
- */
-export function getSelectedBytes(
-  memoryData: Uint8Array,
-  startOffset: number,
-  endOffset: number
-): Uint8Array {
-  const start = Math.min(startOffset, endOffset);
-  const end = Math.max(startOffset, endOffset);
-  return memoryData.slice(start, end + 1);
-}
-
-// ============================================================================
 // Clipboard format utilities
 // ============================================================================
 
@@ -389,7 +358,7 @@ export function getSelectedBytes(
  * Format bytes as ASCII text (non-printable chars become '.')
  */
 export function formatBytesAsText(bytes: Uint8Array): string {
-  return Array.from(bytes).map(byteToAscii).join('');
+  return bytesToAscii(bytes);
 }
 
 /**
@@ -423,7 +392,7 @@ export function formatBytesAsHexUnits(bytes: Uint8Array, viewMode: ViewMode, poi
   const units: string[] = [];
 
   for (let i = 0; i < bytes.length; i += config.bytesPerUnit) {
-    const unitBytes = bytes.slice(i, i + config.bytesPerUnit);
+    const unitBytes = bytes.subarray(i, i + config.bytesPerUnit);
     if (unitBytes.length === config.bytesPerUnit) {
       units.push(config.formatValue(unitBytes, true)); // true = little-endian
     } else {
@@ -441,25 +410,12 @@ export function formatBytesAsHexUnits(bytes: Uint8Array, viewMode: ViewMode, poi
  * Format bytes as hex dump (full 16-byte rows only)
  * Example: 00007FF812340000: 48 65 6C 6C 6F 20 57 6F 72 6C 64 21 00 00 00 00  Hello World!....
  */
-export function formatBytesAsDump(
-  memoryData: Uint8Array,
-  baseAddress: bigint,
-  startOffset: number,
-  endOffset: number
-): string {
-  // Normalize range
-  const rangeStart = Math.min(startOffset, endOffset);
-  const rangeEnd = Math.max(startOffset, endOffset);
-
-  // Round to row boundaries (full lines only)
-  const rowStart = Math.floor(rangeStart / BYTES_PER_ROW) * BYTES_PER_ROW;
-  const rowEnd = Math.ceil((rangeEnd + 1) / BYTES_PER_ROW) * BYTES_PER_ROW;
-
+export function formatBytesAsDump(memoryData: Uint8Array, baseAddress: bigint): string {
   const lines: string[] = [];
 
-  for (let offset = rowStart; offset < rowEnd && offset < memoryData.length; offset += BYTES_PER_ROW) {
+  for (let offset = 0; offset < memoryData.length; offset += BYTES_PER_ROW) {
     const rowAddress = baseAddress + BigInt(offset);
-    const rowBytes = memoryData.slice(offset, Math.min(offset + BYTES_PER_ROW, memoryData.length));
+    const rowBytes = memoryData.subarray(offset, offset + BYTES_PER_ROW);
 
     // Hex part (space-separated)
     const hexParts: string[] = [];

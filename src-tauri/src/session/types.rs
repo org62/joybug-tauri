@@ -28,7 +28,7 @@ pub enum UICommand {
         reply: tokio::sync::mpsc::Sender<crate::commands::SymbolResult>,
     },
     ReadMemory{ address: u64, size: usize },
-    WriteMemory{ address: u64, data: Vec<u8> },
+    WriteMemory { address: u64, data: Vec<u8>, reply: tokio::sync::mpsc::Sender<Result<(), String>> },
     GetMemoryRegions,
     Dereference{ address: u64, count: usize },
     DereferenceBatch{ addresses: Vec<u64> },

@@ -26,12 +26,12 @@ export function dataDir(): string {
   return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "joybug-tauri");
 }
 
-/** Absolute path to a built debuggee fixture (see e2e/fixtures/build.mjs).
+/** Absolute path to a built fixture (see e2e/fixtures/build.mjs).
  *  `hello_c32` is the 32-bit (WOW64) build of hello_c; `overlap_asm` carries
- *  hand-encoded overlapping code. The MASM, WOW64 and SEH fixtures only exist
- *  on Windows, `signal_c` (POSIX signals) only off it. */
+ *  hand-encoded overlapping code. The MASM, WOW64, SEH and sparse-file fixtures
+ *  only exist on Windows, `signal_c` (POSIX signals) only off it. */
 export function fixtureExe(
-  name: "hello_c" | "hello_asm" | "overlap_asm" | "watch_c" | "crash_c" | "seh_break_c" | "hello_c32" | "echo_c" | "sleeper_c" | "signal_c",
+  name: "hello_c" | "hello_asm" | "overlap_asm" | "watch_c" | "crash_c" | "seh_break_c" | "hello_c32" | "echo_c" | "sleeper_c" | "signal_c" | "sparse_file_c",
 ): string {
   return path.resolve(__dirname, "..", "fixtures", "bin", `${name}${IS_WINDOWS ? ".exe" : ""}`);
 }

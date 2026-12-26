@@ -118,7 +118,12 @@ pub fn run() {
     }
 
     tauri::Builder::default()
-        .on_page_load(commands::retire_document_layouts)
+        .on_page_load(|webview, page| {
+            commands::retire_document_layouts(webview, page);
+            if page.event() == tauri::webview::PageLoadEvent::Started && webview.label() == "main" {
+                webview.state::<commands::RawFilesState>().retire_page();
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -145,6 +150,7 @@ pub fn run() {
         .manage(commands::CoalescedJobs::default())
         .manage(commands::SourceIndexCache::default())
         .manage(commands::PeFilesState::default())
+        .manage(commands::RawFilesState::default())
         .manage(commands::DecompilerSymbols::default())
         .manage(StartupAttachState(std::sync::Mutex::new(startup_attach)))
         .setup(|app| {
@@ -216,7 +222,6 @@ pub fn run() {
                 suspend_threads,
                 resume_threads,
                 terminate_threads,
-                request_memory_write,
                 set_memory_protection,
                 toggle_breakpoint,
                 set_breakpoints,
@@ -265,6 +270,7 @@ pub fn run() {
             ],
             controls: [
                 pause_debug_session, terminate_debug_session,
+                request_memory_write,
                 retry_module_symbols, unload_module_symbols, load_module_pdb,
             ],
             direct: [
@@ -310,6 +316,10 @@ pub fn run() {
                 commands::release_source_window,
                 commands::scan_image_patches,
                 commands::get_patches,
+                commands::raw_file_open,
+                commands::raw_file_read,
+                commands::raw_file_write,
+                commands::raw_file_close,
                 commands::pe_open,
                 commands::pe_read_bytes,
                 commands::pe_write_bytes,

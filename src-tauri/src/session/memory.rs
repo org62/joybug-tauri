@@ -128,7 +128,7 @@ pub(crate) fn process_memory_write(
     pid: u32,
     address: u64,
     data: &[u8],
-) {
+) -> std::result::Result<(), String> {
     debug!("📤 Processing memory write request: pid={}, address=0x{:X}, size={}", pid, address, data.len());
 
     match session.write_memory(pid, address, data.to_vec()) {
@@ -154,6 +154,7 @@ pub(crate) fn process_memory_write(
                     debug!("📡 Emitted memory-write-result event for address 0x{:X}", address);
                 }
             }
+            Ok(())
         }
         Err(e) => {
             error!("Failed to write memory: {}", e);
@@ -174,6 +175,7 @@ pub(crate) fn process_memory_write(
                     error!("Failed to emit memory-write-error event: {}", emit_err);
                 }
             }
+            Err(e.to_string())
         }
     }
 }

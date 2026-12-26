@@ -8,6 +8,9 @@
 
 volatile unsigned int g_watch_target = 0;
 
+/* Separate writable pages for the Memory editor's cross-window Apply test. */
+volatile unsigned char g_hex_pages[0x6000];
+
 NOINLINE void access_loop(void)
 {
     for (unsigned int i = 0; i < 64; i++)

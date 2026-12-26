@@ -2,7 +2,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Page } from "@/components/ui/page";
 import { Link } from "react-router-dom";
-import { Bug, FileSearch, ScrollText, Settings, Info } from "lucide-react";
+import { Binary, Bug, FileSearch, ScrollText, Settings, Info } from "lucide-react";
 import { imageTerms } from "@/lib/imageTerms";
 import { usePlatform } from "@/hooks/usePlatform";
 
@@ -50,6 +50,23 @@ export default function Home() {
             <CardContent>
               <Link to="/pe">
                 <Button variant="outline" className="w-full">Open {terms.viewer}</Button>
+              </Link>
+            </CardContent>
+          </Card>
+
+          <Card className="hover:shadow-lg transition-shadow">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Binary className="size-5 text-syn-accent" />
+                Hex Editor
+              </CardTitle>
+              <CardDescription>
+                Inspect and overwrite bytes in any file
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <Link to="/hex">
+                <Button variant="outline" className="w-full">Open Hex Editor</Button>
               </Link>
             </CardContent>
           </Card>

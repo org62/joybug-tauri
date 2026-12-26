@@ -26,7 +26,8 @@ import { SymbolPreview } from "@/components/SymbolSearchView";
 import { PeStringsView } from "@/components/pe/PeStringsView";
 import { PeXrefsView, PeXref, PeXrefsFetchFn } from "@/components/pe/PeXrefsView";
 import { OpenPeDialog } from "@/components/pe/OpenPeDialog";
-import { ImageSymbolsMenu, SaveChangesDialog } from "@/components/pe/ImageFileMenus";
+import { ImageSymbolsMenu } from "@/components/pe/ImageFileMenus";
+import { SaveChangesDialog } from "@/components/SaveChangesDialog";
 import { useQuickEmulation, QuickEmulationResult, QuickEmulationState, EmulationRunner } from "@/hooks/useQuickEmulation";
 import { HexDataSource } from "@/hooks/useHexEditor";
 import { AsmDisassembleFn, Instruction } from "@/hooks/useAssemblyView";
@@ -36,7 +37,7 @@ import { PeScanFn, PeStringScanResult } from "@/hooks/usePeStringScan";
 import type { ExpressionContext, SymbolResolver } from "@/lib/addressExpression";
 import { PeMapping, AddrMode, AddrTriple, buildMapping, fileOffsetForImageVa, formatOffset, formatVa, rvaToVa, tripleFromInput, tripleFromVa } from "@/lib/peAddress";
 import { appNavHistory } from "@/lib/navHistory";
-import { imageWorkspace, type ImageDocument, type PeFileSummary } from "@/lib/peWorkspace";
+import { imageBufferOffset, imageWorkspace, type ImageDocument, type PeFileSummary } from "@/lib/peWorkspace";
 import { useNavHistoryDock } from "@/hooks/useNavHistoryDock";
 import { formatTauriError, moduleBasename } from "@/lib/sessionHelpers";
 import { toastError } from "@/lib/logger";
@@ -140,6 +141,7 @@ const PeHexTab: React.FC = () => {
   if (!document || !hexDataSource || !mapping) return <NoFilePlaceholder />;
   return (
     <HexView
+      key={document.scope}
       navigation={document.hexNavigation}
       scrollAnchor={document.hexAnchor}
       flushEdit={document.flushEdit}
@@ -415,8 +417,9 @@ export default function PeReader() {
   const mapping = useMemo(() => info && base ? buildMapping(info, BigInt(base)) : null, [info, base]);
   const hexDataSource = useMemo<HexDataSource | null>(() => active && ({
     draft: active.draft,
+    byteLength: BigInt(active.summary.size),
     readBytes: async (offset, size) => {
-      const bytes = await invoke<ArrayBuffer>("pe_read_bytes", { path: active.path, offset, size });
+      const bytes = await invoke<ArrayBuffer>("pe_read_bytes", { path: active.path, offset: imageBufferOffset(offset), size });
       return new Uint8Array(bytes);
     },
   }), [active]);
@@ -565,7 +568,7 @@ export default function PeReader() {
         </div>
       </div>
       <OpenPeDialog open={openDialog} onOpenChange={setOpenDialog} onConfirm={loadPath} />
-      <SaveChangesDialog returnFocus={focusFileControls} />
+      <SaveChangesDialog prompt={imageWorkspace.prompts.current} returnFocus={focusFileControls} />
     </Page>
   );
 }

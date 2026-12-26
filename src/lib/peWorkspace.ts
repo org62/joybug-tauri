@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { resolve as resolvePath } from "@tauri-apps/api/path";
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import type { ModuleExtraInfo } from "@/hooks/useModuleInfo";
-import type { HexDraftByte, HexFileDraft } from "@/hooks/useHexEditor";
+import { SavePrompts, SparseHexDraft } from "@/lib/hexFileDraft";
 import { toastError, toastSuccess } from "@/lib/logger";
 import { DisassemblyGraphTarget, NavigationChannel, type DisassemblyNavRequest, type MemoryNavRequest } from "@/lib/navigationStore";
 import { appNavHistory } from "@/lib/navHistory";
@@ -22,8 +22,15 @@ export interface PeFileSummary {
   symbol_count: number;
 }
 
-type SaveChoice = "save" | "discard" | "cancel";
-type DirtyPrompt = { document: ImageDocument; answer: (choice: SaveChoice) => void };
+/** Only the image buffer IPC uses numeric file offsets. */
+export function imageBufferOffset(offset: bigint): number {
+  if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError("Invalid image file offset");
+  return Number(offset);
+}
+
+function* fieldOffsets(start: number, length: number) {
+  for (let i = 0; i < length; i++) yield BigInt(start + i);
+}
 
 async function fileKey(path: string, windows: boolean): Promise<string> {
   const absolute = await resolvePath(path);
@@ -51,9 +58,12 @@ export class ImageDocument {
   private operations = Promise.resolve();
   private writesPending = 0;
   private bufferDirty = false;
-  private bytes = new Map<bigint, HexDraftByte>();
-  private draftListeners = new Set<() => void>();
-  private writeRevision = 0;
+  readonly draft: SparseHexDraft = new SparseHexDraft({
+    canEdit: () => !this.retiring,
+    isWriting: () => this.writing,
+    notify: () => this.notify(),
+    apply: () => this.write(() => this.applyDraft()),
+  });
 
   constructor(
     readonly key: string,
@@ -65,7 +75,7 @@ export class ImageDocument {
     this.path = summary.path;
   }
 
-  get dirty() { return this.bufferDirty || this.bytes.size !== 0; }
+  get dirty() { return this.bufferDirty || this.draft.dirty; }
   get writing() { return this.writesPending !== 0; }
   get canRetire() { return !this.retiring && !this.symbolRequest; }
   get settled() { return this.operations; }
@@ -81,72 +91,19 @@ export class ImageDocument {
   write<T>(operation: () => Promise<T>): Promise<T> {
     this.writesPending++;
     this.notify();
-    this.notifyDraft();
+    this.draft.notify();
     return this.enqueue(operation).finally(() => {
       this.writesPending--;
       this.notify();
-      this.notifyDraft();
+      this.draft.notify();
     });
   }
 
-  private notifyDraft() {
-    this.draftListeners.forEach((listener) => listener());
-  }
-
-  private updateDraft(next: Map<bigint, HexDraftByte>, wrote = false) {
-    const dirty = this.dirty;
-    this.bytes = next;
-    if (wrote) this.writeRevision++;
-    this.notifyDraft();
-    if (dirty !== this.dirty || wrote) this.notify();
-  }
-
-  readonly draft: HexFileDraft = {
-    getSnapshot: () => this.bytes,
-    getWriteRevision: () => this.writeRevision,
-    isWriting: () => this.writing,
-    subscribe: (listener) => {
-      this.draftListeners.add(listener);
-      return () => { this.draftListeners.delete(listener); };
-    },
-    stage: (edits) => {
-      if (this.retiring || !edits.size) return;
-      const next = new Map(this.bytes);
-      for (const [offset, value] of edits) next.set(offset, { value });
-      this.updateDraft(next);
-    },
-    discard: () => {
-      if (!this.retiring && !this.writing) this.updateDraft(new Map());
-    },
-    apply: () => this.retiring ? Promise.reject(new Error("File is closing or reopening")) : this.write(() => this.applyDraft()),
-  };
-
-  private async applyDraft() {
-    const entries = [...this.bytes].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    let written = 0;
-    try {
-      while (written < entries.length) {
-        const [start, first] = entries[written];
-        const data = [first.value];
-        let end = written + 1;
-        while (end < entries.length && entries[end][0] === entries[end - 1][0] + 1n) {
-          data.push(entries[end++][1].value);
-        }
-        await invoke("pe_write_bytes", { path: this.path, offset: Number(start), data });
-        this.bufferDirty = true;
-        written = end;
-      }
-    } finally {
-      if (written) {
-        const next = new Map(this.bytes);
-        for (let i = 0; i < written; i++) {
-          const [offset, value] = entries[i];
-          // The editor can stage a newer value while the IPC is in flight.
-          if (next.get(offset) === value) next.delete(offset);
-        }
-        this.updateDraft(next, true);
-      }
-    }
+  private applyDraft() {
+    return this.draft.writeRanges(async (offset, data) => {
+      await invoke("pe_write_bytes", { path: this.path, offset: imageBufferOffset(offset), data });
+      this.bufferDirty = true;
+    });
   }
 
   async save(target: string | null) {
@@ -158,22 +115,13 @@ export class ImageDocument {
 
   async setField(field: string, value: number) {
     if (this.retiring) return;
-    const stagedBefore = this.bytes;
+    const stagedBefore = this.draft.getSnapshot();
     try {
       await this.write(async () => {
         const [start, length] = await invoke<[number, number]>("pe_set_field", { path: this.path, field, value });
         this.summary = { ...this.summary, info: applyFieldEdit(this.summary.info, field, value) };
         this.bufferDirty = true;
-        let remaining = this.bytes;
-        for (let i = 0; i < length; i++) {
-          const offset = BigInt(start + i);
-          const old = stagedBefore.get(offset);
-          if (old && remaining.get(offset) === old) {
-            if (remaining === this.bytes) remaining = new Map(remaining);
-            remaining.delete(offset);
-          }
-        }
-        this.updateDraft(remaining, true);
+        this.draft.acknowledge(stagedBefore, fieldOffsets(start, length));
       });
     } catch (err) {
       toastError(`Failed to edit field: ${formatTauriError(err)}`);
@@ -186,12 +134,31 @@ type OpenJob = { base: string | null; pdbPath: string | null; done: Promise<Imag
 class ImageWorkspace {
   documents: readonly ImageDocument[] = [];
   active: ImageDocument | null = null;
-  prompt: DirtyPrompt | null = null;
   private generation = 0;
   private selection = 0;
   private opening = new Map<string, OpenJob>();
   private copies = new Map<string, Promise<void>>();
-  private prompts = new Set<DirtyPrompt>();
+  // Image Save replaces a whole buffer. A raw editor modifying the same path
+  // would make that buffer stale even if the two drafts never overlap.
+  private rawPaths = new Map<string, string>();
+
+  async claimRaw(id: string, path: string, windows: boolean) {
+    const key = await fileKey(path, windows);
+    if (this.copies.has(key) || this.opening.has(key) || this.documents.some((doc) => doc.key === key)) {
+      throw new Error("Close the file in the image viewer first.");
+    }
+    this.rawPaths.set(id, key);
+  }
+
+  releaseRaw(id: string) {
+    this.rawPaths.delete(id);
+  }
+
+  private checkRawOwner(key: string) {
+    for (const path of this.rawPaths.values()) {
+      if (path === key) throw new Error("Close the file in Hex Editor first.");
+    }
+  }
   private version = 0;
   private listeners = new Set<() => void>();
 
@@ -206,6 +173,8 @@ class ImageWorkspace {
     this.version++;
     this.listeners.forEach((listener) => listener());
   };
+
+  readonly prompts = new SavePrompts(this.notify);
 
   private activate(document: ImageDocument, recordHistory: boolean) {
     if (!this.documents.includes(document) || this.active === document) return;
@@ -233,6 +202,7 @@ class ImageWorkspace {
     let key: string;
     try {
       key = await fileKey(path, windows);
+      this.checkRawOwner(key);
     } catch (err) {
       toastError(`Failed to resolve image path: ${formatTauriError(err)}`);
       return;
@@ -301,6 +271,7 @@ class ImageWorkspace {
         const target = copy ? await saveFileDialog({ defaultPath: document.path }) : null;
         if (copy && !target) return;
         const key = target ? await fileKey(target, windows) : document.key;
+        this.checkRawOwner(key);
         if (!target || key === document.key) {
           await document.save(null);
           toastSuccess("File saved");
@@ -373,7 +344,7 @@ class ImageWorkspace {
     return document.enqueue(async () => {
       await document.symbolRequest?.done.catch(() => {});
       if (document.dirty) {
-        const choice = await this.askSave(document);
+        const choice = await this.prompts.ask(document.path);
         if (choice === "cancel") return null;
         if (choice === "save") {
           try {
@@ -387,23 +358,6 @@ class ImageWorkspace {
       return action();
     }).finally(() => {
       document.retiring = false;
-      this.notify();
-    });
-  }
-
-  private askSave(document: ImageDocument): Promise<SaveChoice> {
-    return new Promise((resolve) => {
-      const prompt: DirtyPrompt = {
-        document,
-        answer: (choice) => {
-          if (!this.prompts.delete(prompt)) return;
-          this.prompt = this.prompts.values().next().value ?? null;
-          this.notify();
-          resolve(choice);
-        },
-      };
-      this.prompts.add(prompt);
-      this.prompt ??= prompt;
       this.notify();
     });
   }

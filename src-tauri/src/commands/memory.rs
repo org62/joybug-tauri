@@ -31,21 +31,35 @@ pub fn request_memory_read(
     )
 }
 
-#[tauri::command]
-pub fn request_memory_write(
-    session_id: String,
-    address: u64,
-    data: Vec<u8>,
-    session_states: State<'_, SessionStatesMap>,
-    oob_pool: State<'_, super::OobPool>,
-    app_handle: tauri::AppHandle,
-) -> Result<()> {
-    let handle = Some(app_handle);
-    super::paused_or_oob(
-        &session_id, &session_states, &oob_pool,
-        UICommand::WriteMemory { address, data: data.clone() },
-        move |client, pid| process_memory_write(client, &handle, pid, address, &data),
-    )
+/// Admit in IPC order, but resolve only after the write (not just the enqueue).
+/// The reply is private to this request even when two grids edit the same address.
+pub(crate) fn request_memory_write(invoke: tauri::ipc::Invoke) -> bool {
+    use tauri::Manager;
+    const NAME: &str = "request_memory_write";
+    let submit = || -> std::result::Result<_, tauri::ipc::InvokeError> {
+        let session_id: String = super::ingress_arg(&invoke, NAME, "sessionId")?;
+        let run_id = super::ingress_arg(&invoke, NAME, "runId")?;
+        let address = super::ingress_arg(&invoke, NAME, "address")?;
+        let data: Vec<u8> = super::ingress_arg(&invoke, NAME, "data")?;
+        let app = invoke.message.webview_ref().app_handle();
+        let (reply, answer) = tokio::sync::mpsc::channel(1);
+        super::paused_or_oob_for_run(
+            &session_id, &app.state::<SessionStatesMap>(), &app.state::<super::OobPool>(), run_id,
+            UICommand::WriteMemory { address, data: data.clone(), reply: reply.clone() },
+            |client, pid| {
+                let result = process_memory_write(client, &Some(app.clone()), pid, address, &data);
+                let _ = reply.try_send(result);
+            },
+        )?;
+        Ok(answer)
+    };
+    match submit() {
+        Err(err) => invoke.resolver.invoke_error(err),
+        Ok(mut answer) => invoke.resolver.respond_async(async move {
+            answer.recv().await.unwrap_or_else(|| Err("Write cancelled".into())).map_err(Into::into)
+        }),
+    }
+    true
 }
 
 /// Read a small chunk at each address in one call over the pooled live OOB

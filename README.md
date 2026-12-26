@@ -85,6 +85,14 @@
 - **Cross-process access.** Opt in to the *Sensitive APIs* group and every `OpenProcess` / `OpenThread` is logged with its decoded access mask — `VM_OPERATION|VM_READ|VM_WRITE` against *another* process is the signature of injection or credential theft. (The reads and writes themselves aren't in ETW: those live in a provider only a signed anti-malware process may consume.)
 - **Tracing without a VM.** The same collector attaches to a local debuggee, or runs standalone with no debugger at all, as a lightweight Procmon.
 
+### Hex Editor
+
+Open or drop a regular file, including files larger than 4 GiB. **Go** takes a hexadecimal file offset. Edits stay staged when you switch pages. Close a file in the image viewer before opening it here.
+
+**Save** overwrites only the edited ranges in place. Don't resize the file in another program while saving. A save isn't atomic: if it fails, some bytes may already be on disk. Retry to write the remaining edits.
+
+In the editor, image viewer, or live Memory view, right-click a byte and choose **Mark selection start**. Jump or scroll to another byte and choose **Mark selection end**. Both endpoints count, in either order. Escape clears the mark. Copy accepts up to 1 MiB, including the full rows used by **Copy Dump**.
+
 ### Standalone image viewer
 
 Inspect PE and ELF files without running them. The title-bar switcher lists live debug sessions and open files together. It distinguishes same-named files by full path and restores each file's view when you switch. Open files and unsaved changes survive route changes, not app restarts.

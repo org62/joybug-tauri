@@ -4,6 +4,7 @@ import { useSessionContext, Symbol } from '@/contexts/SessionContext';
 import { HexView } from '@/components/HexView';
 import { ViewMode } from '@/lib/hexUtils';
 import { useLiveExpressionContext } from '@/hooks/useLiveExpressionContext';
+import { isProcessAvailable } from '@/lib/sessionHelpers';
 import { HexExtraLabel, HexSymbolSource } from '@/hooks/useHexSymbols';
 
 /** Stable "no bookmarks" identity, see `extraLabels` below. */
@@ -64,7 +65,9 @@ export const ContextHexView = ({ memoryViewId, initialAddress, initialViewMode, 
 
   return (
     <HexView
+      key={isProcessAvailable(statusString) ? expressionContext.scope : 'unavailable'}
       sessionId={sessionId}
+      runId={sessionData.session?.run_id}
       readOnly={!!sessionData.session?.linux_guest}
       memoryViewId={memoryViewId}
       sessionStatus={statusString}

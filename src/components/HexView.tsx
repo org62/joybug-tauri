@@ -15,7 +15,9 @@ import { useHexSymbols, HexSymbolSource, HexExtraLabel } from "@/hooks/useHexSym
 import { useLocalStorageState } from "@/hooks/useLocalStorageState";
 import { buildHexRows, dataRowForOffset, displayIndexForOffset, HexRow } from "@/lib/hexRows";
 import { TruncatedSymbol } from "@/components/ui/truncated-symbol";
-import { isProcessAvailable } from "@/lib/sessionHelpers";
+import { formatTauriError, isProcessAvailable } from "@/lib/sessionHelpers";
+import { toastError } from "@/lib/logger";
+import { type HexSelection, selectionRange, visibleSelection, windowOffset } from "@/lib/hexSelection";
 import { CHANGED_VALUE_CLASS, DATA_ROW_HEIGHT } from "@/lib/utils";
 import type { MemoryNavRequest, NavigationChannel } from "@/lib/navigationStore";
 import type { ExpressionContext } from "@/lib/addressExpression";
@@ -34,7 +36,7 @@ import {
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
 import { PointerDereferenceDisplay } from "@/components/DereferenceDisplay";
 import { DockPanel, PanelToolbar, PanelFooter } from "@/components/ui/panel";
-import { ProcessUnavailableState } from "@/components/ui/empty-state";
+import { EmptyState, ProcessUnavailableState, STATE_ICON_CLASS } from "@/components/ui/empty-state";
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import { useHeaderScrollSync } from "@/hooks/useHeaderScrollSync";
@@ -42,6 +44,7 @@ import { applyOverFrames, useRecenterOnReveal } from "@/hooks/useRecenterOnRevea
 
 interface HexViewProps {
   sessionId?: string;
+  runId?: number;
   memoryViewId?: string;
   sessionStatus?: string;
   expressionContext: ExpressionContext;
@@ -96,7 +99,7 @@ const EDGE_EXTEND_THRESHOLD = ROW_HEIGHT * 6;
 // rows: at most one full chunk's worth of rows.
 const MAX_WHEEL_REVEAL = (DEFAULT_CHUNK_SIZE / BYTES_PER_ROW) * ROW_HEIGHT;
 
-export function HexView({ sessionId, memoryViewId, sessionStatus, expressionContext, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, readOnly = false, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation, scrollAnchor, flushEdit, symbolSource, extraLabels }: HexViewProps) {
+export function HexView({ sessionId, runId, memoryViewId, sessionStatus, expressionContext, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, readOnly = false, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation, scrollAnchor, flushEdit, symbolSource, extraLabels }: HexViewProps) {
   const submission = useAddressSubmission(expressionContext.scope);
   const { pointerSize = 8 } = expressionContext;
   // Stable identity: feeds the gutterLabel useCallback below.
@@ -118,9 +121,10 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     isLoading,
     error,
     // Selection state
-    selectionStart,
-    selectionEnd,
-    selectedOffsets,
+    selection,
+    selectionMark,
+    markStart,
+    markEnd,
     isDragging,
     // Editing state
     editingOffset,
@@ -166,7 +170,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     pasteBytes,
     toggleOffsetOrigin,
   } = useHexEditor({
-    sessionId, memoryViewId, sessionStatus, expressionContext, submission, initialAddress, initialViewMode,
+    sessionId, runId, memoryViewId, sessionStatus, expressionContext, submission, initialAddress, initialViewMode,
     dataSource, readOnly, symbolsRefreshKey, followAddress, followKey, scrollAnchor: initialScrollAnchor.current,
     navigation, navScope, flushFileEdit,
   });
@@ -201,7 +205,15 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
   });
 
   // Context menu state
-  const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu();
+  const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<bigint | null>();
+  const visible = visibleSelection(selection, baseAddress, memoryData.length);
+  const cursor = selection && windowOffset(selection.anchor, baseAddress, memoryData.length);
+  const focus = selection && windowOffset(selection.focus, baseAddress, memoryData.length);
+  const openByteMenu = (e: MouseEvent) => {
+    const cell = (e.target as Element).closest<HTMLElement>('[data-selected][data-address]');
+    const address = cell?.dataset.address;
+    openContextMenu(e, address ? BigInt(address) : selection?.anchor ?? null);
+  };
 
   // Track mouse down offset for drag selection
   const [mouseDownOffset, setMouseDownOffset] = useState<number | null>(null);
@@ -232,8 +244,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     e.preventDefault();
     if (dataSource?.draft) flushFileEdit();
 
-    if (e.shiftKey && selectionStart !== null) {
-      // Shift-click: extend selection
+    if (e.shiftKey && selection) {
+      if (!dataSource) commitEdit();
       extendSelection(offset);
     } else {
       // Normal click: start new selection
@@ -243,7 +255,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
       setIsDragging(true);
       didDragRef.current = false; // Reset drag tracking
     }
-  }, [selectionStart, extendSelection, setSelection, setIsDragging, cancelEdit, dataSource, flushFileEdit]);
+  }, [selection, extendSelection, setSelection, setIsDragging, cancelEdit, commitEdit, dataSource, flushFileEdit]);
 
   const handleByteMouseMove = useCallback((offset: number) => {
     if (isDragging && mouseDownOffset !== null) {
@@ -273,17 +285,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     // Focus the hex view container to capture keyboard events
     hexViewContainerRef.current?.focus();
 
-    if (e.shiftKey && selectionStart !== null) {
-      extendSelection(offset);
-    } else {
-      // Start editing this byte in ASCII mode
-      startAsciiEdit(offset);
-    }
-  }, [selectionStart, extendSelection, startAsciiEdit]);
-
-  // ============================================================================
-  // Context menu handlers
-  // ============================================================================
+    if (!e.shiftKey) startAsciiEdit(offset);
+  }, [startAsciiEdit]);
 
   // ============================================================================
   // Keyboard event handlers
@@ -292,18 +295,15 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
   const handleContainerKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
     // Skip handling if focus is on an input element (let it handle events normally)
     const target = e.target as HTMLElement;
-    if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+    if (contextMenu || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
       return;
     }
 
     // Escape: cancel edit or clear selection
     if (e.key === 'Escape') {
       e.preventDefault();
-      if (editingOffset !== null) {
-        cancelEdit();
-      } else {
-        clearSelection();
-      }
+      cancelEdit();
+      if (!editBuffer) clearSelection();
       return;
     }
 
@@ -322,7 +322,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     }
 
     // Navigation keys
-    const currentOffset = selectionStart ?? 0;
+    if (!memoryData.length) return;
+    const currentOffset = (e.shiftKey ? focus : cursor) ?? focus ?? cursor ?? 0;
     const config = viewModeConfig(viewMode, pointerSize);
     let newOffset = currentOffset;
     let isNavigation = true;
@@ -410,7 +411,11 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     clearSelection,
     copySelection,
     pasteBytes,
-    selectionStart,
+    contextMenu,
+    editBuffer,
+    cursor,
+    focus,
+    pointerSize,
     viewMode,
     memoryData.length,
     extendSelection,
@@ -489,11 +494,12 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     const viewport = virtualizerRef.current?.scrollElement;
     if (!viewport || viewport.clientHeight === 0 || isLoading || rowModel.rows.length === 0) return;
     if (viewport.scrollHeight < rowModel.rows.length * ROW_HEIGHT) return;
-    const offset = Number(address - baseAddress);
+    const offset = windowOffset(address, baseAddress, memoryData.length);
+    if (offset === null) return;
     viewport.scrollTop = displayIndexForOffset(rowModel, offset, bytesPerRow) * ROW_HEIGHT;
     waitingToReveal.current = false;
     recordVisibleAnchor(viewport);
-  }, [isLoading, rowModel, baseAddress, bytesPerRow, recordVisibleAnchor]);
+  }, [isLoading, rowModel, baseAddress, memoryData.length, bytesPerRow, recordVisibleAnchor]);
   useRecenterOnReveal(virtualizerRef, !!scrollAnchor && rowModel.rows.length > 0, fileViewportTarget, revealFileRow);
 
   const handleViewportScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
@@ -532,8 +538,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
   }, [extendUp, extendDown, scrollAnchor, flushFileEdit]);
 
   // Keep the scroll position meaningful across window and row-model changes:
-  // - goto (viewGeneration bump): scroll to the target row — again once the
-  //   replace read lands, since the first attempt clamps to the old content
+  // - goto (viewGeneration bump): the new bytes and target arrived together
   // - window base moved (prepend/trim): anchor so content stays put, plus any
   //   remembered wheel-at-edge distance to reveal the fetched rows
   // - pure append while pinned at the bottom: apply the remembered wheel distance
@@ -543,9 +548,6 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
   // the previous row model, is re-located in the new one by window byte offset.
   // With no symbol rows this is exactly `scrollTop + (deltaBytes / bytesPerRow) * ROW_HEIGHT`.
   const prevWindowRef = useRef({ base: baseAddress, generation: viewGeneration, data: memoryData, model: rowModel, bytesPerRow });
-  // Goto target as a window byte offset, resolved through whichever row model
-  // is current on each run (symbol rows may land between the two attempts).
-  const gotoTargetOffsetRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const prev = prevWindowRef.current;
     prevWindowRef.current = { base: baseAddress, generation: viewGeneration, data: memoryData, model: rowModel, bytesPerRow };
@@ -556,8 +558,6 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
       if (scrollAnchor) {
         fileViewportTarget.current = baseAddress + BigInt(viewTargetOffset);
         waitingToReveal.current = true;
-      } else {
-        gotoTargetOffsetRef.current = viewTargetOffset;
       }
     }
     if (waitingToReveal.current && fileViewportTarget.current !== null) {
@@ -570,20 +570,14 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     }
     const virtualizer = virtualizerRef.current;
     const viewport = virtualizer?.scrollElement;
-    // No list rendered yet (goto from an empty view) — the goto scroll stays
-    // pending in gotoTargetOffsetRef until the replace read lands.
     if (!virtualizer || !viewport) return;
     const isNewData = memoryData !== prev.data;
     const isNewModel = rowModel !== prev.model;
 
     if (!isNewGeneration && !isNewData && !isNewModel) return;
 
-    if (gotoTargetOffsetRef.current !== null) {
-      // Scroll to the goto target row. On the generation bump the replace
-      // read usually hasn't landed (scroll clamps to the old content), so
-      // repeat when the data arrives and finish there.
-      virtualizer.scrollToOffset(displayIndexForOffset(rowModel, gotoTargetOffsetRef.current, bytesPerRow) * ROW_HEIGHT);
-      if (!isNewGeneration && isNewData) gotoTargetOffsetRef.current = null;
+    if (isNewGeneration) {
+      virtualizer.scrollToOffset(displayIndexForOffset(rowModel, viewTargetOffset, bytesPerRow) * ROW_HEIGHT);
       return;
     }
 
@@ -625,7 +619,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
       memoryViewId={memoryViewId}
       viewMode={viewMode}
       setViewMode={setViewMode}
-      pendingChangeCount={pendingChangeCount}
+      fileOffsets={!!dataSource && !translateGotoInput}
+      pendingChangeCount={dataSource?.externalSave ? 0 : pendingChangeCount}
       draftWriting={draftWriting}
       applyPendingChanges={dataSource?.draft ? () => {
         flushFileEdit();
@@ -637,62 +632,21 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
     />
   );
 
-  // Empty state — no byte source at all (no session and no file).
-  if (!sessionId && !dataSource) {
-    return (
-      <div className="flex flex-col items-center justify-center h-full text-muted-foreground p-4">
-        <div className="text-center">
-          <Binary className="h-12 w-12 mx-auto mb-4 opacity-50" />
-          <p className="text-base font-medium">No session active</p>
-          <p className="text-sm mt-1">Memory view will appear when debugging</p>
-        </div>
-      </div>
-    );
+  if (!dataSource && (!sessionId || !isProcessAvailable(sessionStatus))) {
+    return <DockPanel><ProcessUnavailableState icon={Binary} what="Memory" /></DockPanel>;
   }
 
-  // Check if the view can interact with bytes. A file data-source is always
-  // active; for a session this includes the non-invasive Open session, which
-  // reads memory over OOB without a debug loop.
-  const isSessionActive = dataSource ? true : isProcessAvailable(sessionStatus);
-
-  if (memoryData.length === 0 && !isLoading && !error) {
-    // If session is active, show toolbar so user can enter address
-    if (isSessionActive) {
-      return (
-        <DockPanel>
-          {toolbar}
-          <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground p-4">
-            <div className="text-center">
-              <Binary className="h-12 w-12 mx-auto mb-4 opacity-50" />
-              <p className="text-base font-medium">No memory loaded</p>
-              <p className="text-sm mt-1">Enter an address above to view memory</p>
-            </div>
-          </div>
-        </DockPanel>
-      );
-    }
-
-    // No process (session Stopped / not started) — the shared no-process state.
-    return (
-      <DockPanel>
-        <ProcessUnavailableState icon={Binary} what="Memory" />
-      </DockPanel>
-    );
-  }
-
-  if (error) {
-    // Show toolbar so user can try a different address
+  if (error || (!memoryData.length && !isLoading)) {
+    const title = error ? (dataSource ? 'Could not load file' : 'Could not load memory')
+      : dataSource ? (dataSource.byteLength === 0n ? 'Empty file' : 'No bytes loaded') : 'No memory loaded';
     return (
       <DockPanel>
         {toolbar}
-        <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground p-4">
-          <div className="text-center">
-            <Binary className="h-12 w-12 mx-auto mb-4 opacity-50" />
-            <p className="text-base font-medium">Could not load memory</p>
-            <p className="text-sm mt-1">{error}</p>
-            <p className="text-sm mt-2">Try a different address</p>
-          </div>
-        </div>
+        <EmptyState
+          icon={<Binary className={STATE_ICON_CLASS} />}
+          title={title}
+          subtitle={error ?? (dataSource ? undefined : 'Enter an address above to view memory')}
+        />
       </DockPanel>
     );
   }
@@ -718,7 +672,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
           className="flex items-center font-mono text-sm px-2 pt-2 pb-1 text-muted-foreground"
         >
           <span className={`w-36 shrink-0 text-xs ${offsetOrigin === null ? "" : "text-right pr-3"}`}>
-            {offsetOrigin === null ? "Address" : "Offset"}
+            {offsetOrigin !== null || (dataSource && !translateGotoInput) ? "Offset" : "Address"}
           </span>
           <span className="flex-1 text-xs">{viewMode === 'pointer' ? 'Pointer' : 'Hex'}</span>
           {viewMode !== 'pointer' && (
@@ -728,7 +682,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
       </div>
 
       {/* Hex Data - Scrollable + Virtualized */}
-      <div className="flex-1 min-h-0" onContextMenu={(e) => openContextMenu(e, {})} onWheel={handleWheel}>
+      <div className="flex-1 min-h-0" onContextMenu={openByteMenu} onWheel={handleWheel}>
         <VirtualizedList
           items={rowModel.rows}
           rowHeight={ROW_HEIGHT}
@@ -751,7 +705,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
             const rowIndex = row.dataRow;
             const rowOffset = rowIndex * bytesPerRow;
             const rowAddress = baseAddress + BigInt(rowOffset);
-            const rowBytes = memoryData.slice(rowOffset, rowOffset + bytesPerRow);
+            const rowBytes = memoryData.subarray(rowOffset, rowOffset + bytesPerRow);
             // A fragment (row split around a symbol) shows only its own unit
             // range; the other cells stay as blanks so columns line up. The
             // continuation fragment repeats the row address, dimmed.
@@ -791,7 +745,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
                 <div className="flex-1 flex gap-x-1 min-w-0">
                   {Array.from({ length: unitsPerRow }).map((_, unitIndex) => {
                     const unitOffset = rowOffset + unitIndex * config.bytesPerUnit;
-                    const unitBytes = memoryData.slice(
+                    const unitBytes = memoryData.subarray(
                       unitOffset,
                       unitOffset + config.bytesPerUnit
                     );
@@ -812,20 +766,10 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
                       );
                     }
 
-                    // Check if any byte in this unit is selected
-                    const isSelected = Array.from(
-                      { length: config.bytesPerUnit },
-                      (_, i) => selectedOffsets.has(unitOffset + i)
-                    ).some(Boolean);
+                    const isSelected = !!visible && unitOffset <= visible.end && unitOffset + config.bytesPerUnit > visible.start;
                     const isEditing = editingOffset === unitOffset && editingColumn === 'hex';
-                    const hasPendingChange = Array.from(
-                      { length: config.bytesPerUnit },
-                      (_, i) => pendingChanges.has(unitOffset + i)
-                    ).some(Boolean);
-                    const hasChangedByte = Array.from(
-                      { length: config.bytesPerUnit },
-                      (_, i) => changedOffsets.has(unitOffset + i)
-                    ).some(Boolean);
+                    const hasPendingChange = unitBytes.some((_, i) => pendingChanges.has(unitOffset + i));
+                    const hasChangedByte = unitBytes.some((_, i) => changedOffsets.has(unitOffset + i));
 
                     // Determine display value
                     let displayValue = config.formatValue(unitBytes, littleEndian);
@@ -840,8 +784,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
 
                     // Get dereference info for pointer mode
                     const unitAddress = baseAddress + BigInt(unitOffset);
-                    const unitAddrStr = `0x${unitAddress.toString(16).padStart(16, '0').toUpperCase()}`;
-                    const derefEntry = viewMode === 'pointer' ? dereferenceData.get(unitAddrStr) : undefined;
+                    const derefEntry = viewMode === 'pointer' ? dereferenceData.get(formatAddress(unitAddress)) : undefined;
 
                     return (
                       <span
@@ -849,6 +792,9 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
                         className="inline-flex items-center gap-1 min-w-0"
                       >
                         <span
+                          data-testid="hex-byte"
+                          data-address={`0x${unitAddress.toString(16)}`}
+                          data-selected={isSelected}
                           data-changed={hasChangedByte || undefined}
                           className={`cursor-pointer rounded px-0.5 inline-block text-center ${
                             isSelected
@@ -880,7 +826,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
                         return <span key={i} aria-hidden className="invisible">.</span>;
                       }
                       const offset = rowOffset + i;
-                      const isSelected = selectedOffsets.has(offset);
+                      const isSelected = !!visible && offset >= visible.start && offset <= visible.end;
                       const isAsciiEditing = editingOffset === offset && editingColumn === 'ascii';
                       const hasPending = pendingChanges.has(offset);
                       const hasChanged = changedOffsets.has(offset);
@@ -889,6 +835,9 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
                       return (
                         <span
                           key={i}
+                          data-testid="hex-ascii"
+                          data-address={`0x${(rowAddress + BigInt(i)).toString(16)}`}
+                          data-selected={isSelected}
                           data-changed={hasChanged || undefined}
                           className={`cursor-pointer ${
                             isSelected
@@ -920,9 +869,10 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
         <HexStatusBar
           baseAddress={baseAddress}
           memoryData={memoryData}
-          selectionStart={selectionStart}
-          selectionEnd={selectionEnd}
-          pendingChanges={pendingChanges}
+          selection={selection}
+          selectionMark={selectionMark}
+          file={!!dataSource}
+          pendingChangeCount={pendingChangeCount}
           isLoading={isLoading}
           topExhausted={topExhausted}
           bottomExhausted={bottomExhausted}
@@ -941,25 +891,44 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
           className="min-w-[160px]"
         >
           <ContextMenuItem
+            disabled={contextMenu.data === null}
+            onClick={() => {
+              if (contextMenu.data !== null) markStart(contextMenu.data);
+              hexViewContainerRef.current?.focus();
+            }}
+          >
+            Mark selection start
+          </ContextMenuItem>
+          <ContextMenuItem
+            disabled={selectionMark === null || contextMenu.data === null}
+            onClick={() => {
+              if (contextMenu.data !== null) markEnd(contextMenu.data);
+              hexViewContainerRef.current?.focus();
+            }}
+          >
+            Mark selection end
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem
             icon={<Copy />}
             onClick={async () => {
-              if (selectionStart !== null) {
-                const address = baseAddress + BigInt(selectionStart);
-                await navigator.clipboard.writeText(fmtAddr(address));
+              if (!selection) return;
+              try {
+                await navigator.clipboard.writeText(fmtAddr(selection.anchor));
+              } catch (err) {
+                toastError(`Failed to copy: ${formatTauriError(err)}`, sessionId);
               }
             }}
-            disabled={selectionStart === null}
+            disabled={!selection}
           >
             Copy Address
           </ContextMenuItem>
           {onShowInMemoryRegions && (
             <ContextMenuItem
               icon={<HardDrive />}
-              disabled={selectionStart === null}
+              disabled={!selection}
               onClick={() => {
-                if (selectionStart === null) return;
-                const address = baseAddress + BigInt(selectionStart);
-                onShowInMemoryRegions(`0x${address.toString(16)}`);
+                if (selection) onShowInMemoryRegions(`0x${selection.anchor.toString(16)}`);
               }}
             >
               Go to Memory Region
@@ -969,21 +938,21 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
           <ContextMenuItem
             icon={<Copy />}
             onClick={() => copySelection('text')}
-            disabled={selectionStart === null}
+            disabled={!selection}
           >
             Copy Text
           </ContextMenuItem>
           <ContextMenuItem
             icon={<Copy />}
             onClick={() => copySelection('hex')}
-            disabled={selectionStart === null}
+            disabled={!selection}
           >
             Copy Hex
           </ContextMenuItem>
           <ContextMenuItem
             icon={<Copy />}
             onClick={() => copySelection('dump')}
-            disabled={selectionStart === null}
+            disabled={!selection}
           >
             Copy Dump
           </ContextMenuItem>
@@ -991,36 +960,34 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, expressionCont
           <ContextMenuItem
             icon={<ClipboardPaste />}
             onClick={() => pasteBytes('hex')}
-            disabled={readOnly || selectionStart === null}
+            disabled={readOnly || cursor === null}
           >
             Paste Hex
           </ContextMenuItem>
           <ContextMenuItem
             icon={<ClipboardPaste />}
             onClick={() => pasteBytes('text')}
-            disabled={readOnly || selectionStart === null}
+            disabled={readOnly || cursor === null}
           >
             Paste Text
           </ContextMenuItem>
-          {onAddBookmark && selectionStart !== null && (
+          {onAddBookmark && selection && (
             <>
               <ContextMenuSeparator />
               <ContextMenuItem
                 icon={<Bookmark />}
                 onClick={() => {
-                  const address = baseAddress + BigInt(selectionStart);
-                  onAddBookmark(`0x${address.toString(16)}`, VIEWMODE_VALUE_TYPE[viewMode === 'pointer' ? pointerIntegerMode(pointerSize) : viewMode]);
+                  onAddBookmark(`0x${selection.anchor.toString(16)}`, VIEWMODE_VALUE_TYPE[viewMode === 'pointer' ? pointerIntegerMode(pointerSize) : viewMode]);
                 }}
               >
                 Add to Bookmarks
               </ContextMenuItem>
             </>
           )}
-          {(onSetHardwareBreakpoint || onFindAccesses) && selectionStart !== null && (() => {
-            const address = baseAddress + BigInt(selectionStart);
-            const selSize = selectionEnd !== null ? Math.abs(selectionEnd - selectionStart) + 1 : 1;
-            const hwSize = selSize >= 8 ? 8 : selSize >= 4 ? 4 : selSize >= 2 ? 2 : 1;
-            const addrStr = `0x${address.toString(16)}`;
+          {(onSetHardwareBreakpoint || onFindAccesses) && selection && (() => {
+            const { start, count } = selectionRange(selection);
+            const hwSize = count >= 8n ? 8 : count >= 4n ? 4 : count >= 2n ? 2 : 1;
+            const addrStr = `0x${start.toString(16)}`;
             return (
               <>
                 {onSetHardwareBreakpoint && (
@@ -1131,6 +1098,7 @@ const HexSymbolRow = memo(function HexSymbolRow({ row, displayWidth, ghost, gutt
 
 // Toolbar component
 interface HexToolbarProps {
+  fileOffsets: boolean;
   addressInput: string;
   setAddressInput: (value: string) => void;
   onResolveAddress: (address: bigint) => void;
@@ -1151,6 +1119,7 @@ interface HexToolbarProps {
 }
 
 function HexToolbar({
+  fileOffsets,
   addressInput,
   setAddressInput,
   onResolveAddress,
@@ -1181,6 +1150,8 @@ function HexToolbar({
         className="flex-1 max-w-md"
         inputClassName="flex-1"
         historyKey="hex-goto"
+        placeholder={fileOffsets ? "File offset…" : undefined}
+        buttonTitle={fileOffsets ? "Go to offset" : undefined}
         buttonLabel={
           <>
             <ArrowRight />
@@ -1257,9 +1228,10 @@ function HexToolbar({
 interface HexStatusBarProps {
   baseAddress: bigint;
   memoryData: Uint8Array;
-  selectionStart: number | null;
-  selectionEnd: number | null;
-  pendingChanges: Map<number, number>;
+  selection: HexSelection | null;
+  selectionMark: bigint | null;
+  file: boolean;
+  pendingChangeCount: number;
   isLoading: boolean;
   topExhausted: boolean;
   bottomExhausted: boolean;
@@ -1274,9 +1246,10 @@ interface HexStatusBarProps {
 function HexStatusBar({
   baseAddress,
   memoryData,
-  selectionStart,
-  selectionEnd,
-  pendingChanges,
+  selection,
+  selectionMark,
+  file,
+  pendingChangeCount,
   isLoading,
   topExhausted,
   bottomExhausted,
@@ -1284,19 +1257,12 @@ function HexStatusBar({
   addressFormatter: fmtAddr,
   offsetOrigin,
 }: HexStatusBarProps) {
-  const endAddress = baseAddress + BigInt(memoryData.length);
-
-  // Calculate selection info
-  const hasSelection = selectionStart !== null && selectionEnd !== null;
-  const selectionCount = hasSelection
-    ? Math.abs(selectionEnd! - selectionStart!) + 1
-    : 0;
-  const normalizedStart = hasSelection
-    ? Math.min(selectionStart!, selectionEnd!)
-    : null;
+  const endAddress = baseAddress + BigInt(Math.max(0, memoryData.length - 1));
+  const range = selection && selectionRange(selection);
+  const boundary = file ? "file" : "accessible memory";
 
   return (
-    <PanelFooter className="gap-4 text-xs text-muted-foreground">
+    <PanelFooter className="flex-wrap gap-x-4 text-xs text-muted-foreground">
       {/* Address range */}
       <span>
         {fmtAddr(baseAddress)} - {fmtAddr(endAddress)}
@@ -1313,34 +1279,19 @@ function HexStatusBar({
         </span>
       )}
 
-      {/* Selection info */}
-      {hasSelection && (
-        <span>
-          {selectionCount === 1 ? (
-            <>
-              Cursor: {fmtAddr(baseAddress + BigInt(normalizedStart!))} (
-              {/* Measured from the user's origin when there is one: two
-                  differently-anchored offsets on screen at once would be
-                  unreadable. */}
-              {offsetOrigin === null
-                ? `offset +0x${normalizedStart!.toString(16).toUpperCase()}`
-                : formatSignedOffset(
-                    baseAddress + BigInt(normalizedStart!) - offsetOrigin,
-                  )}
-              )
-            </>
-          ) : (
-            <>
-              Selected: {selectionCount} bytes at{" "}
-              {fmtAddr(baseAddress + BigInt(normalizedStart!))}
-            </>
-          )}
+      {selectionMark !== null && (
+        <span data-testid="hex-selection-start" className="text-primary">Start: {fmtAddr(selectionMark)}</span>
+      )}
+      {range && (
+        <span data-testid="hex-selection">
+          {range.count === 1n
+            ? `Cursor: ${fmtAddr(range.start)} (1 byte, ${offsetOrigin === null ? "offset " : ""}${formatSignedOffset(range.start - (offsetOrigin ?? baseAddress))})`
+            : `Selected: ${range.count} bytes at ${fmtAddr(range.start)} – ${fmtAddr(range.end)}`}
         </span>
       )}
 
-      {/* Window boundary indicators (replaces the old partial-read toast) */}
-      {topExhausted && <span>▲ start of accessible memory</span>}
-      {bottomExhausted && <span>▼ end of accessible memory</span>}
+      {topExhausted && <span>▲ start of {boundary}</span>}
+      {bottomExhausted && <span>▼ end of {boundary}</span>}
 
       {/* Edge extension feedback: fetching, then what arrived */}
       {extendStatus && (
@@ -1356,9 +1307,9 @@ function HexStatusBar({
       {isLoading && <span className="text-primary">Loading...</span>}
 
       {/* Pending changes count */}
-      {pendingChanges.size > 0 && (
+      {pendingChangeCount > 0 && (
         <span className="text-syn-state">
-          {pendingChanges.size} unsaved changes
+          {pendingChangeCount} unsaved changes
         </span>
       )}
     </PanelFooter>

@@ -467,8 +467,9 @@ fn process_command(
             process_memory_read(session, app_handle_clone, event.pid(), address, size);
             CommandResult::Continue
         }
-        UICommand::WriteMemory { address, ref data } => {
-            process_memory_write(session, app_handle_clone, event.pid(), address, data);
+        UICommand::WriteMemory { address, ref data, reply } => {
+            let result = process_memory_write(session, app_handle_clone, event.pid(), address, data);
+            let _ = reply.try_send(result);
             CommandResult::Continue
         }
         UICommand::GetMemoryRegions => {

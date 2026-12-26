@@ -534,7 +534,7 @@ mod tests {
         assert!(SessionConnector::for_state(&state).is_err());
         assert!(super::super::target_pid(&state).is_err());
         for command in [
-            UICommand::WriteMemory { address: 10, data: vec![1] },
+            UICommand::WriteMemory { address: 10, data: vec![1], reply: tokio::sync::mpsc::channel(1).0 },
             UICommand::SetRegister { register_name: "rip".into(), value: 10 },
             UICommand::ToggleBookmarkLock { id: "cell".into(), locked: true },
             UICommand::ToggleBreakpoint { address: 10, single_shot: true },

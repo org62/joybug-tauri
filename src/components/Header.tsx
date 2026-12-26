@@ -31,6 +31,7 @@ import { usePlatform } from "@/hooks/usePlatform";
 const navigationItems = (viewer: string) => [
   { name: "Debugger", path: "/debugger" },
   { name: viewer, path: "/pe" },
+  { name: "Hex Editor", path: "/hex" },
   { name: "Logs", path: "/logs" },
   { name: "Settings", path: "/settings" },
   { name: "About", path: "/about" },

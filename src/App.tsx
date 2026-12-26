@@ -1,6 +1,10 @@
 import { BrowserRouter as Router, Routes, Route, useNavigate, useLocation, useNavigationType } from "react-router-dom";
 import React, { Suspense, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { SaveChangesDialog } from "@/components/SaveChangesDialog";
+import { rawHexFile } from "@/lib/rawHexFile";
+import { closeWithPerf } from "@/lib/perf";
 import { useTheme } from "next-themes";
 import { dispatchToast } from "@/lib/toastDispatcher";
 import { toast } from "sonner";
@@ -25,7 +29,7 @@ import { imageTerms } from "@/lib/imageTerms";
 import { applyZoom, getStoredZoom, nudgeZoom } from "@/lib/uiZoom";
 import { useDebugSettings, EVENT_ITEMS } from "@/hooks/useDebugSettings";
 import { useSessionRoster } from "@/hooks/useSessionRoster";
-import { Home as HomeIcon, Bug, ScrollText, Settings as SettingsIcon, Info, Sun, Moon, Keyboard, Bell, Zap, Plus, Eye, FileSearch } from "lucide-react";
+import { Home as HomeIcon, Bug, ScrollText, Settings as SettingsIcon, Info, Sun, Moon, Keyboard, Bell, Zap, Plus, Eye, FileSearch, Binary } from "lucide-react";
 
 // Lazy load pages for code splitting
 const Home = React.lazy(() => import("@/pages/Home"));
@@ -35,11 +39,31 @@ const Logs = React.lazy(() => import("@/pages/Logs"));
 const Settings = React.lazy(() => import("@/pages/Settings"));
 const About = React.lazy(() => import("@/pages/About"));
 const PeReader = React.lazy(() => import("@/pages/PeReader"));
+const HexEditor = React.lazy(() => import("@/pages/HexEditor"));
 
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import "./App.css";
 import RcDockThemeLoader from "./components/RcDockThemeLoader";
+
+// The file outlives the route. Caption and OS requests take the same path;
+// don't shut down telemetry until any pending save decision has succeeded.
+function WindowCloseGuard() {
+  const prompt = React.useSyncExternalStore(rawHexFile.subscribe, rawHexFile.getPrompt);
+  useEffect(() => {
+    let disposed = false;
+    const win = getCurrentWindow();
+    const unlisten = win.onCloseRequested(async (event) => {
+      event.preventDefault();
+      if (!disposed) await rawHexFile.close(() => closeWithPerf(() => win.destroy()));
+    });
+    return () => {
+      disposed = true;
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
+  return <SaveChangesDialog prompt={prompt} />;
+}
 
 function AppContent() {
   const navigate = useNavigate();
@@ -206,6 +230,14 @@ function AppContent() {
         keywords: ["pe", "elf", "portable executable", "exe", "dll", "so", "headers", "image viewer"],
       },
       {
+        id: "nav.hex",
+        label: "Hex Editor",
+        group: "Navigation",
+        icon: <Binary className="size-4" />,
+        onSelect: () => navigate("/hex"),
+        keywords: ["hex", "binary", "bytes", "file", "offset"],
+      },
+      {
         id: "nav.logs",
         label: "Logs",
         group: "Navigation",
@@ -300,6 +332,7 @@ function AppContent() {
       <RcDockThemeLoader />
       <Header />
       <CommandPalette />
+      <WindowCloseGuard />
       {welcome && <WelcomeDialog state={welcome} onDismissed={dismissWelcome} />}
       <UpdateDialog info={update} onClose={dismissUpdate} />
       <FileDropProvider>
@@ -313,6 +346,7 @@ function AppContent() {
               <Route path="/" element={<Home />} />
               <Route path="/debugger" element={<Debugger />} />
               <Route path="/pe" element={<PeReader />} />
+              <Route path="/hex" element={<HexEditor />} />
               <Route path="/session/:sessionId" element={<SessionDocked />} />
               <Route path="/logs" element={<Logs />} />
               <Route path="/settings" element={<Settings />} />

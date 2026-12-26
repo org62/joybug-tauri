@@ -15,6 +15,7 @@ import {
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { formatTauriError } from "@/lib/sessionHelpers";
+import { rawHexFile } from "@/lib/rawHexFile";
 import {
   INSTALL_PROGRESS_EVENT,
   installUpdate,
@@ -99,7 +100,7 @@ export function UpdateDialog({ info, onClose }: UpdateDialogProps) {
   const canSelfUpdate =
     info.self_update.supported && !!info.download_url && !!info.checksum_url;
 
-  const handleInstall = async () => {
+  const install = async () => {
     if (!info.download_url || !info.checksum_url) return;
     setBusy(true);
     setProgress({ phase: "checksum", downloaded: 0, total: info.asset_size });
@@ -236,7 +237,7 @@ export function UpdateDialog({ info, onClose }: UpdateDialogProps) {
               Later
             </Button>
             {canSelfUpdate ? (
-              <Button size="sm" onClick={handleInstall} disabled={busy}>
+              <Button size="sm" onClick={() => void rawHexFile.close(install)} disabled={busy}>
                 {busy ? (
                   <Loader2 className="size-4 animate-spin" />
                 ) : (

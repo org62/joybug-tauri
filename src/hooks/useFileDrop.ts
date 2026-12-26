@@ -22,16 +22,16 @@ export const PE_FILE_REJECT_MESSAGE = 'Not a PE or ELF file (.exe, .dll, .sys, .
 /**
  * Reduce a native drop to the single path a consumer accepts: takes the first
  * dropped file (toasting when extras are ignored), rejects paths that don't
- * match `pattern` with `rejectMessage`, and returns the accepted path or null.
+ * match an optional `pattern` with `rejectMessage`, and returns the accepted path or null.
  */
 export function pickDroppedFile(
   paths: string[],
-  accept: { pattern: RegExp; rejectMessage: string },
+  accept?: { pattern: RegExp; rejectMessage: string },
 ): string | null {
   const dropped = paths[0];
   if (!dropped) return null;
   if (paths.length > 1) toastInfo('Multiple files dropped; using the first');
-  if (!accept.pattern.test(dropped)) {
+  if (accept && !accept.pattern.test(dropped)) {
     toastError(accept.rejectMessage);
     return null;
   }

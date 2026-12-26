@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, Copy, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { closeWithPerf } from "@/lib/perf";
 
 /**
  * Minimize / maximize-restore / close for the frameless window
@@ -80,7 +79,7 @@ export function WindowControls() {
       <Button
         variant="ghost"
         size="titlebar"
-        onClick={run((w) => closeWithPerf(() => w.close()))}
+        onClick={run((w) => w.close())}
         aria-label="Close window"
         title="Close"
         className="hover:bg-destructive hover:text-white dark:hover:bg-destructive"
