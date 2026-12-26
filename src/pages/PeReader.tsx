@@ -17,6 +17,8 @@ import { AssemblyView } from "@/components/AssemblyView";
 import DisassemblyGraphView from "@/components/DisassemblyGraphView";
 import type { FunctionGraphResult } from "@/lib/functionGraph";
 import { PseudocodeView } from "@/components/PseudocodeView";
+import { InstructionHelpTarget } from "@/lib/instructionHelpTarget";
+import { DisassemblyHelpView } from "@/components/DisassemblyHelpView";
 import { PeStructureTree, PE_TREE_MIN_WIDTH } from "@/components/pe/PeStructureTree";
 import { AddrModeSelect } from "@/components/pe/AddrModeSelect";
 import { PeSymbolsView, PeSymbol } from "@/components/pe/PeSymbolsView";
@@ -61,6 +63,7 @@ interface PeReaderContextValue {
   initialAddress: bigint;
   symbolsRefreshKey: string;
   pseudocodeScope: string;
+  helpTarget: InstructionHelpTarget;
   setField: (field: string, value: number) => void;
   searchSymbols: (pattern: string, limit: number) => Promise<PeSymbol[]>;
   /** Bytes/disasm preview for visible symbol-search rows. */
@@ -150,7 +153,7 @@ const PeHexTab: React.FC = () => {
 };
 
 const PeDisasmTab: React.FC = () => {
-  const { document, disassemble, initialAddress, mapping, mode, symbolsRefreshKey, pseudocodeScope, expressionContext, onGoToHex, showXrefs } = usePeReader();
+  const { document, disassemble, initialAddress, mapping, mode, symbolsRefreshKey, pseudocodeScope, helpTarget, expressionContext, onGoToHex, showXrefs } = usePeReader();
   const [emuOrigin, setEmuOrigin] = useState(() => document?.emuOrigin ?? null);
   const path = document?.path;
   const runner = useMemo<EmulationRunner | undefined>(() => {
@@ -172,6 +175,8 @@ const PeDisasmTab: React.FC = () => {
       disassemble={disassemble}
       pseudocodeScope={pseudocodeScope}
       graphTarget={document.graphTarget}
+      helpTarget={helpTarget}
+      fileArch={document.summary.arch}
       initialAddress={initialAddress}
       symbolsRefreshKey={symbolsRefreshKey}
       expressionContext={expressionContext}
@@ -199,6 +204,11 @@ const PeDisasmTab: React.FC = () => {
     />
   );
 };
+
+function PeDisassemblyHelpTab() {
+  const { helpTarget, summary } = usePeReader();
+  return <DisassemblyHelpView target={helpTarget} defaultArch={summary?.arch} />;
+}
 
 const PeGraphTab: React.FC = () => {
   const { document, initialAddress, mapping, mode, symbolsRefreshKey } = usePeReader();
@@ -296,6 +306,7 @@ const PE_TAB_DEFS = [
   { id: "pe-strings", title: "Strings", view: PeStringsTab },
   { id: "pe-xrefs", title: "Xrefs", view: PeXrefsTab },
   { id: "pe-disassembly", title: "Disassembly", view: PeDisasmTab },
+  { id: "pe-disassembly-help", title: "Disassembly Help", view: PeDisassemblyHelpTab },
   { id: "pe-graph", title: "Disassembly Graph", view: PeGraphTab },
   { id: "pe-pseudocode", title: "Pseudocode", view: PePseudocodeTab },
   { id: "pe-hex", title: "Hex", view: PeHexTab },
@@ -304,6 +315,7 @@ const PE_TAB_DEFS = [
 // Stable dock config — tab content reads live data from PeReaderContext.
 const PE_DOCK_CONFIG: DockingConfig = {
   storagePrefix: "pe-reader-dock",
+  placement: id => id === "pe-disassembly-help" ? { siblingTabIds: ["pe-hex"] } : undefined,
   initialLayout: {
     dockbox: {
       mode: "horizontal",
@@ -333,6 +345,7 @@ export default function PeReader() {
   const symbolsRefreshKey = String(active?.symbolRevision ?? 0);
   const xrefTarget = active?.xrefTarget ?? null;
   const dockingRef = useRef<DockingLayoutRef>(null);
+  const helpTarget = useMemo(() => new InstructionHelpTarget(() => dockingRef.current?.showTab("pe-disassembly-help")), [pseudocodeScope]);
   const initialSelectedTabs = useRef(active?.selectedTabs);
   const openButton = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -500,6 +513,7 @@ export default function PeReader() {
     initialAddress: info && mapping ? initialDisasmVa(info, mapping) : 0n,
     symbolsRefreshKey,
     pseudocodeScope,
+    helpTarget,
     setField,
     searchSymbols,
     fetchSymbolPreviews,
@@ -511,7 +525,7 @@ export default function PeReader() {
     xrefTarget,
     fetchXrefs,
     showXrefs,
-  }), [active, summary, mapping, mode, hexDataSource, disassemble, info, symbolsRefreshKey, pseudocodeScope, setField, searchSymbols, fetchSymbolPreviews, resolveSymbol, stringScan, onGoToHex, onGoToDisasm, onSelectField, xrefTarget, fetchXrefs, showXrefs]);
+  }), [active, summary, mapping, mode, hexDataSource, disassemble, info, symbolsRefreshKey, pseudocodeScope, helpTarget, setField, searchSymbols, fetchSymbolPreviews, resolveSymbol, stringScan, onGoToHex, onGoToDisasm, onSelectField, xrefTarget, fetchXrefs, showXrefs]);
 
   return (
     <Page scroll={false} container={false}>

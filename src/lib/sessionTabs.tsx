@@ -3,7 +3,7 @@ import React from "react";
 import type { SessionTarget } from "@/contexts/SessionTarget";
 import type { PlatformFeatures } from "@/contexts/PlatformContext";
 import {
-  Code, Cpu, Box, Layers, ListTree, Search, HardDrive, MapPin, FileCode, FileDiff, Braces, GitFork,
+  Code, Cpu, Box, Layers, ListTree, Search, HardDrive, MapPin, FileCode, FileDiff, Braces, GitFork, BookOpen,
   ScanSearch, Puzzle, Crosshair, Bookmark as BookmarkIcon, Boxes, Type, Radar, Fingerprint, KeyRound, Activity,
 } from "lucide-react";
 import type { ActionId } from "@/lib/keybindings";
@@ -70,6 +70,8 @@ const TAB_DEFS = [
   { id: "disassembly", title: "Disassembly", category: "Code", home: "panel-center", minWidth: WIDE,
     action: "panel.disassembly", icon: <Code className="size-4" />,
     keywords: ["disassembly", "asm", "code"] },
+  { id: "disassembly-help", title: "Disassembly Help", category: "Code", home: "panel-right-bottom",
+    icon: <BookOpen className="size-4" />, keywords: ["instruction", "help", "opcode", "encoding"] },
   { id: "graph", title: "Disassembly Graph", category: "Code", home: "panel-center", minWidth: WIDE,
     icon: <GitFork className="size-4" />, keywords: ["graph", "cfg", "basic block"] },
   { id: "source", title: "Source", category: "Code", home: "panel-center", minWidth: WIDE,
@@ -163,7 +165,7 @@ export const SESSION_TAB_DEFS: readonly SessionTabDef[] = TAB_DEFS;
 
 /** The tabs this platform can serve — what the Windows menu and palette list. */
 const MANAGED_TABS = new Set<SessionTabId>([
-  "disassembly", "graph", "source", "pseudocode", "registers", "callstack", "threads", "handles",
+  "disassembly", "disassembly-help", "graph", "source", "pseudocode", "registers", "callstack", "threads", "handles",
   "modules", "memory", "memory_regions", "symbols", "types", "peviewer", "breakpoints", "image_patches",
 ]);
 

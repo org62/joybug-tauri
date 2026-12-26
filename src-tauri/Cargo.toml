@@ -33,6 +33,7 @@ tauri-plugin-window-state = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 joybug-core = { path = "../external/joybug-core" }
+zydis = { version = "=4.1.1", default-features = false, features = ["std", "full-decoder"] }
 flate2 = "1"
 tokio = { version = "1.0", features = ["full"] }
 tracing = "0.1"

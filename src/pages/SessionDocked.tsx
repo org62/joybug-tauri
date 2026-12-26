@@ -22,6 +22,8 @@ import { ContextAssemblyView } from "@/components/session/ContextAssemblyView";
 import { ContextDisassemblyGraphView } from "@/components/session/ContextDisassemblyGraphView";
 import { ContextSourceView } from "@/components/session/ContextSourceView";
 import { ContextPseudocodeView } from "@/components/session/ContextPseudocodeView";
+import { ContextDisassemblyHelpView } from "@/components/session/ContextDisassemblyHelpView";
+import { InstructionHelpTarget } from "@/lib/instructionHelpTarget";
 import { ContextRegisterView } from "@/components/session/ContextRegisterView";
 import { ContextModulesView } from "@/components/session/ContextModulesView";
 import { ContextThreadsView } from "@/components/session/ContextThreadsView";
@@ -347,6 +349,7 @@ export default function SessionDocked() {
   // program-owned INT3 includes the trap as well as its resume successor.
   const pauseAnchor = lastPause?.stop ?? lastPause?.pc ?? null;
   const graphTarget = useMemo(() => new DisassemblyGraphTarget(pauseAnchor), [graphScope, pauseAnchor]);
+  const helpTarget = useMemo(() => new InstructionHelpTarget(() => dockingRef.current?.showTab("disassembly-help")), [graphScope]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -669,6 +672,7 @@ export default function SessionDocked() {
     processId,
     graphScope,
     graphTarget,
+    helpTarget,
     addressNavigation,
     pauseLocation,
     modules,
@@ -696,13 +700,14 @@ export default function SessionDocked() {
     onNavigateToSource: handleNavigateToSource,
     onNavigateToType: handleNavigateToType,
     onFindAccesses: session?.linux_guest ? undefined : handleFindAccesses,
-  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, addressNavigation, pauseLocation, modules, threads, symbolStatuses, symbolStates, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
+  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, helpTarget, addressNavigation, pauseLocation, modules, threads, symbolStatuses, symbolStates, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
   
   // Static tab content - components will update via context.
   // Typed against the registry, so adding a tab to SESSION_TAB_DEFS without
   // wiring its content here is a compile error rather than a blank panel.
   const dynamicTabContent: Record<SessionTabId, React.ReactElement> = useMemo(() => ({
     disassembly: <ContextAssemblyView />,
+    "disassembly-help": <ContextDisassemblyHelpView />,
     graph: <ContextDisassemblyGraphView />,
     source: <ContextSourceView />,
     pseudocode: <ContextPseudocodeView />,

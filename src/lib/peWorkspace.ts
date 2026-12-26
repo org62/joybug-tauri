@@ -7,10 +7,12 @@ import { toastError, toastSuccess } from "@/lib/logger";
 import { DisassemblyGraphTarget, NavigationChannel, type DisassemblyNavRequest, type MemoryNavRequest } from "@/lib/navigationStore";
 import { appNavHistory } from "@/lib/navHistory";
 import type { AddrMode } from "@/lib/peAddress";
+import type { Architecture } from "@/lib/instructionHelp";
 import { applyFieldEdit } from "@/lib/peDecode";
 import { formatTauriError, moduleBasename } from "@/lib/sessionHelpers";
 
 export interface PeFileSummary {
+  arch: Architecture;
   path: string;
   format: "pe" | "elf";
   size: number;

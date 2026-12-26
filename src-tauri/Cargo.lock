@@ -2388,6 +2388,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.59.0",
+ "zydis",
 ]
 
 [[package]]
@@ -6943,4 +6944,14 @@ dependencies = [
  "static_assertions",
  "syn 2.0.101",
  "winnow 0.7.10",
+]
+
+[[package]]
+name = "zydis"
+version = "4.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0395dcbec9d43ff14811624d4876db7a4a51d1ed73ce3f9e89d14a7e4eeb9ae1"
+dependencies = [
+ "bitflags 2.9.1",
+ "cmake",
 ]

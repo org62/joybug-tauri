@@ -1,5 +1,6 @@
 import { expect, type Page } from "./test-fixtures";
 import { invoke } from "./session-helpers";
+import type { Architecture } from "../../src/lib/instructionHelp";
 
 /**
  * Capture Tauri events into per-event buckets on the window, using the same
@@ -63,6 +64,7 @@ export interface EmittedInstruction {
 
 /** The payload of `function-disassembly-updated`. */
 export interface FunctionListing {
+  arch: Architecture;
   instructions: EmittedInstruction[];
   function_start: string | null;
   function_end: string | null;

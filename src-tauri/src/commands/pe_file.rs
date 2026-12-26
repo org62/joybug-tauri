@@ -69,6 +69,7 @@ fn with_file_mut<R>(
 /// `module-extra-info` payload so the frontend can reuse the structure views.
 #[derive(Serialize)]
 pub struct PeFileSummary {
+    pub arch: joybug_core::interfaces::Architecture,
     pub path: String,
     /// `"pe"` or `"elf"`.
     pub format: &'static str,
@@ -124,6 +125,7 @@ fn pe_open_impl(
         })
     });
     let summary = PeFileSummary {
+        arch: image.arch(),
         path: path.clone(),
         format: image.format(),
         size: image.file_size(),

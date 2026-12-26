@@ -8,6 +8,8 @@ import type { SandboxLaunchConfig, EtwConfig } from "@/lib/sandbox";
 import type { LinuxGuest } from "@/lib/linuxGuest";
 import type { CallStackFrame } from "@/components/CallStackFrameList";
 import type { DisassemblyGraphTarget, DisassemblyNavRequest, MemoryNavRequest, NavigationChannel } from "@/lib/navigationStore";
+import type { Architecture } from "@/lib/instructionHelp";
+import type { InstructionHelpTarget } from "@/lib/instructionHelpTarget";
 
 // Re-export for convenience in other components
 export { type SerializableThreadContext } from "@/components/RegisterView";
@@ -102,7 +104,7 @@ export interface DebugSession {
   main_thread_id?: number | null;
   /** Target instruction-set architecture once a process exists ("X86" for a
    *  WOW64 target); null before launch/attach/open. */
-  arch?: "X64" | "Arm64" | "X86" | null;
+  arch?: Architecture | null;
   /** Target pointer width in bytes: 4 for WOW64, else 8 (also 8 while unknown). */
   pointer_size?: number;
   created_at: string;
@@ -262,6 +264,7 @@ export interface SessionContextData {
   /** Null until this process can serve graph requests; never reused on restart. */
   graphScope: string | null;
   graphTarget: DisassemblyGraphTarget;
+  helpTarget: InstructionHelpTarget;
   /** Queued palette expressions must not be consumed by a different process. */
   addressNavigation: {
     disassembly: NavigationChannel<DisassemblyNavRequest>;

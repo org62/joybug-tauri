@@ -261,6 +261,7 @@ pub(crate) fn process_disassembly_request(
 
                 #[derive(serde::Serialize)]
                 struct DisassemblyResult {
+                    arch: Architecture,
                     session_id: String,
                     address: u64,
                     instructions: Vec<SerializableInstruction>,
@@ -268,6 +269,7 @@ pub(crate) fn process_disassembly_request(
                 }
 
                 let result = DisassemblyResult {
+                    arch,
                     session_id,
                     address,
                     instructions: serializable_instructions,
@@ -320,6 +322,7 @@ pub(crate) fn process_disassembly_request(
 /// emitter in `commands::disassembly` so the wire shape is defined once.
 #[derive(serde::Serialize)]
 pub(crate) struct DisassemblyBackwardResult {
+    pub arch: Architecture,
     pub session_id: String,
     pub target: u64,
     pub instructions: Vec<SerializableInstruction>,
@@ -359,7 +362,7 @@ pub(crate) fn process_disassembly_backward_request(
             span.attr_elapsed("serialize_us", t);
             span.attr("instructions", instructions.len() as u64);
             if let Some(ref handle) = app_handle_clone {
-                let result = DisassemblyBackwardResult { session_id, target, instructions: serializable_instructions };
+                let result = DisassemblyBackwardResult { session_id, arch, target, instructions: serializable_instructions };
                 let t = Instant::now();
                 let emitted = handle.emit("disassembly-backward-updated", &result);
                 span.attr_elapsed("emit_us", t);
@@ -415,6 +418,7 @@ pub(crate) fn process_function_disassembly_request(
 
                 #[derive(serde::Serialize)]
                 struct FunctionDisassemblyResult {
+                    arch: Architecture,
                     session_id: String,
                     address: u64,
                     request_id: u64,
@@ -425,6 +429,7 @@ pub(crate) fn process_function_disassembly_request(
                 }
 
                 let result = FunctionDisassemblyResult {
+                    arch,
                     session_id,
                     address,
                     request_id,

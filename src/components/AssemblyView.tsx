@@ -9,7 +9,7 @@ import { HistoryInput } from "./ui/history-input";
 import { pushInputHistory } from "@/lib/inputHistory";
 import { Switch } from "./ui/switch";
 import { Label } from "./ui/label";
-import { Cpu, ArrowLeft, ArrowRight, RefreshCw, ChevronRight, Circle, CircleDot, Wrench, Copy, Bookmark, FileCode, HardDrive, LocateFixed, Zap, Undo2, Ellipsis, Crosshair, Play } from "lucide-react";
+import { Cpu, ArrowLeft, ArrowRight, RefreshCw, ChevronRight, Circle, CircleDot, Wrench, Copy, Bookmark, FileCode, HardDrive, LocateFixed, Zap, Undo2, Ellipsis, Crosshair, Play, BookOpen } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
 import { pseudocodeNavigation, sourceNavigation, type DisassemblyGraphTarget, type DisassemblyNavRequest, type NavigationChannel } from "@/lib/navigationStore";
 import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS, INSTRUCTION_SELECTION_CLASS } from "@/lib/utils";
@@ -20,6 +20,9 @@ import { JumpOverlay, JUMP_GUTTER_WIDTH } from "./JumpOverlay";
 import { NavHistoryStore } from "@/lib/navHistory";
 import type { ExpressionContext } from "@/lib/addressExpression";
 import { useAddressSubmission } from "@/hooks/useAddressSubmission";
+import { useListingHelp } from "@/hooks/useListingHelp";
+import type { Architecture } from "@/lib/instructionHelp";
+import type { InstructionHelpTarget } from "@/lib/instructionHelpTarget";
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
 import { isBenignSessionError } from "@/lib/sessionHelpers";
 import { EmptyState, LoadingState, ProcessUnavailableState, STATE_ICON_CLASS } from "@/components/ui/empty-state";
@@ -69,6 +72,8 @@ interface AssemblyViewProps {
   /** Identity of the session or opened image receiving passive pseudocode sync. */
   pseudocodeScope: string;
   graphTarget: DisassemblyGraphTarget;
+  helpTarget: InstructionHelpTarget;
+  fileArch?: Architecture;
   /** False when no target can serve disassembly requests (session stopped). */
   canLoad?: boolean;
   pcAddress: bigint | null;
@@ -122,7 +127,7 @@ interface AssemblyViewProps {
   scrollAnchor?: React.MutableRefObject<bigint | null>;
 }
 
-export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad, pcAddress, stopAddress, expressionContext, breakpointAddresses, emulation, canNavigateToTraceAddress, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStates, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
+export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, helpTarget, fileArch, canLoad, pcAddress, stopAddress, expressionContext, breakpointAddresses, emulation, canNavigateToTraceAddress, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStates, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
   const submission = useAddressSubmission(expressionContext.scope);
   const [addressInput, setAddressInput] = useState("");
   // Inline assembly input state
@@ -152,6 +157,7 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
 
   const {
     instructions,
+    listingArch,
     isLoading,
     error,
     showBytes,
@@ -535,6 +541,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
     const now = rows.findIndex((r) => r.kind === 'insn' && r.insn.address === address);
     if (now >= 0 && now !== top) el.scrollTop += (now - top) * ASSEMBLY_ROW_HEIGHT;
   }, [rows, annotationSeq]);
+
+  const revealHelp = useListingHelp(helpTarget, fileArch ?? listingArch, instructions, addrIndex,
+    selection, anchor, followSeq, loadGeneration > 0 || !!error);
 
   // Leave a viewport of runway so an extension can land before the user
   // reaches the hard edge. Only wheel input and actual scrollbar drags call
@@ -1014,6 +1023,9 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
       {/* Context Menu */}
       {contextMenu && (
         <ContextMenu x={contextMenu.x} y={contextMenu.y} onClose={closeContextMenu} className="min-w-[180px]">
+          <ContextMenuItem icon={<BookOpen />} onClick={() => revealHelp(contextMenu.data.address)}>
+            Disassembly Help
+          </ContextMenuItem>
           {onToggleBreakpoint && (
             <ContextMenuItem
               icon={<Circle className="text-destructive" />}

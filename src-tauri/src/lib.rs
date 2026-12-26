@@ -313,6 +313,7 @@ pub fn run() {
                 commands::pe_open,
                 commands::pe_read_bytes,
                 commands::pe_write_bytes,
+                commands::inspect_x86_encoding,
                 commands::pe_disassemble,
                 commands::pe_function_graph,
                 commands::pe_disassemble_preview_batch,

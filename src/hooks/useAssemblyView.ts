@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { toastError } from '@/lib/logger';
 import { parseAddress } from '@/lib/hexUtils';
 import type { ExpressionContext } from '@/lib/addressExpression';
+import type { Architecture } from '@/lib/instructionHelp';
 import type { AddressSubmission } from '@/lib/addressSubmission';
 import { formatTauriError, isBenignSessionError } from '@/lib/sessionHelpers';
 import { useNavigationChannel } from '@/hooks/useNavigationChannel';
@@ -98,6 +99,7 @@ export function countAsmRows(insns: Instruction[]): number {
 
 // Event payloads from Tauri
 interface FunctionDisassemblyResult {
+  arch: Architecture;
   session_id: string;
   address: number;
   request_id: number;
@@ -159,6 +161,7 @@ function persistSettings(partial: Partial<AssemblyViewSettings>) {
 }
 
 export interface AssemblyViewState {
+  listingArch: Architecture | null;
   instructions: Instruction[];
   currentAddress: bigint | null;
   functionStart: bigint | null;
@@ -289,6 +292,7 @@ const MAX_LOADED_INSTRUCTIONS = 20000;
 
 // Event payload for backward (prepend) disassembly.
 interface DisassemblyBackwardResult {
+  arch: Architecture;
   session_id: string;
   target: number;
   instructions: Instruction[];
@@ -322,6 +326,8 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
 
   // State
   const [instructions, setInstructions] = useState<Instruction[]>([]);
+  const [listingArch, setListingArch] = useState<Architecture | null>(null);
+  const listingArchRef = useRef<Architecture | null>(null);
   const [currentAddress, setCurrentAddress] = useState<bigint | null>(null);
   const [functionStart, setFunctionStart] = useState<bigint | null>(null);
   const [functionEnd, setFunctionEnd] = useState<bigint | null>(null);
@@ -376,6 +382,12 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // Mirror of `instructions` for use inside event listeners (avoids stale closures
   // and keeps the setInstructions updater pure).
   const instructionsRef = useRef<Instruction[]>([]);
+  const replaceRows = useCallback((rows: Instruction[], arch: Architecture | null = null) => {
+    listingArchRef.current = arch;
+    instructionsRef.current = rows;
+    setListingArch(arch);
+    setInstructions(rows);
+  }, []);
   // Latched end-of-range flags for scroll extension.
   const reachedTop = useRef(false);
   const reachedBottom = useRef(false);
@@ -423,10 +435,12 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // (a mismatch means the request was orphaned by a full replace — discard,
   // never graft old-region rows onto the new anchor), dedup against the loaded
   // range, latch end-of-range when nothing new remains, then prepend/append.
-  const applyEdgeExtension = useCallback((edge: 'above' | 'below', echoed: bigint | null, incoming: Instruction[]) => {
+  const applyEdgeExtension = useCallback((edge: 'above' | 'below', echoed: bigint | null, incoming: Instruction[], arch?: Architecture) => {
     const pending = edge === 'above' ? pendingBackwardTarget : pendingAppendTarget;
     if (pending.current === null || echoed === null || echoed !== pending.current) return;
     pending.current = null;
+    // Only a matched live response can invalidate the current anchor.
+    if (arch !== undefined && arch !== listingArchRef.current) return false;
     const prev = instructionsRef.current;
     const room = Math.max(0, MAX_LOADED_INSTRUCTIONS - prev.length);
     const fresh = room === 0 ? [] : freshBeyondEdge(prev, incoming, edge);
@@ -500,10 +514,9 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   const loadMoreAbove = useCallback(() => loadEdge('above'), [loadEdge]);
   const loadMoreBelow = useCallback(() => loadEdge('below'), [loadEdge]);
 
-  const acceptReplacement = useCallback((address: bigint, rows: Instruction[]) => {
+  const acceptReplacement = useCallback((address: bigint, rows: Instruction[], arch?: Architecture) => {
     resetExtension();
-    instructionsRef.current = rows;
-    setInstructions(rows);
+    replaceRows(rows, arch);
     setLoadGeneration((g) => g + 1);
     requestInFlight.current = false;
     invalidatedBy.current = null;
@@ -517,7 +530,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     if (index < 0) return;
     if (index < EXTEND_CHUNK) loadMoreAbove();
     if (rows.length - index - 1 < EXTEND_CHUNK) loadMoreBelow();
-  }, [resetExtension, loadMoreAbove, loadMoreBelow]);
+  }, [resetExtension, replaceRows, loadMoreAbove, loadMoreBelow]);
 
   const isPendingLiveRequest = useCallback((address: bigint, request: number) =>
     canLoadRef.current && requestInFlight.current && request === decodeRequest.current
@@ -546,8 +559,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
         if (mounted.current && request === decodeRequest.current) acceptReplacement(address, rows);
       } catch (err) {
         if (!mounted.current || request !== decodeRequest.current) return;
-        instructionsRef.current = [];
-        setInstructions([]);
+        replaceRows([]);
         setError(formatTauriError(err));
         requestInFlight.current = false;
         invalidatedBy.current = null;
@@ -576,7 +588,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
         toastError(`Failed to request disassembly: ${errorMessage}`, sessionId);
       }
     }
-  }, [sessionId, disassemble, resetExtension, acceptReplacement, isPendingLiveRequest]);
+  }, [sessionId, disassemble, resetExtension, acceptReplacement, isPendingLiveRequest, replaceRows]);
 
   // In-view moves don't re-decode unless the loaded bytes/options are already
   // invalid. Carry that invalidation to the new anchor before canceling a load.
@@ -874,7 +886,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
         setFunctionStart(payload.function_start ? BigInt(payload.function_start) : null);
         setFunctionEnd(payload.function_end ? BigInt(payload.function_end) : null);
         setFunctionName(payload.function_name);
-        acceptReplacement(echoed, payload.instructions);
+        acceptReplacement(echoed, payload.instructions, payload.arch);
       }
     );
 
@@ -885,7 +897,9 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       'disassembly-backward-updated',
       (event) => {
         if (event.payload.session_id !== sessionId) return;
-        applyEdgeExtension('above', BigInt(event.payload.target), event.payload.instructions);
+        if (applyEdgeExtension('above', BigInt(event.payload.target), event.payload.instructions, event.payload.arch) === false) {
+          invalidateListing("refresh");
+        }
       }
     );
 
@@ -910,8 +924,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
         const msg = event.payload.error || '';
         if (!isBenignSessionError(msg)) {
           setError(msg);
-          instructionsRef.current = [];
-          setInstructions([]);
+          replaceRows([]);
           toastError(`Disassembly failed: ${msg}`, sessionId);
         }
       }
@@ -920,7 +933,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     // Forward disassembly result — strictly the scroll-down APPEND channel
     // An orphaned forward payload must never replace the listing. Only a
     // matching pending edge can append it, and tagged reads are annotations.
-    const unlistenOldSuccess = listen<{session_id: string, address: number, instructions: Instruction[], request_id?: string | null}>(
+    const unlistenOldSuccess = listen<{session_id: string, arch: Architecture, address: number, instructions: Instruction[], request_id?: string | null}>(
       'disassembly-updated',
       (event) => {
         if (event.payload.session_id !== sessionId) return;
@@ -930,12 +943,14 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
         if (event.payload.request_id) {
           if (event.payload.request_id !== pendingAnnotation.current) return;
           pendingAnnotation.current = null;
-          if (!applyAnnotations(event.payload.instructions)) invalidateListing("refresh");
+          if (event.payload.arch !== listingArchRef.current || !applyAnnotations(event.payload.instructions)) invalidateListing("refresh");
           return;
         }
         let echoed: bigint | null = null;
         try { echoed = BigInt(event.payload.address); } catch { echoed = null; }
-        applyEdgeExtension('below', echoed, event.payload.instructions);
+        if (applyEdgeExtension('below', echoed, event.payload.instructions, event.payload.arch) === false) {
+          invalidateListing("refresh");
+        }
       }
     );
 
@@ -987,7 +1002,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       unlistenForwardError.then(unlisten => unlisten());
       unlistenPatches.then(unlisten => unlisten());
     };
-  }, [sessionId, disassemble, acceptReplacement, applyAnnotations, applyEdgeExtension, invalidateListing, isPendingLiveRequest]);
+  }, [sessionId, disassemble, acceptReplacement, applyAnnotations, applyEdgeExtension, invalidateListing, isPendingLiveRequest, replaceRows]);
 
   // External navigation (e.g., symbol click). MUST be declared before the
   // PC-following effect so it runs first on mount and sets userNavigatedAway.
@@ -1090,8 +1105,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     if (!sessionId || !canLoad) {
       listingRequest.current++;
       decodeRequest.current = 0;
-      instructionsRef.current = [];
-      setInstructions([]);
+      replaceRows([]);
       setCurrentAddress(null);
       setFunctionStart(null);
       setFunctionEnd(null);
@@ -1106,11 +1120,12 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
       lastPatchRevision.current = null;
       resetExtension();
     }
-  }, [sessionId, canLoad, disassemble, resetExtension]);
+  }, [sessionId, canLoad, disassemble, resetExtension, replaceRows]);
 
   return {
     // State
     instructions,
+    listingArch,
     currentAddress,
     functionStart,
     functionEnd,

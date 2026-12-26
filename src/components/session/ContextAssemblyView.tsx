@@ -38,6 +38,7 @@ export const ContextAssemblyView = () => {
       sessionId={sessionId}
       pseudocodeScope={sessionData.graphScope ?? "no-process"}
       graphTarget={sessionData.graphTarget}
+      helpTarget={sessionData.helpTarget}
       canLoad={sessionData.graphScope !== null}
       pcAddress={pcAddress}
       stopAddress={sessionData.pauseLocation?.stop}

@@ -159,7 +159,7 @@ test.describe("Disassembly View", () => {
 
       // Refresh the default listing at its stop site. The register PC can
       // already be one instruction past this address (a program-owned INT3).
-      const { stop_address } = await invoke(page, "get_debug_session", { sessionId });
+      const { stop_address, arch } = await invoke(page, "get_debug_session", { sessionId });
       if (stop_address == null) throw new Error("Expected an instruction stop site");
       const anchor = Number(BigInt(stop_address)), anchorVa = rowAddress(anchor);
       await page.locator(`${ASM_PANEL} button[title="Refresh"]`).click();
@@ -178,7 +178,7 @@ test.describe("Disassembly View", () => {
       // automatic forward seed at the same address.
       await invoke(page, "plugin:event|emit", {
         event: "disassembly-updated",
-        payload: { session_id: sessionId, address: anchor, instructions: [
+        payload: { session_id: sessionId, arch, address: anchor, instructions: [
           { address: anchorVa, bytes: "90", mnemonic: "stalechunk", op_str: "", is_jump: false, is_call: false, is_ret: false, jump_target: null },
         ] },
       });
@@ -225,11 +225,12 @@ test.describe("Disassembly View", () => {
       await installEventCapture(page, ["function-disassembly-updated"]);
       const staleAddress = 0x1000;
       await page.evaluate(
-        async ({ id, address }) => {
+        async ({ id, address, arch }) => {
           await (window as any).__TAURI_INTERNALS__.invoke("plugin:event|emit", {
             event: "function-disassembly-updated",
             payload: {
               session_id: id,
+              arch,
               address,
               request_id: 0,
               instructions: [
@@ -251,7 +252,7 @@ test.describe("Disassembly View", () => {
             },
           });
         },
-        { id: sessionId, address: staleAddress },
+        { id: sessionId, address: staleAddress, arch: (await invoke(page, "get_debug_session", { sessionId })).arch },
       );
 
       // Wait until the forged event has demonstrably reached the webview...
