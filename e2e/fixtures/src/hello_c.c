@@ -40,6 +40,16 @@ static int compute(int n)
     return acc;
 }
 
+/* Mutable first slot for following a live pointer in the bookmark tree.
+ * The callback has an independently searchable function symbol. */
+struct WatchHolder {
+    struct Point *point;
+    int (*callback)(int);
+};
+struct Point g_first_point = { 11, 12 };
+struct Point g_second_point = { 21, 22 };
+volatile struct WatchHolder g_holder = { &g_first_point, compute };
+
 static int hello_c_marker(int seed)
 {
     int result = compute(seed);

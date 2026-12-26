@@ -209,15 +209,11 @@ export class NavHistoryStore {
     }
   }
 
-  /** A jump into disassembly while it's already the active tab produces no
-   *  tab switch, so no departure gets recorded — snapshot the departed
-   *  address explicitly so "back" can undo the jump. No-op otherwise. */
-  recordJumpToDisasm() {
-    const disasmTabId = this.disasmTabId;
-    const address = this.disasmAddress();
-    if (this.dock?.activeTabOf(disasmTabId) === disasmTabId && address !== null) {
-      this.push({ tabId: disasmTabId, disasmAddress: address });
-    }
+  /** A jump into an already active disassembly needs its own history entry.
+   * Otherwise the tab switch itself records the departure. */
+  disasmDepartureAddress(): bigint | undefined {
+    const tab = this.disasmTabId;
+    if (this.dock?.activeTabOf(tab) === tab) return this.disasmAddress() ?? undefined;
   }
 
   /** Returns true when a navigation happened (so mouse handlers can block the

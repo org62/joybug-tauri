@@ -4,7 +4,13 @@ import { InlineEditInput } from "./ui/inline-edit-input";
 import { ResizableHeaderCell } from "./ui/resizable-header-cell";
 import { Checkbox } from "./ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
-import { X, Bookmark as BookmarkIcon, Lock, Unlock, Fingerprint } from "lucide-react";
+import { X, Bookmark as BookmarkIcon, Lock, Unlock, Fingerprint, ChevronRight, ChevronDown } from "lucide-react";
+import { BookmarkDialog, type BookmarkAction } from "./BookmarkDialogs";
+import { EmptyState, STATE_ICON_CLASS } from "./ui/empty-state";
+import { TypedValueTree } from "./TypedValueTree";
+import type { ExpressionWatches } from "@/hooks/useExpressionWatches";
+import { isExpandable } from "@/lib/typeSystem";
+import { formatAddress } from "@/lib/hexUtils";
 import { cn, CHANGED_VALUE_CLASS, LINK_VALUE_CLASS } from "@/lib/utils";
 import type { ResolvedBookmark } from "@/hooks/useBookmarks";
 import { useContextMenu } from "@/hooks/useContextMenu";
@@ -15,7 +21,7 @@ import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from "./ui/context
 
 const VALUE_TYPES = ["U8", "U16", "U32", "U64", "F32", "F64"];
 
-type BookmarkRow = ResolvedBookmark & { enabled: boolean };
+type BookmarkRow = ResolvedBookmark & { enabled: boolean | null };
 
 type ColKey = "name" | "address" | "type" | "value";
 const DEFAULT_WIDTHS: Record<ColKey, number> = { name: 120, address: 150, type: 72, value: 170 };
@@ -24,6 +30,10 @@ const COLUMN_WIDTHS_KEY = "bookmarks.columnWidths";
 const FIXED_COLS_PX = 24 + 32 + 32 + 16 + 160;
 
 interface BookmarksViewProps {
+  sessionId?: string;
+  watches: ExpressionWatches;
+  panelRef: React.Ref<HTMLDivElement>;
+  pointerSize?: number;
   bookmarks: ResolvedBookmark[];
   changedValueIds?: Set<string>;
   onRemoveBookmark?: (id: string) => void;
@@ -59,12 +69,16 @@ function plainValue(display: string | null): string {
 }
 
 function formatChain(b: ResolvedBookmark): string {
-  const base = b.base_symbol ?? (b.module_name ? `${b.module_name}+0x${(b.module_offset ?? 0).toString(16)}` : b.resolved_address);
-  const offs = (b.pointer_offsets ?? []).map((o) => `+0x${o.toString(16)}`).join(" → ");
+  const base = b.base_symbol ?? (b.module_name ? `${b.module_name}+${b.module_offset}` : b.raw_address);
+  const offs = (b.pointer_offsets ?? []).map((o) => `+${o}`).join(" → ");
   return offs ? `${base} → ${offs} ⇒ ${b.resolved_address}` : `${base} ⇒ ${b.resolved_address}`;
 }
 
 export function BookmarksView({
+  sessionId,
+  watches,
+  panelRef,
+  pointerSize = 8,
   bookmarks,
   changedValueIds,
   onRemoveBookmark,
@@ -77,13 +91,16 @@ export function BookmarksView({
   onFindAccesses,
   canUseMemoryOps = true,
 }: BookmarksViewProps) {
+  const [action, setAction] = useState<BookmarkAction | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<{ id: string; field: "name" | "value"; draft: string } | null>(null);
   const { columnWidths, handleColumnResizeStart } = useColumnWidths<ColKey>(COLUMN_WIDTHS_KEY, DEFAULT_WIDTHS);
 
   const { contextMenu, openContextMenu, closeContextMenu } = useContextMenu<{ id: string }>();
 
-  const rows: BookmarkRow[] = bookmarks.map((b) => ({ ...b, enabled: b.locked }));
+  const rows: BookmarkRow[] = bookmarks.map((b) => ({
+    ...b, enabled: b.kind === "pointer" || b.kind === "value" ? b.locked : null,
+  }));
 
   // Merge partial changes with the bookmark's current fields so an update never
   // wipes name/comment/group (the backend overwrites name/comment unconditionally).
@@ -145,14 +162,28 @@ export function BookmarksView({
 
   const allSelected = bookmarks.length > 0 && selectedIds.size === bookmarks.length;
 
-  const renderRow = (b: BookmarkRow, isDragOverlay?: boolean) => (
+  const renderRow = (b: BookmarkRow, isDragOverlay?: boolean) => {
+    const source = b.kind === "expression" ? b.expression ?? "" : undefined;
+    const key = `${b.id}:${source}`;
+    const expanded = watches.branches.get(key);
+    const result = source !== undefined && canUseMemoryOps ? watches.rows?.get(b.id) : undefined;
+    const watch = result?.source === source ? result : undefined;
+    const value = watch?.value;
+    const type = value?.kind === "pointer" ? `${value.layout.name}*` : value?.kind === "location" ? value.ref.name : "integer";
+    const expandable = value?.kind === "pointer" ? !!value.address : value?.kind === "location"
+      && isExpandable(value.ref) && (value.ref.class.kind !== "pointer" || !!value.numeric);
+    const location = value && value.kind !== "integer" ? formatAddress(value.address, pointerSize * 2) : "";
+    const address = source === undefined ? b.resolved_address : location;
+
+    return (
+    <div data-bookmark-id={isDragOverlay ? undefined : b.id} data-expression={isDragOverlay ? undefined : source}
+      onContextMenu={(e) => { if (!isDragOverlay) openContextMenu(e, { id: b.id }); }}>
     <div
       className={cn(
         "flex items-center px-2 py-1 text-xs font-mono hover:bg-muted/50 group",
         selectedIds.has(b.id) && "bg-accent/30",
-        !b.is_resolved && "opacity-50",
+        source === undefined && !b.is_resolved && "opacity-50",
       )}
-      onContextMenu={(e) => { if (!isDragOverlay) openContextMenu(e, { id: b.id }); }}
     >
       <span className="w-6 shrink-0 flex items-center justify-center">
         <Checkbox
@@ -162,7 +193,13 @@ export function BookmarksView({
       </span>
 
       {/* Name (editable) */}
-      <span className="shrink-0 truncate pr-1" style={{ width: columnWidths.name }}>
+      <span className="flex items-center shrink-0 truncate pr-1" style={{ width: columnWidths.name }}>
+        {expandable && (
+          <Button variant="ghost" size="icon-xs" aria-expanded={!!expanded}
+            aria-label={`${expanded ? "Collapse" : "Expand"} ${source}`} onClick={() => watches.toggle(key)}>
+            {expanded ? <ChevronDown /> : <ChevronRight />}
+          </Button>
+        )}
         {editing?.id === b.id && editing.field === "name" ? (
           <InlineEditInput
             value={editing.draft}
@@ -173,28 +210,31 @@ export function BookmarksView({
           />
         ) : (
           <span
-            className="cursor-text hover:underline"
+            className="truncate cursor-text hover:underline"
             title="Click to rename"
             onClick={() => setEditing({ id: b.id, field: "name", draft: b.name ?? "" })}
           >
-            {b.name || <span className="text-muted-foreground/60">unnamed</span>}
+            {b.name || <span className="text-muted-foreground/60">{source === undefined ? "unnamed" : "expression"}</span>}
           </span>
         )}
       </span>
 
       {/* Address (navigate) */}
       <span
-        className={cn("shrink-0 truncate pr-1", LINK_VALUE_CLASS)}
+        className={cn("shrink-0 truncate pr-1", address && LINK_VALUE_CLASS)}
         style={{ width: columnWidths.address }}
-        title={b.resolved_address}
-        onClick={() => navigate(b)}
+        data-field="location"
+        title={location ? `${value?.kind === "pointer" ? "Object" : "Storage"} address: ${location}` : address}
+        onClick={() => location ? onNavigateToMemory?.(location) : navigate(b)}
       >
-        {b.resolved_address || "—"}
+        {address || "—"}
       </span>
 
       {/* Type */}
-      <span className="shrink-0 pr-1" style={{ width: columnWidths.type }}>
-        {b.kind === "code" ? (
+      <span className="shrink-0 pr-1 truncate" style={{ width: columnWidths.type }}>
+        {source !== undefined ? (
+          <span data-field="type" title={value ? type : undefined}>{value ? type : "—"}</span>
+        ) : b.kind === "code" ? (
           <span className="text-muted-foreground">code</span>
         ) : (
           <Select value={b.value_type ?? "U32"} onValueChange={(v) => update(b.id, { valueType: v })}>
@@ -210,7 +250,12 @@ export function BookmarksView({
 
       {/* Value (editable for value/pointer) */}
       <span className="shrink-0 truncate" style={{ width: columnWidths.value }}>
-        {b.kind === "code" ? (
+        {source !== undefined ? (
+          <span data-field="value" data-changed={watch?.changed || undefined}
+            className={cn(watch?.changed && CHANGED_VALUE_CLASS)} title={value?.text}>
+            {value?.text ?? "—"}
+          </span>
+        ) : b.kind === "code" ? (
           <span className="text-muted-foreground/60">—</span>
         ) : editing?.id === b.id && editing.field === "value" ? (
           <InlineEditInput
@@ -237,7 +282,7 @@ export function BookmarksView({
 
       {/* Lock */}
       <span className="w-8 shrink-0 flex items-center justify-center">
-        {b.kind !== "code" && (
+        {b.enabled !== null && (
           <Button
             variant="ghost"
             size="icon-xs"
@@ -252,7 +297,8 @@ export function BookmarksView({
       </span>
 
       {/* Detail: pointer chain or asm + comment */}
-      <span className="flex-1 min-w-0 truncate text-muted-foreground" title={b.kind === "code" ? `${b.asm_text ?? ""}${b.comment ? `  ; ${b.comment}` : ""}` : formatChain(b)}>
+      <span className="flex-1 min-w-0 truncate text-muted-foreground" title={source ?? (b.kind === "code" ? `${b.asm_text ?? ""}${b.comment ? `  ; ${b.comment}` : ""}` : formatChain(b))}>
+        {source !== undefined && <span className="text-foreground">{source}</span>}
         {b.kind === "pointer" && formatChain(b)}
         {b.kind === "code" && (
           <>
@@ -260,7 +306,7 @@ export function BookmarksView({
             {b.comment && <span className="text-muted-foreground ml-2">; {b.comment}</span>}
           </>
         )}
-        {b.kind === "value" && b.comment && <span className="text-muted-foreground">; {b.comment}</span>}
+        {b.kind !== "code" && b.comment && <span className="text-muted-foreground">; {b.comment}</span>}
       </span>
 
       {!isDragOverlay && (
@@ -277,10 +323,22 @@ export function BookmarksView({
         </span>
       )}
     </div>
-  );
+    {!isDragOverlay && watch?.error && (
+      <div data-field="error" className="pl-8 py-1 text-xs text-destructive break-all">Error: {watch.error}</div>
+    )}
+    {!isDragOverlay && expanded && watch?.tree && (
+      <div className="ml-8 border-l pl-1">
+        <TypedValueTree key={key} tree={watch.tree} expanded={expanded} onToggle={path => watches.toggle(key, path)}
+          onNavigateToMemory={onNavigateToMemory} />
+      </div>
+    )}
+    </div>
+    );
+  };
 
   return (
-    <DockPanel>
+    <DockPanel ref={panelRef}>
+      {sessionId && action && <BookmarkDialog sessionId={sessionId} action={action} onClose={() => setAction(null)} />}
       <GroupedItemList
         items={rows}
         minContentWidth={columnWidths.name + columnWidths.address + columnWidths.type + columnWidths.value + FIXED_COLS_PX}
@@ -288,13 +346,19 @@ export function BookmarksView({
         // Locking needs a live cell; unlocking is a flag clear that works offline.
         canEnableGroup={(enabled) => !enabled || canUseMemoryOps}
         onEnableGroup={(group, enabled) => {
-          bookmarks.filter((b) => b.group === group && b.kind !== "code").forEach((b) => onToggleLock?.(b.id, enabled));
+          rows.filter(b => b.group === group && b.enabled !== null && b.enabled !== enabled)
+            .forEach(b => onToggleLock?.(b.id, enabled));
         }}
         onDeleteGroup={(ids) => onRemoveBookmarks?.(ids)}
         renderItem={renderRow}
         groupDotColor="blue"
         renderToolbar={() => (
-          <PanelToolbar>
+          <PanelToolbar overflow="wrap">
+            <Button variant="outline" size="xs" disabled={!sessionId} onClick={() => setAction({ kind: "expression" })}>
+              Add Expression
+            </Button>
+            <Button variant="outline" size="xs" disabled={!sessionId} onClick={() => setAction({ kind: "Import" })}>Import…</Button>
+            <Button variant="outline" size="xs" disabled={!sessionId} onClick={() => setAction({ kind: "Export" })}>Export…</Button>
             <Button
               variant="outline"
               size="xs"
@@ -330,11 +394,8 @@ export function BookmarksView({
           </>
         )}
         renderEmptyState={() => (
-          <>
-            <BookmarkIcon className="h-12 w-12 mx-auto mb-4 opacity-50" />
-            <p className="text-base font-medium">No bookmarks</p>
-            <p className="text-sm mt-1">Right-click an address in memory, a scan/search result, a pointer-scan path, or a disassembly line and choose "Add to Bookmarks".</p>
-          </>
+          <EmptyState icon={<BookmarkIcon className={STATE_ICON_CLASS} />} title="No bookmarks"
+            subtitle="Add an expression, import bookmarks, or right-click an address and choose Add to Bookmarks." />
         )}
       />
 
@@ -343,7 +404,12 @@ export function BookmarksView({
         if (!b) return null;
         return (
           <ContextMenu x={contextMenu.x} y={contextMenu.y} onClose={closeContextMenu}>
-            {b.kind !== "code" && (
+            {b.kind === "expression" && (
+              <ContextMenuItem onClick={() => setAction({ kind: "expression", id: b.id, source: b.expression ?? "" })}>
+                Edit Expression
+              </ContextMenuItem>
+            )}
+            {(b.kind === "value" || b.kind === "pointer") && (
               <ContextMenuItem disabled={!b.locked && !canUseMemoryOps} onClick={() => onToggleLock?.(b.id, !b.locked)}>
                 {b.locked ? "Unlock value" : "Lock (freeze) value"}
               </ContextMenuItem>
@@ -354,7 +420,7 @@ export function BookmarksView({
             <ContextMenuItem onClick={() => update(b.id, { group: generateNewGroupName() })}>
               Set Group
             </ContextMenuItem>
-            {onFindAccesses && canUseMemoryOps && b.kind !== "code" && b.is_resolved && b.resolved_address.startsWith("0x") && (
+            {onFindAccesses && canUseMemoryOps && (b.kind === "value" || b.kind === "pointer") && b.is_resolved && b.resolved_address.startsWith("0x") && (
               <>
                 <ContextMenuSeparator />
                 <ContextMenuItem icon={<Fingerprint />} onClick={() => onFindAccesses(b.resolved_address, "Write", valueTypeSize(b.value_type))}>

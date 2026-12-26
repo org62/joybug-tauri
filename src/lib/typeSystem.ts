@@ -50,6 +50,13 @@ export interface TypeLayout {
   source: string; // "pdb" | "custom"
 }
 
+export function layoutRef(layout: TypeLayout): TypeRef {
+  return {
+    name: layout.name, size: layout.size,
+    class: { kind: layout.kind === "enum" ? "enum" : "udt", index: layout.index },
+  };
+}
+
 export interface TypeSummary {
   name: string;
   size: number;
@@ -105,13 +112,16 @@ function readUint(bytes: Uint8Array, off: number, size: number): bigint {
   return v;
 }
 
-function readInt(bytes: Uint8Array, off: number, size: number): bigint {
-  let v = readUint(bytes, off, size);
-  if (size > 0) {
-    const bits = BigInt(8 * size);
-    if ((v >> (bits - 1n)) & 1n) v -= 1n << bits;
-  }
-  return v;
+/** The wire format has no enum signedness. Compare only losslessly representable
+ * enumerators against their storage bits; never round or guess from the name. */
+export function enumMatches(value: number, bits: bigint, width: number): boolean {
+  if (!Number.isSafeInteger(value) || width < 1 || width > 64) return false;
+  const n = BigInt(value);
+  return n >= 0n ? n === bits : BigInt.asIntN(width, bits) === n;
+}
+
+export function enumLabel(values: TypeEnumValue[], bits: bigint, width: number): string | undefined {
+  return values.find(v => enumMatches(v.value, bits, width))?.name;
 }
 
 function printableChar(code: number): string {
@@ -162,69 +172,61 @@ export function renderValue(
 ): RenderedValue {
   if (!bytes) return { text: "" };
   const size = ref.size;
-  if (ref.class.kind !== "array" && ref.class.kind !== "udt" && off + size > bytes.length) {
+  if (!Number.isSafeInteger(off) || off < 0 || !Number.isSafeInteger(size) || size <= 0 || off + size > bytes.length) {
     return { text: "??" };
   }
+  const cls = ref.class;
+  if (cls.kind === "array") {
+    const el = cls.element;
+    if (el.size <= 0 || cls.count * el.size !== size) return { text: "??" };
+    if (el.class.kind === "char" && el.size === 1) return { text: decodeCharArray(bytes, off, cls.count) };
+    if (el.class.kind === "wchar" && el.size === 2) return { text: decodeWCharArray(bytes, off, cls.count) };
+    return { text: el.class.kind === "array" ? ref.name : `${el.name}[${cls.count}]` };
+  }
+  if (cls.kind === "udt") return { text: "" };
+  if (!supportsScalar(ref)) return { text: "??" };
+  const width = bitLength ?? size * 8;
+  const pos = bitPosition ?? 0;
+  if ((bitLength == null) !== (bitPosition == null) || !Number.isInteger(pos) || !Number.isInteger(width)
+      || pos < 0 || width <= 0 || pos + width > size * 8
+      || (bitLength != null && (cls.kind === "float" || cls.kind === "pointer"))) return { text: "??" };
 
-  switch (ref.class.kind) {
-    case "int": {
-      let v = readInt(bytes, off, size);
-      if (bitLength != null && bitPosition != null) {
-        const raw = readUint(bytes, off, size) >> BigInt(bitPosition);
-        v = raw & ((1n << BigInt(bitLength)) - 1n);
-      }
-      return { text: `${v} (${toHex(v & ((1n << BigInt(Math.max(size, 1) * 8)) - 1n))})`, numeric: v };
-    }
-    case "uint": {
-      let v = readUint(bytes, off, size);
-      if (bitLength != null && bitPosition != null) {
-        v = (v >> BigInt(bitPosition)) & ((1n << BigInt(bitLength)) - 1n);
-      }
-      return { text: `${v} (${toHex(v)})`, numeric: v };
-    }
-    case "bool": {
-      const v = readUint(bytes, off, size);
-      return { text: v === 0n ? "false" : "true", numeric: v };
-    }
-    case "char": {
-      const c = bytes[off] ?? 0;
-      return { text: `'${printableChar(c)}' (${c})`, numeric: BigInt(c) };
-    }
-    case "wchar": {
-      const c = (bytes[off] ?? 0) | ((bytes[off + 1] ?? 0) << 8);
-      return { text: `L'${printableChar(c)}' (${c})`, numeric: BigInt(c) };
-    }
-    case "float": {
-      const dv = new DataView(bytes.buffer, bytes.byteOffset + off, Math.min(size, bytes.length - off));
-      const v = size >= 8 ? dv.getFloat64(0, true) : dv.getFloat32(0, true);
-      return { text: `${v}` };
-    }
-    case "pointer": {
-      const v = readUint(bytes, off, size || 8);
-      return { text: toHex(v), pointer: toHex(v), numeric: v };
-    }
-    case "array": {
-      const el = ref.class.element;
-      if (el.class.kind === "char") return { text: decodeCharArray(bytes, off, ref.class.count) };
-      if (el.class.kind === "wchar") return { text: decodeWCharArray(bytes, off, ref.class.count) };
-      return { text: el.class.kind === "array" ? ref.name : `${el.name}[${ref.class.count}]` };
-    }
-    case "enum": {
-      const v = readInt(bytes, off, size || 4);
-      return { text: toHex(v), numeric: v };
-    }
-    case "udt":
-      return { text: "" };
-    case "void":
-      return { text: "void" };
+  if (cls.kind === "float") {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset + off, size);
+    return { text: String(size === 8 ? dv.getFloat64(0, true) : dv.getFloat32(0, true)) };
+  }
+  const bits = BigInt.asUintN(width, readUint(bytes, off, size) >> BigInt(pos));
+  const numeric = cls.kind === "int" ? BigInt.asIntN(width, bits) : bits;
+  switch (cls.kind) {
+    case "int":
+    case "uint":
+      return { text: `${numeric} (${toHex(bits)})`, numeric };
+    case "bool":
+      return { text: numeric === 0n ? "false" : "true", numeric };
+    case "char":
+    case "wchar":
+      return { text: `${cls.kind === "char" ? "" : "L"}'${printableChar(Number(numeric))}' (${numeric})`, numeric };
+    case "pointer":
+      return { text: toHex(bits), pointer: toHex(bits), numeric };
+    case "enum":
+      return { text: toHex(bits), numeric };
     default:
-      return { text: toHex(readUint(bytes, off, Math.min(size || 1, 8))) };
+      return { text: "??" };
   }
 }
 
-export function arrayLeaf(ref: TypeRef): TypeRef {
-  while (ref.class.kind === "array") ref = ref.class.element;
-  return ref;
+export function supportsScalar({ size, class: cls }: TypeRef): boolean {
+  switch (cls.kind) {
+    case "pointer":
+    case "float": return size === 4 || size === 8;
+    case "char": return size === 1;
+    case "wchar": return size === 2;
+    case "int":
+    case "uint":
+    case "enum":
+    case "bool": return size === 1 || size === 2 || size === 4 || size === 8;
+    default: return false;
+  }
 }
 
 /** True when a member can be expanded into a nested struct/enum/array view. */
@@ -235,9 +237,5 @@ export function isExpandable(ref: TypeRef): boolean {
     const pk = ref.class.pointee.class.kind;
     return pk === "udt" || pk === "enum";
   }
-  if (k === "array") {
-    const leaf = arrayLeaf(ref);
-    return leaf.class.kind === "udt" || leaf.class.kind === "enum";
-  }
-  return false;
+  return k === "array";
 }

@@ -1287,6 +1287,11 @@ pub async fn delete_debug_session(
     crate::etw::stop_host_tracer(&host_tracers, &session_id);
     super::etw_trace::evict_cursors(&session_id);
 
+    // Join any definition commit already in progress and bar later ones before
+    // unregistering. Never wait for the session mutex with the registry held.
+    if !guest {
+        session.lock().unwrap().guest_lifecycle.mark_deleted();
+    }
     if session_states.lock().unwrap().remove(&session_id).is_some() {
         info!("Successfully deleted session: {}", session_id);
         if let Err(e) = app_handle.emit("session-removed", &session_id) {

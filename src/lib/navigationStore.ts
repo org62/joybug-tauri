@@ -79,17 +79,22 @@ export class NavigationChannel<T = string> {
   getSnapshot = (): number => this._version;
 }
 
+/** Capture the active row before the tab switch, but commit it to history
+ * only if the expression successfully resolves in the receiving view. */
+export interface DisassemblyNavRequest {
+  address: string;
+  departedAddress?: bigint;
+}
+
 /** Select the target byte or a whole field in Memory/Hex. */
 export interface MemoryNavRequest {
   address: string;
   selectLength: number;
 }
 
-export const disassemblyNavigation = new NavigationChannel();
 // "Go to memory region" → the Memory Regions tab scrolls to and highlights the
 // region containing this address (hex string).
 export const memoryRegionsNavigation = new NavigationChannel<string>();
-export const memoryNavigation = new NavigationChannel<MemoryNavRequest>();
 /** An address has meaning only within the process or static image that issued it. */
 type ScopedAddress = { scope: string; address: string };
 // Passive row selection may outlive a dock tab. Both consumers must claim

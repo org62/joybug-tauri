@@ -7,7 +7,7 @@ import type { WatchpointTraceState } from "@/hooks/useWatchpointTrace";
 import type { SandboxLaunchConfig, EtwConfig } from "@/lib/sandbox";
 import type { LinuxGuest } from "@/lib/linuxGuest";
 import type { CallStackFrame } from "@/components/CallStackFrameList";
-import type { DisassemblyGraphTarget } from "@/lib/navigationStore";
+import type { DisassemblyGraphTarget, DisassemblyNavRequest, MemoryNavRequest, NavigationChannel } from "@/lib/navigationStore";
 
 // Re-export for convenience in other components
 export { type SerializableThreadContext } from "@/components/RegisterView";
@@ -53,15 +53,16 @@ export interface RawPatch {
 /** A bookmark resolved for display (sent in the session snapshot and bookmarks-updated events). */
 export interface ResolvedBookmark {
   id: string;
-  kind: string;                    // "value" | "pointer" | "code"
+  kind: "value" | "pointer" | "code" | "expression";
+  expression?: string | null;
   module_name: string | null;
-  module_offset: number | null;
+  module_offset: string | null;
   raw_address: string | null;
   name: string | null;
   comment: string | null;
   group: string | null;
   value_type: string | null;
-  pointer_offsets: number[] | null;
+  pointer_offsets: string[] | null;
   base_symbol: string | null;
   asm_text: string | null;
   locked: boolean;
@@ -110,6 +111,7 @@ export interface DebugSession {
   callstack_window_open: boolean;
   breakpoints: RawBreakpoint[];
   patches: RawPatch[];
+  bookmark_revision: number;
   bookmarks: ResolvedBookmark[];
 }
 
@@ -260,6 +262,11 @@ export interface SessionContextData {
   /** Null until this process can serve graph requests; never reused on restart. */
   graphScope: string | null;
   graphTarget: DisassemblyGraphTarget;
+  /** Queued palette expressions must not be consumed by a different process. */
+  addressNavigation: {
+    disassembly: NavigationChannel<DisassemblyNavRequest>;
+    memory: NavigationChannel<MemoryNavRequest>;
+  };
   pauseLocation: PauseLocation | null;
   modules: Module[];
   threads: Thread[];

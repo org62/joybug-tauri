@@ -12,7 +12,9 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "./ui/select";
-import { formatAddress, parseAddressExpression, RegisterContext, SymbolResolver } from "@/lib/hexUtils";
+import { formatAddress } from "@/lib/hexUtils";
+import { parseAddressExpression, type ExpressionContext } from "@/lib/addressExpression";
+import { useAddressSubmission } from "@/hooks/useAddressSubmission";
 import { reportSessionError } from "@/lib/sessionHelpers";
 import { plural } from "@/lib/utils";
 import { useTargetPlatform } from "@/contexts/SessionTarget";
@@ -51,12 +53,12 @@ interface MemoryProtectDialogProps {
   open: boolean;
   onClose: () => void;
   sessionId: string;
+  runId: number;
   /** Several: applied as listed. One: its address and size are prefilled and
    *  editable, so a region is narrowed to a few pages by editing two fields.
    *  None: a range typed by hand. */
   targets: ProtectTarget[];
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
   /** Called after every apply that reached the backend — protection changes
    *  split and merge regions, so the list behind the dialog must be re-read. */
   onApplied: () => void;
@@ -65,17 +67,18 @@ interface MemoryProtectDialogProps {
 /**
  * Change the protection of memory pages: the selected regions, or one range
  * given as address + size. The address goes through the same expression grammar
- * as every address box (hex, registers, `module!symbol`, math).
+ * as every address box (hex, registers, `module!symbol`, math, typed members).
  */
 export function MemoryProtectDialog({
   open,
   onClose,
   sessionId,
+  runId,
   targets,
-  registers,
-  resolveSymbol,
+  expressionContext,
   onApplied,
 }: MemoryProtectDialogProps) {
+  const submission = useAddressSubmission(expressionContext.scope, open);
   const os = useTargetPlatform().os;
   const protections = useMemo(() => protectionsFor(os), [os]);
   const hasModifiers = os === "windows";
@@ -94,6 +97,7 @@ export function MemoryProtectDialog({
   // for manual entry), and their protection when they all agree.
   useEffect(() => {
     if (!open) return;
+    setBusy(false);
     const only = targets.length === 1 ? targets[0] : null;
     setAddress(only?.address ?? "");
     setSize(only ? `0x${only.size.toString(16).toUpperCase()}` : "1");
@@ -114,12 +118,14 @@ export function MemoryProtectDialog({
   const canApply = !busy && (single ? address.trim() !== "" && byteSize !== null : true);
 
   const apply = useCallback(async () => {
+    const current = submission.begin();
     setBusy(true);
     setFailures(null);
     try {
       let ranges: { address: string; size: number }[];
       if (single) {
-        const resolved = await parseAddressExpression(address, registers ?? {}, resolveSymbol);
+        const resolved = await parseAddressExpression(address, expressionContext);
+        if (!current()) return;
         if (resolved.address === null || byteSize === null) {
           toast.error(resolved.error || "The address could not be resolved");
           return;
@@ -131,9 +137,11 @@ export function MemoryProtectDialog({
 
       const results = await invoke<ProtectResult[]>("set_memory_protection", {
         sessionId,
+        runId,
         ranges,
         protect: base | modifiers,
       });
+      if (!current()) return;
       onApplied();
       const failed = results.filter((r) => r.error);
       const changed = results.length - failed.length;
@@ -146,11 +154,11 @@ export function MemoryProtectDialog({
       setFailures(failed);
       if (changed > 0) toast.warning(`Changed ${plural(changed, "range")}, ${failed.length} failed`);
     } catch (e) {
-      reportSessionError("change memory protection", e, sessionId);
+      if (current()) reportSessionError("change memory protection", e, sessionId);
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
-  }, [single, address, byteSize, registers, resolveSymbol, targets, sessionId, base, modifiers, onApplied, onClose]);
+  }, [single, address, byteSize, submission, expressionContext, targets, sessionId, runId, base, modifiers, onApplied, onClose]);
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>

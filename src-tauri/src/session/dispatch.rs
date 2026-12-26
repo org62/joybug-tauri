@@ -593,10 +593,6 @@ fn process_command(
             process_add_bookmark(session, app_handle_clone, event.pid(), kind.clone(), address, value_type.clone(), name.clone(), comment.clone(), pointer_offsets.clone(), base_symbol.clone(), asm_text.clone());
             CommandResult::Continue
         }
-        UICommand::RemoveBookmark { ref id } => {
-            process_remove_bookmark(session, app_handle_clone, event.pid(), id);
-            CommandResult::Continue
-        }
         UICommand::RemoveBookmarks { ref ids } => {
             process_remove_bookmarks(session, app_handle_clone, event.pid(), ids);
             CommandResult::Continue

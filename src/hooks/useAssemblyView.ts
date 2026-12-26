@@ -2,16 +2,13 @@ import { useState, useCallback, useEffect, useLayoutEffect, useRef, useSyncExter
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toastError } from '@/lib/logger';
-import {
-  parseAddress,
-  parseAddressExpression,
-  RegisterContext,
-  SymbolResolver,
-} from '@/lib/hexUtils';
+import { parseAddress } from '@/lib/hexUtils';
+import type { ExpressionContext } from '@/lib/addressExpression';
+import type { AddressSubmission } from '@/lib/addressSubmission';
 import { formatTauriError, isBenignSessionError } from '@/lib/sessionHelpers';
 import { useNavigationChannel } from '@/hooks/useNavigationChannel';
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
-import { disassemblyNavigation, type DisassemblyGraphTarget, type NavigationChannel } from '@/lib/navigationStore';
+import type { DisassemblyGraphTarget, DisassemblyNavRequest, NavigationChannel } from '@/lib/navigationStore';
 import { NavHistoryStore } from '@/lib/navHistory';
 import { perfAsmLoadEnd, perfAsmLoadStart, type AsmLoadReason } from "@/lib/perf";
 
@@ -252,8 +249,8 @@ export interface UseAssemblyViewOptions {
   canLoad?: boolean;
   pcAddress: bigint | null; // Exact selected-thread register, or a file emulation origin
   followAddress: bigint | null; // Event site on its thread; register PC otherwise
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
+  submission: AddressSubmission;
   /** Changes when a module's symbols finish loading in the background; triggers
    * a refresh so raw addresses upgrade to symbol names. */
   symbolsRefreshKey?: string;
@@ -270,7 +267,7 @@ export interface UseAssemblyViewOptions {
   scrollAnchor?: React.MutableRefObject<bigint | null>;
   graphTarget: DisassemblyGraphTarget;
   panelRef: React.RefObject<HTMLElement>;
-  navigation?: NavigationChannel<string>;
+  navigation: NavigationChannel<DisassemblyNavRequest>;
   historyRestore?: NavigationChannel<bigint>;
   /** Unified back/forward history for this view's dock scope. The hook pushes
    *  departed addresses on user navigation and consumes the store's
@@ -319,7 +316,7 @@ function isAddressInView(instructions: Instruction[], addr: bigint): boolean {
 }
 
 export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewState & AssemblyViewActions {
-  const { sessionId, canLoad = true, pcAddress, followAddress, registers = {}, resolveSymbol, symbolsRefreshKey, symbolStates, modules, disassemble, initialAddress, scrollAnchor, graphTarget, panelRef, navigation = disassemblyNavigation, navHistory, historyRestore } = options;
+  const { sessionId, canLoad = true, pcAddress, followAddress, expressionContext, submission, symbolsRefreshKey, symbolStates, modules, disassemble, initialAddress, scrollAnchor, graphTarget, panelRef, navigation, navHistory, historyRestore } = options;
   const onSelectAddress = graphTarget.select;
   const initialScrollAnchor = useRef(scrollAnchor?.current ?? null);
 
@@ -605,6 +602,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     const isAutoNavigation = opts?.auto ?? false;
     // Mark that user navigated away from PC (unless this is auto-navigation)
     if (!isAutoNavigation) {
+      submission.invalidate();
       userNavigatedAway.current = true;
       // Set jump target for highlighting and scrolling
       setUserJumpTarget(address);
@@ -614,8 +612,8 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     }
 
     // Record the departed address. PC auto-follow isn't a navigation the user
-    // can "undo", and cross-window jumps (record: false) already record their
-    // departure point at the dock level. The store's currentDisasmAddress is
+    // can "undo", and tab switches already record their departure at the
+    // dock level. The store's currentDisasmAddress is
     // row-accurate after in-view jump clicks, so prefer it over the anchor
     // (the sync effect above keeps it fed from the view's position).
     const record = opts?.record ?? !isAutoNavigation;
@@ -625,7 +623,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     }
 
     loadDisassembly(address);
-  }, [navHistory, loadDisassembly, scrollAnchor, setUserJumpTarget]);
+  }, [navHistory, loadDisassembly, scrollAnchor, setUserJumpTarget, submission]);
 
   // Follow a jump/call target from a source row. Records the departed row so
   // "back" retraces every follow — including in-view targets, which only
@@ -634,6 +632,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // row-accurate.
   const followJump = useCallback((target: bigint, source: bigint) => {
     if (isAddressInView(instructionsRef.current, target)) {
+      submission.invalidate();
       userNavigatedAway.current = true;
       navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: source });
       if (!disassemble) navHistory.currentDisasmAddress = target;
@@ -642,20 +641,13 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     } else {
       goToAddressDirect(target, { departedAddress: source });
     }
-  }, [navHistory, goToAddressDirect, moveWithinListing, disassemble, setUserJumpTarget]);
+  }, [navHistory, goToAddressDirect, moveWithinListing, disassemble, setUserJumpTarget, submission]);
 
-  // Go to address with expression parsing
-  const goToAddress = useCallback(async (expression: string, opts?: GoToOptions) => {
-    if (!expression.trim()) return;
-
-    const result = await parseAddressExpression(expression, registers, resolveSymbol);
-    if (result.address === null) {
-      toastError(result.error || 'Invalid address expression', sessionId);
-      return;
-    }
-
-    goToAddressDirect(result.address, opts);
-  }, [registers, resolveSymbol, goToAddressDirect, sessionId]);
+  const goToAddress = useCallback((expression: string, opts?: GoToOptions) =>
+    submission.submit(expression, expressionContext,
+      (address) => goToAddressDirect(address, opts),
+      (message) => toastError(message, sessionId)),
+  [submission, expressionContext, goToAddressDirect, sessionId]);
 
   // Re-decode the rows on screen and update them in place: same instructions,
   // fresher annotations (symbol labels, named operands). This is what a symbol
@@ -757,6 +749,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   // in history) that hands control back to PC-follow.
   const goToPC = useCallback(() => {
     if (pcAddress === null) return;
+    submission.invalidate();
     const departed = navHistory.currentDisasmAddress;
     if (departed !== null && departed !== pcAddress) {
       navHistory.push({ tabId: navHistory.disasmTabId, disasmAddress: departed });
@@ -770,7 +763,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     } else {
       loadDisassembly(pcAddress);
     }
-  }, [pcAddress, followAddress, navHistory, loadDisassembly, moveWithinListing, graphTarget]);
+  }, [pcAddress, followAddress, navHistory, loadDisassembly, moveWithinListing, graphTarget, submission]);
 
   // An opened image has one symbol table; update its loaded rows in place.
   const prevSymbolsKey = useRef(symbolsRefreshKey);
@@ -998,15 +991,14 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
 
   // External navigation (e.g., symbol click). MUST be declared before the
   // PC-following effect so it runs first on mount and sets userNavigatedAway.
-  // record: false — the cross-window jump records the departed location at the
-  // dock level (tab switch, or an explicit push when no switch occurs).
   const listingReveal = useSyncExternalStore(graphTarget.subscribe, graphTarget.getListingReveal);
   const handledReveal = useRef<typeof listingReveal>(null);
-  useNavigationChannel(navigation, (addr) => {
+  useNavigationChannel(navigation, ({ address, departedAddress }) => {
     handledReveal.current = graphTarget.getListingReveal();
-    const fileAddress = disassemble ? parseAddress(addr) : null;
-    if (fileAddress !== null) goToAddressDirect(fileAddress, { record: false });
-    else void goToAddress(addr, { record: false });
+    const opts = { record: departedAddress !== undefined, departedAddress };
+    const fileAddress = disassemble ? parseAddress(address) : null;
+    if (fileAddress !== null) goToAddressDirect(fileAddress, opts);
+    else void goToAddress(address, opts);
   });
 
   // History restoration (unified back/forward). A channel, not a callback,
@@ -1024,6 +1016,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
   useEffect(() => {
     const panel = panelRef.current;
     if (!panel || !listingReveal || listingReveal.address === null || handledReveal.current === listingReveal) return;
+    submission.invalidate();
     const { address, alignToTop } = listingReveal;
     const reveal = () => {
       if (graphTarget.getListingReveal() !== listingReveal || handledReveal.current === listingReveal || !mounted.current) return;
@@ -1041,7 +1034,7 @@ export function useAssemblyView(options: UseAssemblyViewOptions): AssemblyViewSt
     });
     observer.observe(panel);
     return () => observer.disconnect();
-  }, [listingReveal, graphTarget, panelRef, moveWithinListing, loadDisassembly]);
+  }, [listingReveal, graphTarget, panelRef, moveWithinListing, loadDisassembly, submission]);
 
   // Follow each new stop without confusing its reported instruction with the
   // register used by Go to PC. At a target-owned trap these differ.

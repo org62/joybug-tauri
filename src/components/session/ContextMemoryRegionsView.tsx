@@ -3,10 +3,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Virtualizer } from '@tanstack/react-virtual';
 import { useSessionContext } from '@/contexts/SessionContext';
-import { contextToRegisters, formatTauriError, isBenignSessionError } from '@/lib/sessionHelpers';
+import { formatTauriError, isBenignSessionError } from '@/lib/sessionHelpers';
 import { formatAddress } from '@/lib/hexUtils';
 import { copyToClipboard } from '@/lib/clipboard';
-import { useSymbolResolver } from '@/hooks/useSymbolResolver';
+import { useLiveExpressionContext } from '@/hooks/useLiveExpressionContext';
+import { useAddressSubmission } from '@/hooks/useAddressSubmission';
 import { useNavigationChannel } from '@/hooks/useNavigationChannel';
 import { memoryRegionsNavigation } from '@/lib/navigationStore';
 import { useContextMenu } from '@/hooks/useContextMenu';
@@ -136,7 +137,7 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
   const [stateFilter, setStateFilter] = useState<StateFilter>('committed');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [gotoInput, setGotoInput] = useState('');
-  const [pendingGoto, setPendingGoto] = useState<bigint | null>(null);
+  const [pendingGoto, setPendingGoto] = useState<{ address: bigint; scope?: string } | null>(null);
   const [highlightedBase, setHighlightedBase] = useState<string | null>(null);
   const virtualizerRef = useRef<Virtualizer<HTMLDivElement, Element> | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -148,15 +149,19 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
   // Ranges the protection dialog is open on: [] is a range typed by hand.
   const [protectTargets, setProtectTargets] = useState<ProtectTarget[] | null>(null);
 
-  const registers = useMemo(
-    () => contextToRegisters(sessionData?.session?.current_event?.context),
-    [sessionData?.session?.current_event?.context],
-  );
-  const resolveSymbol = useSymbolResolver();
+  const expressionContext = useLiveExpressionContext();
+  const submission = useAddressSubmission(expressionContext.scope);
+  useEffect(() => {
+    setProtectTargets(null);
+  }, [expressionContext.scope]);
 
-  // Consume "go to memory region" navigations (must run before other effects
-  // so a pending address is claimed ahead of initialization work).
-  useNavigationChannel(memoryRegionsNavigation, (addr) => setPendingGoto(BigInt(addr)));
+  // A channel request is consumed once. Tag it rather than resetting it in
+  // a mount effect, which would discard the request on StrictMode replay.
+  const queueGoto = (address: bigint) => setPendingGoto({ address, scope: expressionContext.scope });
+  useNavigationChannel(memoryRegionsNavigation, (addr) => {
+    submission.invalidate();
+    queueGoto(BigInt(addr));
+  });
 
   const fetchMemoryRegions = async () => {
     if (!sessionData?.session?.id) return;
@@ -195,11 +200,9 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
       setRegions([]);
       setError(null);
       setIsLoading(false);
-      setPendingGoto(null);
       setHighlightedBase(null);
       setGotoInput('');
       setSelected(new Set());
-      setProtectTargets(null);
     }
   }, [sessionData?.session?.id, sessionData.canUseMemoryOps, sessionData?.session?.current_event]);
 
@@ -287,12 +290,16 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
   // region, widen the filters if they hide it, then scroll to and highlight it.
   useEffect(() => {
     if (pendingGoto === null) return;
+    if (pendingGoto.scope !== expressionContext.scope) {
+      setPendingGoto(null);
+      return;
+    }
     if (regions.length === 0) return; // wait for load; fetch effect already runs
 
-    const containing = regions.find(r => regionContains(r, pendingGoto));
+    const containing = regions.find(r => regionContains(r, pendingGoto.address));
     if (!containing) {
       toastError(
-        `No memory region contains 0x${pendingGoto.toString(16).toUpperCase()}`,
+        `No memory region contains 0x${pendingGoto.address.toString(16).toUpperCase()}`,
         sessionData?.session?.id,
       );
       setPendingGoto(null);
@@ -312,7 +319,7 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
     setPendingGoto(null);
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     highlightTimerRef.current = setTimeout(() => setHighlightedBase(null), 2000);
-  }, [pendingGoto, regions, filteredRegions, sessionData?.session?.id]);
+  }, [pendingGoto, expressionContext.scope, regions, filteredRegions, sessionData?.session?.id]);
 
   useEffect(() => () => {
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
@@ -345,9 +352,9 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
         <AddressExpressionInput
           value={gotoInput}
           onChange={setGotoInput}
-          onResolve={(address) => setPendingGoto(address)}
-          registers={registers}
-          resolveSymbol={resolveSymbol}
+          onResolve={queueGoto}
+          expressionContext={expressionContext}
+          submission={submission}
           sessionId={sessionData?.session?.id}
           inputClassName="w-48"
           focusTabId="memory_regions"
@@ -600,9 +607,9 @@ export function ContextMemoryRegionsView({ onNavigateToAddress }: ContextMemoryR
         open={protectTargets !== null}
         onClose={() => setProtectTargets(null)}
         sessionId={sessionData.session.id}
+        runId={sessionData.session.run_id}
         targets={protectTargets ?? []}
-        registers={registers}
-        resolveSymbol={resolveSymbol}
+        expressionContext={expressionContext}
         onApplied={fetchMemoryRegions}
       />
     </DockPanel>

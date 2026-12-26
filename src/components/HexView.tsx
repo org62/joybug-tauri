@@ -17,7 +17,10 @@ import { buildHexRows, dataRowForOffset, displayIndexForOffset, HexRow } from "@
 import { TruncatedSymbol } from "@/components/ui/truncated-symbol";
 import { isProcessAvailable } from "@/lib/sessionHelpers";
 import { CHANGED_VALUE_CLASS, DATA_ROW_HEIGHT } from "@/lib/utils";
-import { memoryNavigation, type MemoryNavRequest, type NavigationChannel } from "@/lib/navigationStore";
+import type { MemoryNavRequest, NavigationChannel } from "@/lib/navigationStore";
+import type { ExpressionContext } from "@/lib/addressExpression";
+import type { AddressSubmission } from "@/lib/addressSubmission";
+import { useAddressSubmission } from "@/hooks/useAddressSubmission";
 import {
   ViewMode,
   viewModeConfig,
@@ -27,8 +30,6 @@ import {
   byteToAscii,
   BYTES_PER_ROW,
   DEFAULT_CHUNK_SIZE,
-  RegisterContext,
-  SymbolResolver,
 } from "@/lib/hexUtils";
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
 import { PointerDereferenceDisplay } from "@/components/DereferenceDisplay";
@@ -43,8 +44,7 @@ interface HexViewProps {
   sessionId?: string;
   memoryViewId?: string;
   sessionStatus?: string;
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
   initialAddress?: bigint;
   initialViewMode?: ViewMode;
   /** Changes when background symbol loading completes — re-resolves pointer-mode annotations. */
@@ -68,11 +68,11 @@ interface HexViewProps {
    *  `followKey` changes — the Stack tab passes RSP + a per-pause key. */
   followAddress?: bigint;
   followKey?: string;
-  /** "shared" (default) claims the global "Go to Memory" channel; "private"
+  /** "shared" (default) claims the session's "Go to Memory" channel; "private"
    *  opts an embedded view (the Stack tab) out of it, leaving the payload for
    *  the Memory tab(s). */
   navScope?: "shared" | "private";
-  navigation?: NavigationChannel<MemoryNavRequest>;
+  navigation: NavigationChannel<MemoryNavRequest>;
   /** Absolute file offset of the first visible row; owned by the document. */
   scrollAnchor?: React.MutableRefObject<bigint | null>;
   /** Lets document actions commit valid cell input before reading the draft. */
@@ -82,9 +82,6 @@ interface HexViewProps {
   symbolSource?: HexSymbolSource;
   /** Host-known labels (bookmarks) merged into the symbol rows. */
   extraLabels?: HexExtraLabel[];
-  /** Target pointer width in bytes: 4 for a WOW64 process. Sizes `pointer`
-   *  mode units, the dereference stride and the default address width. */
-  pointerSize?: number;
 }
 
 const VIEWMODE_VALUE_TYPE: Record<ViewMode, string> = {
@@ -99,7 +96,9 @@ const EDGE_EXTEND_THRESHOLD = ROW_HEIGHT * 6;
 // rows: at most one full chunk's worth of rows.
 const MAX_WHEEL_REVEAL = (DEFAULT_CHUNK_SIZE / BYTES_PER_ROW) * ROW_HEIGHT;
 
-export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}, resolveSymbol, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, readOnly = false, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation = memoryNavigation, scrollAnchor, flushEdit, symbolSource, extraLabels, pointerSize = 8 }: HexViewProps) {
+export function HexView({ sessionId, memoryViewId, sessionStatus, expressionContext, initialAddress, initialViewMode, symbolsRefreshKey, onSetHardwareBreakpoint, onAddBookmark, onFindAccesses, onShowInMemoryRegions, dataSource, readOnly = false, addressFormatter, translateGotoInput, followAddress, followKey, navScope, navigation, scrollAnchor, flushEdit, symbolSource, extraLabels }: HexViewProps) {
+  const submission = useAddressSubmission(expressionContext.scope);
+  const { pointerSize = 8 } = expressionContext;
   // Stable identity: feeds the gutterLabel useCallback below.
   const fmtAddr = useMemo(
     () => addressFormatter ?? ((a: bigint) => formatAddress(a, pointerSize * 2)),
@@ -167,7 +166,7 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
     pasteBytes,
     toggleOffsetOrigin,
   } = useHexEditor({
-    sessionId, memoryViewId, sessionStatus, registers, resolveSymbol, initialAddress, initialViewMode,
+    sessionId, memoryViewId, sessionStatus, expressionContext, submission, initialAddress, initialViewMode,
     dataSource, readOnly, symbolsRefreshKey, followAddress, followKey, scrollAnchor: initialScrollAnchor.current,
     navigation, navScope, flushFileEdit,
   });
@@ -620,8 +619,8 @@ export function HexView({ sessionId, memoryViewId, sessionStatus, registers = {}
       addressInput={addressInput}
       setAddressInput={setAddressInput}
       onResolveAddress={handleAddressResolved}
-      registers={registers}
-      resolveSymbol={resolveSymbol}
+      expressionContext={expressionContext}
+      submission={submission}
       sessionId={sessionId}
       memoryViewId={memoryViewId}
       viewMode={viewMode}
@@ -1135,8 +1134,8 @@ interface HexToolbarProps {
   addressInput: string;
   setAddressInput: (value: string) => void;
   onResolveAddress: (address: bigint) => void;
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
+  submission: AddressSubmission;
   sessionId?: string;
   /** Dock tab id of this hex view, so "Go to Memory" focuses the right one. */
   memoryViewId?: string;
@@ -1155,8 +1154,8 @@ function HexToolbar({
   addressInput,
   setAddressInput,
   onResolveAddress,
-  registers,
-  resolveSymbol,
+  expressionContext,
+  submission,
   sessionId,
   memoryViewId,
   viewMode,
@@ -1175,8 +1174,8 @@ function HexToolbar({
         value={addressInput}
         onChange={setAddressInput}
         onResolve={onResolveAddress}
-        registers={registers}
-        resolveSymbol={resolveSymbol}
+        expressionContext={expressionContext}
+        submission={submission}
         sessionId={sessionId}
         focusTabId={memoryViewId}
         className="flex-1 max-w-md"

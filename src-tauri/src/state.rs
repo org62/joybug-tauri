@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
+use crate::bookmark_store::hex;
 use crate::session::types::QueuedCommand;
 
 /// User intent, independent of any image or address the debugger has seen.
@@ -98,15 +99,16 @@ pub struct SymbolOverrideInfo {
     pub force: bool,         // loaded despite a GUID/age mismatch ("Load anyway")
 }
 
-/// A persisted bookmark: a typed/named memory cell (Cheat-Engine style), a
-/// pointer chain, or a code annotation. Keyed per target by launch_command, like
-/// breakpoints and patches.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A target's persisted bookmark definition. Its UUID survives reloads and
+/// identifies the definition when merging a portable bookmark file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BookmarkInfo {
-    pub id: String,                          // UUID (regenerated on load)
-    pub kind: String,                        // "value" | "pointer" | "code"
+    pub id: String,
+    pub kind: String,                        // "value" | "pointer" | "code" | "expression"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
     // Base address: module-relative preferred, raw fallback (like pins/breakpoints).
-    pub module_name: Option<String>,         // lowercased short name incl. extension
+    pub module_name: Option<String>,         // module stem
     pub module_offset: Option<u64>,          // RVA within module
     pub raw_address: Option<String>,         // "0x..." when not in a module
     // Metadata
@@ -138,14 +140,16 @@ pub struct BookmarkInfo {
 pub struct ResolvedBookmark {
     pub id: String,
     pub kind: String,
+    #[serde(default)]
+    pub expression: Option<String>,
     pub module_name: Option<String>,
-    pub module_offset: Option<u64>,
+    pub module_offset: Option<String>,
     pub raw_address: Option<String>,
     pub name: Option<String>,
     pub comment: Option<String>,
     pub group: Option<String>,
     pub value_type: Option<String>,
-    pub pointer_offsets: Option<Vec<u64>>,
+    pub pointer_offsets: Option<Vec<String>>,
     pub base_symbol: Option<String>,
     pub asm_text: Option<String>,
     pub locked: bool,
@@ -162,6 +166,9 @@ pub(crate) fn bookmark_static_address(
     modules: &[joybug_core::protocol_io::ModuleInfo],
     names: crate::session::helpers::ModuleNames,
 ) -> Option<u64> {
+    if bm.kind == "expression" {
+        return None;
+    }
     if let (Some(name), Some(offset)) = (&bm.module_name, bm.module_offset) {
         // Bookmarks store the module stem (no extension); match on that.
         modules
@@ -185,7 +192,7 @@ impl ResolvedBookmark {
         current_value: Option<String>,
     ) -> Self {
         let resolved_address = match addr {
-            Some(a) => format!("0x{:X}", a),
+            Some(a) => hex(a),
             None => match (&bm.module_name, bm.module_offset) {
                 (Some(n), Some(off)) => format!("{}+0x{:X}", n, off),
                 _ => bm.raw_address.clone().unwrap_or_default(),
@@ -194,14 +201,15 @@ impl ResolvedBookmark {
         ResolvedBookmark {
             id: bm.id.clone(),
             kind: bm.kind.clone(),
+            expression: bm.expression.clone(),
             module_name: bm.module_name.clone(),
-            module_offset: bm.module_offset,
+            module_offset: bm.module_offset.map(hex),
             raw_address: bm.raw_address.clone(),
             name: bm.name.clone(),
             comment: bm.comment.clone(),
             group: bm.group.clone(),
             value_type: bm.value_type.clone(),
-            pointer_offsets: bm.pointer_offsets.clone(),
+            pointer_offsets: bm.pointer_offsets.as_ref().map(|offsets| offsets.iter().copied().map(hex).collect()),
             base_symbol: bm.base_symbol.clone(),
             asm_text: bm.asm_text.clone(),
             locked: bm.locked,
@@ -359,6 +367,8 @@ pub struct DebugSessionUI {
     pub callstack_window_open: bool,
     pub breakpoints: Vec<BreakpointInfo>,
     pub patches: Vec<PatchInfo>,
+    #[serde(default)]
+    pub bookmark_revision: u64,
     pub bookmarks: Vec<ResolvedBookmark>,
 }
 
@@ -642,7 +652,8 @@ pub struct SessionStateUI {
     // Manually-loaded PDBs, re-applied per module on (re)start.
     pub symbol_overrides: Vec<SymbolOverrideInfo>,
 
-    // Bookmarks
+    // Orders definition commits and bookmark reads at capture, before IPC.
+    pub bookmark_revision: u64,
     pub bookmarks: Vec<BookmarkInfo>,
 
     /// Decoded record of the current `Exception` event (set in `on_event`,
@@ -767,6 +778,7 @@ impl SessionStateUI {
             patches: Vec::new(),
             patches_revision: 0,
             symbol_overrides: Vec::new(),
+            bookmark_revision: 0,
             bookmarks: Vec::new(),
             exception_detail: None,
             callstack_cache: CallStackCache::new(),
@@ -792,6 +804,7 @@ impl SessionStateUI {
         let patches = crate::patch_store::load_patches(&key);
         let symbol_overrides = crate::symbol_store::load_symbol_overrides(&key);
         self.bookmarks = crate::bookmark_store::load_bookmarks(&key);
+        self.bookmark_revision += 1;
         self.breakpoints = breakpoints;
         self.patches = patches;
         self.symbol_overrides = symbol_overrides;
@@ -830,6 +843,7 @@ impl SessionStateUI {
 
         // Keep bookmarks but drop stale server-side freeze handles (the freeze
         // threads die with the run's server connection).
+        self.bookmark_revision += 1;
         for bm in &mut self.bookmarks {
             bm.freeze_id = None;
         }
@@ -964,6 +978,7 @@ impl SessionStateUI {
             callstack_window_open: self.is_callstack_window_open,
             breakpoints: self.breakpoints.clone(),
             patches: self.patches.clone(),
+            bookmark_revision: self.bookmark_revision,
             bookmarks: self
                 .bookmarks
                 .iter()

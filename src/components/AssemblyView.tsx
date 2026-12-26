@@ -11,14 +11,15 @@ import { Switch } from "./ui/switch";
 import { Label } from "./ui/label";
 import { Cpu, ArrowLeft, ArrowRight, RefreshCw, ChevronRight, Circle, CircleDot, Wrench, Copy, Bookmark, FileCode, HardDrive, LocateFixed, Zap, Undo2, Ellipsis, Crosshair, Play } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
-import { pseudocodeNavigation, sourceNavigation, type DisassemblyGraphTarget, type NavigationChannel } from "@/lib/navigationStore";
+import { pseudocodeNavigation, sourceNavigation, type DisassemblyGraphTarget, type DisassemblyNavRequest, type NavigationChannel } from "@/lib/navigationStore";
 import { cn, DATA_ROW_HEIGHT, LINK_VALUE_CLASS, PC_ROW_HIGHLIGHT_CLASS, INSTRUCTION_SELECTION_CLASS } from "@/lib/utils";
 import { InstructionLocationMarker } from "./InstructionLocationMarker";
 import { useAssemblyView, buildAsmRows, Instruction, AsmDisassembleFn, type AsmRow, type AsmModuleRange } from "@/hooks/useAssemblyView";
 import { buildJumpLayout, type JumpRoute } from "@/lib/jumpLayout";
 import { JumpOverlay, JUMP_GUTTER_WIDTH } from "./JumpOverlay";
 import { NavHistoryStore } from "@/lib/navHistory";
-import { RegisterContext, SymbolResolver } from "@/lib/hexUtils";
+import type { ExpressionContext } from "@/lib/addressExpression";
+import { useAddressSubmission } from "@/hooks/useAddressSubmission";
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
 import { isBenignSessionError } from "@/lib/sessionHelpers";
 import { EmptyState, LoadingState, ProcessUnavailableState, STATE_ICON_CLASS } from "@/components/ui/empty-state";
@@ -72,8 +73,7 @@ interface AssemblyViewProps {
   canLoad?: boolean;
   pcAddress: bigint | null;
   stopAddress?: bigint | null;
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
   breakpointAddresses?: Set<string>;
   /** Enables the footer and executed-row highlighting from the current origin. */
   emulation?: QuickEmulationState;
@@ -116,13 +116,14 @@ interface AssemblyViewProps {
   translateGotoInput?: (address: bigint) => bigint;
   /** Unified back/forward history for this view's dock scope. */
   navHistory: NavHistoryStore;
-  navigation?: NavigationChannel<string>;
+  navigation: NavigationChannel<DisassemblyNavRequest>;
   historyRestore?: NavigationChannel<bigint>;
   /** VA of the top visible instruction; owned by the document. */
   scrollAnchor?: React.MutableRefObject<bigint | null>;
 }
 
-export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad, pcAddress, stopAddress, registers, resolveSymbol, breakpointAddresses, emulation, canNavigateToTraceAddress, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStates, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
+export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad, pcAddress, stopAddress, expressionContext, breakpointAddresses, emulation, canNavigateToTraceAddress, onToggleBreakpoint, onToggleSingleShotBreakpoint, onSetHardwareBreakpoint, onAssemblePatch, onRestoreImageBytes, onAddBookmark, symbolsRefreshKey, symbolStates, modules, onNavigateToSource, onNavigateToMemory, onShowInMemoryRegions, onShowXrefs, onEmulateFrom, disassemble, initialAddress, addressFormatter, translateGotoInput, navHistory, navigation, historyRestore, scrollAnchor }: AssemblyViewProps) {
+  const submission = useAddressSubmission(expressionContext.scope);
   const [addressInput, setAddressInput] = useState("");
   // Inline assembly input state
   const [assembleTarget, setAssembleTarget] = useState<{ address: string; defaultText: string } | null>(null);
@@ -178,8 +179,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
     canLoad,
     pcAddress,
     followAddress,
-    registers,
-    resolveSymbol,
+    expressionContext,
+    submission,
     symbolsRefreshKey,
     symbolStates,
     modules,
@@ -698,8 +699,8 @@ export function AssemblyView({ sessionId, pseudocodeScope, graphTarget, canLoad,
           value={addressInput}
           onChange={setAddressInput}
           onResolve={(addr) => goToAddressDirect(translateGotoInput ? translateGotoInput(addr) : addr)}
-          registers={registers}
-          resolveSymbol={resolveSymbol}
+          expressionContext={expressionContext}
+          submission={submission}
           sessionId={sessionId}
           className="flex-1 max-w-md"
           inputClassName="flex-1"

@@ -31,7 +31,7 @@ import { AsmDisassembleFn, Instruction } from "@/hooks/useAssemblyView";
 import type { DecompileFn, DecompileOutcome } from "@/hooks/usePseudocode";
 import { ModuleExtraInfo } from "@/hooks/useModuleInfo";
 import { PeScanFn, PeStringScanResult } from "@/hooks/usePeStringScan";
-import { SymbolResolver } from "@/lib/hexUtils";
+import type { ExpressionContext, SymbolResolver } from "@/lib/addressExpression";
 import { PeMapping, AddrMode, AddrTriple, buildMapping, fileOffsetForImageVa, formatOffset, formatVa, rvaToVa, tripleFromInput, tripleFromVa } from "@/lib/peAddress";
 import { appNavHistory } from "@/lib/navHistory";
 import { imageWorkspace, type ImageDocument, type PeFileSummary } from "@/lib/peWorkspace";
@@ -65,8 +65,8 @@ interface PeReaderContextValue {
   searchSymbols: (pattern: string, limit: number) => Promise<PeSymbol[]>;
   /** Bytes/disasm preview for visible symbol-search rows. */
   fetchSymbolPreviews: (items: PeSymbol[]) => Promise<(SymbolPreview | null)[]>;
-  /** Resolve a symbol name typed in a goto box to its VA. */
-  resolveSymbol: SymbolResolver;
+  /** The opened image supplies only its own symbols, never live memory or types. */
+  expressionContext: ExpressionContext;
   stringScan: PeScanFn;
   onGoToHex: (offset: number) => void;
   onGoToDisasm: (va: bigint) => void;
@@ -133,7 +133,7 @@ const PeStructuresTab: React.FC = () => {
 };
 
 const PeHexTab: React.FC = () => {
-  const { document, hexDataSource, mapping, mode, resolveSymbol } = usePeReader();
+  const { document, hexDataSource, mapping, mode, expressionContext } = usePeReader();
   if (!document || !hexDataSource || !mapping) return <NoFilePlaceholder />;
   return (
     <HexView
@@ -142,7 +142,7 @@ const PeHexTab: React.FC = () => {
       flushEdit={document.flushEdit}
       memoryViewId="pe-hex"
       dataSource={hexDataSource}
-      resolveSymbol={resolveSymbol}
+      expressionContext={expressionContext}
       addressFormatter={(abs) => formatOffset(mapping, abs, mode)}
       translateGotoInput={(addr) => BigInt(tripleFromInput(mapping, addr, mode).file)}
     />
@@ -150,7 +150,7 @@ const PeHexTab: React.FC = () => {
 };
 
 const PeDisasmTab: React.FC = () => {
-  const { document, disassemble, initialAddress, mapping, mode, symbolsRefreshKey, pseudocodeScope, resolveSymbol, onGoToHex, showXrefs } = usePeReader();
+  const { document, disassemble, initialAddress, mapping, mode, symbolsRefreshKey, pseudocodeScope, expressionContext, onGoToHex, showXrefs } = usePeReader();
   const [emuOrigin, setEmuOrigin] = useState(() => document?.emuOrigin ?? null);
   const path = document?.path;
   const runner = useMemo<EmulationRunner | undefined>(() => {
@@ -174,7 +174,7 @@ const PeDisasmTab: React.FC = () => {
       graphTarget={document.graphTarget}
       initialAddress={initialAddress}
       symbolsRefreshKey={symbolsRefreshKey}
-      resolveSymbol={resolveSymbol}
+      expressionContext={expressionContext}
       addressFormatter={(va) => formatVa(mapping, va, mode)}
       translateGotoInput={(addr) => tripleFromInput(mapping, addr, mode).va}
       canNavigateToTraceAddress={(va) => fileOffset(va) !== null}
@@ -443,9 +443,9 @@ export default function PeReader() {
 
   const onGoToDisasm = useCallback((va: bigint) => {
     if (!active || imageWorkspace.active !== active || !dockingRef.current) return;
-    appNavHistory.recordJumpToDisasm();
+    const departedAddress = appNavHistory.disasmDepartureAddress();
     dockingRef.current.showTab("pe-disassembly");
-    active.disasmNavigation.request(`0x${va.toString(16)}`);
+    active.disasmNavigation.request({ address: `0x${va.toString(16)}`, departedAddress });
   }, [active]);
 
   const fetchXrefs = useCallback<PeXrefsFetchFn>((va) => path
@@ -503,7 +503,7 @@ export default function PeReader() {
     setField,
     searchSymbols,
     fetchSymbolPreviews,
-    resolveSymbol,
+    expressionContext: { resolveSymbol, scope: active?.scope },
     stringScan,
     onGoToHex,
     onGoToDisasm,

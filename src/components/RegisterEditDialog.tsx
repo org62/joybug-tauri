@@ -11,11 +11,8 @@ import { HistoryInput } from "@/components/ui/history-input";
 import { pushInputHistory } from "@/lib/inputHistory";
 import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
-import {
-  RegisterContext,
-  SymbolResolver,
-  parseAddressExpression,
-} from "@/lib/hexUtils";
+import { parseAddressExpression, type ExpressionContext } from "@/lib/addressExpression";
+import { useAddressSubmission } from "@/hooks/useAddressSubmission";
 
 export interface SymbolResolveResult {
   address: bigint;
@@ -31,7 +28,7 @@ interface RegisterEditDialogProps {
   registerField: string;
   currentValue: string;
   onCommit: (field: string, hexValue: string) => void;
-  registers: RegisterContext;
+  expressionContext: ExpressionContext;
   resolveSymbolWithName: SymbolResolverWithName;
   /** Number of hex characters for the preview (16 for 64-bit, 8 for 32-bit). Defaults to 16. */
   hexWidth?: number;
@@ -44,7 +41,7 @@ export function RegisterEditDialog({
   registerField,
   currentValue,
   onCommit,
-  registers,
+  expressionContext,
   resolveSymbolWithName,
   hexWidth = 16,
 }: RegisterEditDialogProps) {
@@ -54,7 +51,8 @@ export function RegisterEditDialog({
   const [error, setError] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const submission = useAddressSubmission(expressionContext.scope, open);
+  const debounceRef = useRef<number | undefined>(undefined);
 
   // Reset state when dialog opens
   useEffect(() => {
@@ -67,9 +65,9 @@ export function RegisterEditDialog({
       setResolving(false);
     }
     return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
+      clearTimeout(debounceRef.current);
     };
-  }, [open, currentValue]);
+  }, [open, currentValue, hexWidth]);
 
   // Focus input when dialog opens
   useEffect(() => {
@@ -80,74 +78,51 @@ export function RegisterEditDialog({
     }
   }, [open]);
 
-  // Wrap the richer resolver into a standard SymbolResolver for parseAddressExpression,
-  // capturing the matched symbol display name as a side effect
-  const lastResolvedLabelRef = useRef<string | null>(null);
-
-  const resolveSymbol: SymbolResolver = useCallback(async (name: string) => {
-    const result = await resolveSymbolWithName(name);
-    if (result) {
-      lastResolvedLabelRef.current = result.displayName;
-      return result.address;
-    }
-    lastResolvedLabelRef.current = null;
-    return null;
-  }, [resolveSymbolWithName]);
-
   const resolve = useCallback(
     (expr: string) => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
+      const current = submission.begin();
+      clearTimeout(debounceRef.current);
+      setPreview(null);
+      setResolvedLabel(null);
+      setError(null);
 
+      const showValue = (hex: string, label: string | null) => {
+        const digits = hex.replace(/^0+(?=.)/, "");
+        if (digits.length > hexWidth) {
+          setError(`Value exceeds the ${hexWidth * 4}-bit register width`);
+          return;
+        }
+        setPreview(`0x${digits.padStart(hexWidth, "0").toUpperCase()}`);
+        setResolvedLabel(label);
+      };
       const trimmed = expr.trim();
-      if (!trimmed) {
-        setPreview(null);
-        setResolvedLabel(null);
-        setError(null);
-        setResolving(false);
-        return;
-      }
-
-      // If it looks like a plain hex value, resolve immediately
-      if (/^(0x)?[0-9a-fA-F]+$/.test(trimmed)) {
-        const hex = trimmed.replace(/^0x/i, "");
-        setPreview(`0x${hex.padStart(hexWidth, "0").toUpperCase()}`);
-        setResolvedLabel(null);
-        setError(null);
+      if (!trimmed || /^(0x)?[0-9a-f]+$/i.test(trimmed)) {
+        if (trimmed) showValue(trimmed.replace(/^0x/i, ""), null);
         setResolving(false);
         return;
       }
 
       setResolving(true);
-      debounceRef.current = setTimeout(async () => {
-        lastResolvedLabelRef.current = null;
-        try {
-          const result = await parseAddressExpression(
-            trimmed,
-            registers,
-            resolveSymbol
-          );
-          if (result.address !== null) {
-            const hex = result.address
-              .toString(16)
-              .padStart(hexWidth, "0")
-              .toUpperCase();
-            setPreview(`0x${hex}`);
-            setResolvedLabel(lastResolvedLabelRef.current);
-            setError(null);
-          } else {
-            setPreview(null);
-            setResolvedLabel(null);
-            setError(result.error ?? "Invalid expression");
-          }
-        } catch {
-          setPreview(null);
-          setResolvedLabel(null);
-          setError("Failed to resolve expression");
-        }
+      debounceRef.current = window.setTimeout(async () => {
+        if (!current()) return;
+        // The matched label belongs only to this preview, even if another
+        // symbol lookup completes while its memory read is still pending.
+        let label: string | null = null;
+        const result = await parseAddressExpression(trimmed, {
+          ...expressionContext,
+          resolveSymbol: async (name) => {
+            const match = await resolveSymbolWithName(name);
+            label = match?.displayName ?? null;
+            return match?.address ?? null;
+          },
+        });
+        if (!current()) return;
+        if (result.address !== null) showValue(result.address.toString(16), label);
+        else setError(result.error ?? "Invalid expression");
         setResolving(false);
       }, 300);
     },
-    [registers, resolveSymbol]
+    [submission, expressionContext, resolveSymbolWithName, hexWidth]
   );
 
   const handleInputChange = useCallback(
@@ -160,12 +135,12 @@ export function RegisterEditDialog({
   );
 
   const handleCommit = useCallback(() => {
-    if (!preview) return;
+    if (!preview || resolving) return;
     pushInputHistory("register-value", input);
     const hex = preview.replace(/^0x/i, "");
     onCommit(registerField, hex);
     onOpenChange(false);
-  }, [preview, input, registerField, onCommit, onOpenChange]);
+  }, [preview, resolving, input, registerField, onCommit, onOpenChange]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {

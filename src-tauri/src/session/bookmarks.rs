@@ -4,19 +4,11 @@ use tracing::{info, warn};
 
 use super::helpers::{module_containing, ModuleNames};
 use super::types::DebugSession;
+use crate::bookmark_store::{find, value_type_size, STORE};
+use crate::error::{Error, Result};
 use crate::state::{BookmarkInfo, ResolvedBookmark, SessionStateUI};
 
 // ----- value type helpers (U8..F64, matching the memory scanner) -----
-
-fn value_type_size(vt: &str) -> usize {
-    match vt {
-        "U8" => 1,
-        "U16" => 2,
-        "U32" | "F32" => 4,
-        "U64" | "F64" => 8,
-        _ => 4,
-    }
-}
 
 /// Format raw bytes as a display string for the given type (matches the scanner).
 fn format_value(vt: &str, bytes: &[u8]) -> String {
@@ -139,97 +131,149 @@ fn freeze_target(
     (addr, Vec::new())
 }
 
-// ----- persist + emit -----
+// ----- publication -----
 
-pub(crate) fn persist_bookmarks(session_state: &Arc<Mutex<SessionStateUI>>) {
-    let state = session_state.lock().unwrap();
-    crate::bookmark_store::save_bookmarks(&state.target_store_key(), &state.bookmarks);
+#[derive(serde::Serialize)]
+struct BookmarksUpdatedEvent {
+    session_id: String,
+    run_id: u64,
+    bookmark_revision: u64,
+    bookmarks: Vec<ResolvedBookmark>,
 }
 
-/// Resolve + read live values for all bookmarks and emit `bookmarks-updated`.
+impl BookmarksUpdatedEvent {
+    /// Order publications by when the definitions were captured, not when a
+    /// possibly slow chain walk or memory read finished.
+    fn capture(state: &mut SessionStateUI) -> Self {
+        state.bookmark_revision += 1;
+        Self {
+            session_id: state.id.clone(),
+            run_id: state.activity.id(),
+            bookmark_revision: state.bookmark_revision,
+            bookmarks: Vec::with_capacity(state.bookmarks.len()),
+        }
+    }
+
+    fn current(&self, state: &SessionStateUI) -> bool {
+        self.run_id == state.activity.id() && self.bookmark_revision == state.bookmark_revision
+    }
+
+    fn emit(&self, handle: &AppHandle) {
+        if let Err(e) = handle.emit("bookmarks-updated", self) {
+            warn!("Failed to emit bookmarks-updated event: {e}");
+        }
+    }
+}
+
+/// Resolve + read legacy bookmarks. Expression definitions never trigger a
+/// memory read here: their typed projection belongs to the mounted inspector.
 pub(crate) fn emit_bookmarks_event(
     session: &mut DebugSession,
     pid: u32,
     app_handle_clone: &Option<AppHandle>,
 ) {
     let Some(handle) = app_handle_clone.as_ref() else { return };
-
-    let (session_id, bookmarks, modules, names) = {
-        let s = session.state.lock().unwrap();
-        (s.id.clone(), s.bookmarks.clone(), s.modules.clone(), s.module_names())
+    let (mut payload, bookmarks, modules, names) = {
+        let mut s = session.state.lock().unwrap();
+        if s.current_event.as_ref().map(|event| event.pid()).or(s.open_pid) != Some(pid) {
+            return;
+        }
+        let mut payload = BookmarksUpdatedEvent::capture(&mut s);
+        if s.bookmarks.iter().all(|b| b.kind == "expression") {
+            payload.bookmarks.extend(s.bookmarks.iter().map(|b| b.to_resolved_static(&s)));
+            drop(s);
+            payload.emit(handle);
+            return;
+        }
+        (payload, s.bookmarks.clone(), s.modules.clone(), s.module_names())
     };
-
-    let mut resolved = Vec::with_capacity(bookmarks.len());
     for bm in &bookmarks {
         let addr = resolve_address(session, pid, &modules, bm, names);
         let current_value = match (addr, &bm.value_type) {
-            (Some(a), Some(vt)) if bm.kind != "code" => session
-                .read_memory(pid, a, value_type_size(vt))
-                .ok()
+            (Some(a), Some(vt)) if bm.kind != "code" => value_type_size(vt)
+                .and_then(|size| session.read_memory(pid, a, size).ok())
                 .map(|b| format_value(vt, &b)),
             _ => None,
         };
-        resolved.push(ResolvedBookmark::build(bm, addr, current_value));
+        payload.bookmarks.push(ResolvedBookmark::build(bm, addr, current_value));
     }
-
-    emit_bookmarks_payload(handle, session_id, resolved);
-}
-
-#[derive(serde::Serialize)]
-struct BookmarksUpdatedEvent {
-    session_id: String,
-    bookmarks: Vec<ResolvedBookmark>,
-}
-
-fn emit_bookmarks_payload(handle: &AppHandle, session_id: String, bookmarks: Vec<ResolvedBookmark>) {
-    let payload = BookmarksUpdatedEvent { session_id, bookmarks };
-    if let Err(e) = handle.emit("bookmarks-updated", &payload) {
-        warn!("Failed to emit bookmarks-updated event: {}", e);
+    if payload.current(&session.state.lock().unwrap()) {
+        payload.emit(handle);
     }
 }
 
-/// Emit `bookmarks-updated` from session state alone: no memory reads, so every
-/// entry carries `current_value: None` and resolves statically (module+offset only).
-/// Used on process exit and for state-only edits while the session is Stopped.
+/// Also used immediately after a definition-only commit, before refreshing
+/// legacy values. No process or server connection is needed.
 pub(crate) fn emit_bookmarks_event_from_state(
     session_state: &Arc<Mutex<SessionStateUI>>,
     handle: &AppHandle,
 ) {
-    let (session_id, resolved) = {
-        let s = session_state.lock().unwrap();
-        let resolved = s.bookmarks.iter().map(|bm| bm.to_resolved_static(&s)).collect();
-        (s.id.clone(), resolved)
+    let payload = {
+        let mut s = session_state.lock().unwrap();
+        let mut payload = BookmarksUpdatedEvent::capture(&mut s);
+        payload.bookmarks.extend(s.bookmarks.iter().map(|b| b.to_resolved_static(&s)));
+        payload
     };
-    emit_bookmarks_payload(handle, session_id, resolved);
+    payload.emit(handle);
 }
 
-// ----- state-only edits (session Stopped: no process, no live freezes) -----
+// ----- definition mutations shared by paused, running and stopped sessions -----
 
-/// The shared tail of every state-only edit: mutate under the lock, then emit
-/// and persist -- in that order, once, so the offline paths can't drift apart.
-fn edit_and_publish(
-    session_state: &Arc<Mutex<SessionStateUI>>,
+/// Queued commands have no reply channel; surface persistence failures rather
+/// than reporting a change to the UI that will disappear on reload.
+fn committed<T>(result: Result<T>, handle: Option<&AppHandle>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            warn!("Bookmark edit failed: {error}");
+            if let Some(handle) = handle {
+                crate::ui_logger::toast_error(handle, &error.to_string());
+            }
+            None
+        }
+    }
+}
+
+fn edit_and_publish<T>(
+    state: &Arc<Mutex<SessionStateUI>>,
     handle: &AppHandle,
-    edit: impl FnOnce(&mut SessionStateUI),
+    edit: impl FnOnce(&mut SessionStateUI) -> Result<T>,
 ) {
-    edit(&mut session_state.lock().unwrap());
-    emit_bookmarks_event_from_state(session_state, handle);
-    persist_bookmarks(session_state);
+    let result = edit(&mut state.lock().unwrap());
+    if committed(result, Some(handle)).is_some() {
+        emit_bookmarks_event_from_state(state, handle);
+    }
 }
 
-/// Drop bookmarks by id without touching a debuggee. Only valid while the session
-/// is Stopped (freeze handles were already dropped by `clear_runtime_caches`).
+fn update_metadata(
+    state: &mut SessionStateUI,
+    id: &str,
+    name: Option<String>,
+    comment: Option<String>,
+    group: Option<String>,
+    value_type: Option<String>,
+) -> Result<()> {
+    if value_type.is_some() && find(&state.bookmarks, id)?.kind == "expression" {
+        return Err(Error::InvalidParameter("Expression bookmarks have no scalar override".into()));
+    }
+    STORE.edit(state, id, |b| {
+        b.name.clone_from(&name);
+        b.comment.clone_from(&comment);
+        b.group.clone_from(&group);
+        if value_type.is_some() {
+            b.value_type.clone_from(&value_type);
+        }
+    })
+}
+
 pub(crate) fn remove_bookmarks_offline(
     session_state: &Arc<Mutex<SessionStateUI>>,
     handle: &AppHandle,
     ids: &[String],
 ) {
-    edit_and_publish(session_state, handle, |state| {
-        state.bookmarks.retain(|b| !ids.contains(&b.id));
-    });
+    edit_and_publish(session_state, handle, |s| STORE.remove(s, ids));
 }
 
-/// Rename / comment / regroup / retype a bookmark. Only valid while Stopped.
 pub(crate) fn update_bookmark_offline(
     session_state: &Arc<Mutex<SessionStateUI>>,
     handle: &AppHandle,
@@ -239,31 +283,15 @@ pub(crate) fn update_bookmark_offline(
     group: Option<String>,
     value_type: Option<String>,
 ) {
-    edit_and_publish(session_state, handle, |state| {
-        if let Some(bm) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-            bm.name = name;
-            bm.comment = comment;
-            bm.group = group;
-            if value_type.is_some() {
-                bm.value_type = value_type;
-            }
-        }
-    });
+    edit_and_publish(session_state, handle, |s| update_metadata(s, id, name, comment, group, value_type));
 }
 
-/// Unlock a bookmark while Stopped (there is no live freeze to tear down; the
-/// persisted `locked` flag is what a future run would re-freeze from).
 pub(crate) fn unlock_bookmark_offline(
     session_state: &Arc<Mutex<SessionStateUI>>,
     handle: &AppHandle,
     id: &str,
 ) {
-    edit_and_publish(session_state, handle, |state| {
-        if let Some(b) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-            b.locked = false;
-            b.freeze_id = None;
-        }
-    });
+    edit_and_publish(session_state, handle, |s| STORE.unlock(s, id));
 }
 
 // ----- command processing -----
@@ -304,33 +332,14 @@ pub(crate) fn process_add_bookmark(
         pointer_offsets,
         base_symbol,
         asm_text,
-        locked: false,
-        locked_value: None,
-        freeze_id: None,
+        ..Default::default()
     };
 
-    {
-        let mut state = session.state.lock().unwrap();
-        state.bookmarks.push(bookmark);
+    let result = STORE.add(&mut session.state.lock().unwrap(), bookmark);
+    if committed(result, app_handle_clone.as_ref()).is_some() {
+        info!("Added bookmark at 0x{:X}", address);
+        emit_bookmarks_event(session, pid, app_handle_clone);
     }
-    info!("Added bookmark at 0x{:X}", address);
-    emit_bookmarks_event(session, pid, app_handle_clone);
-    persist_bookmarks(&session.state);
-}
-
-pub(crate) fn process_remove_bookmark(
-    session: &mut DebugSession,
-    app_handle_clone: &Option<AppHandle>,
-    pid: u32,
-    id: &str,
-) {
-    unfreeze_if_locked(session, id);
-    {
-        let mut state = session.state.lock().unwrap();
-        state.bookmarks.retain(|b| b.id != id);
-    }
-    emit_bookmarks_event(session, pid, app_handle_clone);
-    persist_bookmarks(&session.state);
 }
 
 pub(crate) fn process_remove_bookmarks(
@@ -339,15 +348,12 @@ pub(crate) fn process_remove_bookmarks(
     pid: u32,
     ids: &[String],
 ) {
-    for id in ids {
-        unfreeze_if_locked(session, id);
-    }
-    {
-        let mut state = session.state.lock().unwrap();
-        state.bookmarks.retain(|b| !ids.contains(&b.id));
+    let result = STORE.remove(&mut session.state.lock().unwrap(), ids);
+    let Some(freezes) = committed(result, app_handle_clone.as_ref()) else { return };
+    for fid in freezes {
+        let _ = session.unfreeze_value(fid);
     }
     emit_bookmarks_event(session, pid, app_handle_clone);
-    persist_bookmarks(&session.state);
 }
 
 pub(crate) fn process_update_bookmark(
@@ -360,19 +366,10 @@ pub(crate) fn process_update_bookmark(
     group: Option<String>,
     value_type: Option<String>,
 ) {
-    {
-        let mut state = session.state.lock().unwrap();
-        if let Some(bm) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-            bm.name = name;
-            bm.comment = comment;
-            bm.group = group;
-            if value_type.is_some() {
-                bm.value_type = value_type;
-            }
-        }
+    let result = update_metadata(&mut session.state.lock().unwrap(), id, name, comment, group, value_type);
+    if committed(result, app_handle_clone.as_ref()).is_some() {
+        emit_bookmarks_event(session, pid, app_handle_clone);
     }
-    emit_bookmarks_event(session, pid, app_handle_clone);
-    persist_bookmarks(&session.state);
 }
 
 /// Write a new value to the bookmark's cell once (and update the freeze if locked).
@@ -388,6 +385,7 @@ pub(crate) fn process_set_bookmark_value(
         (s.bookmarks.iter().find(|b| b.id == id).cloned(), s.modules.clone(), s.module_names())
     };
     let Some(bm) = bm else { return };
+    if bm.kind == "expression" { return; }
     let Some(vt) = bm.value_type.clone() else { return };
     let Some(bytes) = encode_value(&vt, value) else {
         warn!("Could not parse bookmark value '{}' as {}", value, vt);
@@ -400,15 +398,13 @@ pub(crate) fn process_set_bookmark_value(
         // If locked, keep the frozen value in sync.
         let freeze_id = session.state.lock().unwrap().bookmarks.iter().find(|b| b.id == id).and_then(|b| b.freeze_id);
         if let Some(fid) = freeze_id {
-            let _ = session.update_freeze_value(fid, bytes);
-            let mut state = session.state.lock().unwrap();
-            if let Some(b) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-                b.locked_value = Some(value.to_string());
+            let result = STORE.edit(&mut session.state.lock().unwrap(), id, |b| b.locked_value = Some(value.into()));
+            if committed(result, app_handle_clone.as_ref()).is_some() {
+                let _ = session.update_freeze_value(fid, bytes);
             }
         }
     }
     emit_bookmarks_event(session, pid, app_handle_clone);
-    persist_bookmarks(&session.state);
 }
 
 /// Lock (server-side freeze) or unlock a bookmark's value.
@@ -425,11 +421,15 @@ pub(crate) fn process_toggle_bookmark_lock(
     };
     let Some(bm) = bm else { return };
 
+    if bm.kind == "expression" { return; }
     if locked {
+        if bm.freeze_id.is_some() { return; }
         let Some(vt) = bm.value_type.clone() else { return };
+        let Some(size) = value_type_size(&vt) else { return };
         if let Some(addr) = resolve_address(session, pid, &modules, &bm, names) {
             // Freeze the value currently at the cell.
-            if let Ok(bytes) = session.read_memory(pid, addr, value_type_size(&vt)) {
+            if let Ok(bytes) = session.read_memory(pid, addr, size) {
+                if bytes.len() != size { return; }
                 // For pointer bookmarks, freeze the chain (static base + offsets) so
                 // the server re-resolves the target each tick and the lock keeps
                 // following the value when the chain repoints (e.g. a level reload).
@@ -438,11 +438,10 @@ pub(crate) fn process_toggle_bookmark_lock(
                 match session.freeze_value(pid, freeze_base, bytes.clone(), None, freeze_offsets) {
                     Ok(fid) => {
                         let plain = value_to_plain(&vt, &bytes);
-                        let mut state = session.state.lock().unwrap();
-                        if let Some(b) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-                            b.locked = true;
-                            b.freeze_id = Some(fid);
-                            b.locked_value = Some(plain);
+                        let result = STORE.attach_freeze(&mut session.state.lock().unwrap(), &bm, fid, Some(plain));
+                        if committed(result, app_handle_clone.as_ref()).is_none() {
+                            let _ = session.unfreeze_value(fid);
+                            return;
                         }
                         info!("Locked bookmark {} (freeze id {}) at 0x{:X}", id, fid, addr);
                     }
@@ -451,15 +450,13 @@ pub(crate) fn process_toggle_bookmark_lock(
             }
         }
     } else {
-        unfreeze_if_locked(session, id);
-        let mut state = session.state.lock().unwrap();
-        if let Some(b) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-            b.locked = false;
+        let result = STORE.unlock(&mut session.state.lock().unwrap(), id);
+        if let Some(Some(fid)) = committed(result, app_handle_clone.as_ref()) {
+            let _ = session.unfreeze_value(fid);
         }
     }
 
     emit_bookmarks_event(session, pid, app_handle_clone);
-    persist_bookmarks(&session.state);
 }
 
 /// Re-read live values and emit (called on each pause/step from the frontend).
@@ -469,26 +466,6 @@ pub(crate) fn process_refresh_bookmarks(
     pid: u32,
 ) {
     emit_bookmarks_event(session, pid, app_handle_clone);
-}
-
-/// Stop the server-side freeze for a bookmark (if any). Leaves `locked`/state to
-/// the caller; only clears the runtime handle.
-fn unfreeze_if_locked(session: &mut DebugSession, id: &str) {
-    let freeze_id = session
-        .state
-        .lock()
-        .unwrap()
-        .bookmarks
-        .iter()
-        .find(|b| b.id == id)
-        .and_then(|b| b.freeze_id);
-    if let Some(fid) = freeze_id {
-        let _ = session.unfreeze_value(fid);
-        let mut state = session.state.lock().unwrap();
-        if let Some(b) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-            b.freeze_id = None;
-        }
-    }
 }
 
 /// On module load, re-establish server-side freezes for locked bookmarks rooted in
@@ -501,16 +478,17 @@ pub(crate) fn reapply_bookmarks_for_module(
 ) {
     let names = session.state.lock().unwrap().module_names();
     let want = names.stem(module_name);
-    let to_refreeze: Vec<(String, String)> = {
+    let to_refreeze: Vec<BookmarkInfo> = {
         let s = session.state.lock().unwrap();
         s.bookmarks
             .iter()
             .filter(|b| {
-                b.locked
+                b.kind != "expression"
+                    && b.locked
                     && b.freeze_id.is_none()
                     && b.module_name.as_deref().is_some_and(|name| names.equal(name, want))
             })
-            .filter_map(|b| b.locked_value.clone().map(|v| (b.id.clone(), v)))
+            .cloned()
             .collect()
     };
 
@@ -519,11 +497,9 @@ pub(crate) fn reapply_bookmarks_for_module(
     }
 
     let modules = session.state.lock().unwrap().modules.clone();
-    for (id, plain) in to_refreeze {
-        let bm = session.state.lock().unwrap().bookmarks.iter().find(|b| b.id == id).cloned();
-        let Some(bm) = bm else { continue };
-        let Some(vt) = bm.value_type.clone() else { continue };
-        let Some(bytes) = encode_value(&vt, &plain) else { continue };
+    for bm in to_refreeze {
+        let (Some(vt), Some(plain)) = (&bm.value_type, &bm.locked_value) else { continue };
+        let Some(bytes) = encode_value(vt, plain) else { continue };
         // Re-establish the freeze as soon as the static base is known (the module
         // just loaded). For pointer bookmarks the server follows the chain each
         // tick and tolerates it being temporarily unresolvable — which it almost
@@ -533,11 +509,12 @@ pub(crate) fn reapply_bookmarks_for_module(
         let Some(base) = static_base(&bm, &modules, names) else { continue };
         let (freeze_base, freeze_offsets) = freeze_target(&modules, &bm, base, names);
         if let Ok(fid) = session.freeze_value(pid, freeze_base, bytes, None, freeze_offsets) {
-            let mut state = session.state.lock().unwrap();
-            if let Some(b) = state.bookmarks.iter_mut().find(|b| b.id == id) {
-                b.freeze_id = Some(fid);
+            let result = STORE.attach_freeze(&mut session.state.lock().unwrap(), &bm, fid, None);
+            if result.is_ok() {
+                info!("Re-froze locked bookmark {} (freeze id {}) at base 0x{:X}", bm.id, fid, freeze_base);
+            } else {
+                let _ = session.unfreeze_value(fid);
             }
-            info!("Re-froze locked bookmark {} (freeze id {}) at base 0x{:X}", id, fid, freeze_base);
         }
     }
 }

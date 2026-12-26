@@ -55,7 +55,7 @@ function convertBreakpoints(raw: RawBreakpoint[]): Breakpoint[] {
   }));
 }
 
-export function useBreakpoints(sessionId?: string, canUseMemoryOps?: boolean, sessionBreakpoints?: RawBreakpoint[]) {
+export function useBreakpoints(sessionId: string | undefined, runId: number | undefined, canUseMemoryOps: boolean, sessionBreakpoints?: RawBreakpoint[]) {
   const [breakpoints, setBreakpoints] = useState<Breakpoint[]>([]);
 
   // Keep a ref to sessionBreakpoints so the re-seed effect can read the
@@ -92,27 +92,27 @@ export function useBreakpoints(sessionId?: string, canUseMemoryOps?: boolean, se
   }, [sessionId]);
 
   const toggleBreakpoint = useCallback(async (address: string, singleShot = false) => {
-    if (!sessionId) return;
+    if (!sessionId || runId === undefined) return;
     try {
-      await invokeToggleBreakpoint(sessionId, address, singleShot);
+      await invokeToggleBreakpoint(sessionId, address, singleShot, runId);
     } catch (e) {
       reportSessionError('toggle breakpoint', e, sessionId);
     }
-  }, [sessionId]);
+  }, [sessionId, runId]);
 
   /// Set a software breakpoint at each address in one call, all tagged with
   /// `group`. Addresses that already have a breakpoint are skipped backend-side.
   /// Resolves `false` when the backend rejected the batch (already reported).
   const addBreakpoints = useCallback(async (addresses: string[], group?: string, singleShot?: boolean): Promise<boolean> => {
-    if (!sessionId || addresses.length === 0) return false;
+    if (!sessionId || runId === undefined || addresses.length === 0) return false;
     try {
-      await invokeSetBreakpoints(sessionId, addresses, group, singleShot);
+      await invokeSetBreakpoints(sessionId, runId, addresses, group, singleShot);
       return true;
     } catch (e) {
       reportSessionError('set breakpoints', e, sessionId);
       return false;
     }
-  }, [sessionId]);
+  }, [sessionId, runId]);
 
   // Let the dialog show validation or command errors inline without losing input.
   const addModuleBreakpoint = useCallback(async (moduleName: string, target: ModuleBreakpointTarget) => {

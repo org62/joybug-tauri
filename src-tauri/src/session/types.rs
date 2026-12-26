@@ -73,8 +73,6 @@ pub enum UICommand {
     /// Restore original on-disk image bytes for the modified run containing
     /// `address` (used when the diff wasn't created by a tracked UI patch).
     RestoreImageBytes { address: u64 },
-    /// Diff every loaded module's executable sections against its on-disk
-    /// image and emit the modified runs (the Image Patches window).
     AddBookmark {
         kind: String,
         address: u64,
@@ -85,7 +83,6 @@ pub enum UICommand {
         base_symbol: Option<String>,
         asm_text: Option<String>,
     },
-    RemoveBookmark { id: String },
     RemoveBookmarks { ids: Vec<String> },
     UpdateBookmark {
         id: String,

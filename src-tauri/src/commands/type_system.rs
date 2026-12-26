@@ -5,13 +5,14 @@
 //! non-invasively Open. Custom types are app-global definitions persisted to disk and
 //! resolved into the same `TypeLayoutData` shape so both render through one UI path.
 
-use crate::commands::types::{TypeLayoutData, TypeRefData, TypeSummaryData};
+use crate::commands::types::{TypeClassData, TypeLayoutData, TypeRefData, TypeSummaryData};
 use crate::custom_types::{
     self, CustomTypeDef, HeaderImportOutcome, Layouts, ResolvedNamed, STORE,
 };
 use crate::error::{Error, Result};
 use crate::state::SessionStatesMap;
 use joybug_core::protocol::NtBlockKind;
+use joybug_core::protocol_io::UdtKind;
 use tauri::{Manager, State};
 use tracing::warn;
 
@@ -87,6 +88,7 @@ pub fn list_session_types(
 #[tauri::command]
 pub fn get_session_type(
     session_id: String,
+    run_id: Option<u64>,
     name: String,
     module_base: Option<String>,
     session_states: State<'_, SessionStatesMap>,
@@ -95,16 +97,15 @@ pub fn get_session_type(
     // User-defined types shadow PDB types of the same name.
     let customs = inspect_customs();
     if let Some(def) = customs.iter().find(|c| c.name == name) {
-        return resolve_custom_def(def, &customs, &session_id, &session_states, &oob_pool)
+        return resolve_custom_def(def, &customs, &session_id, &session_states, &oob_pool, run_id)
             .map(Some);
     }
 
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
     let base = module_base
         .as_deref()
         .map(|s| super::parse_hex_u64(s, "module base"))
         .transpose()?;
-    let result = super::with_oob_client(&session_arc, &session_id, &oob_pool, move |oob, pid| {
+    let result = super::with_live_query(&session_id, &session_states, &oob_pool, run_id, |oob, pid| {
         oob.get_type(pid, base, &name)
     });
     match super::flatten_oob(result) {
@@ -156,14 +157,14 @@ pub async fn get_session_nt_block_overlay(
 #[tauri::command]
 pub fn get_session_type_by_index(
     session_id: String,
+    run_id: Option<u64>,
     module_base: String,
     index: u32,
     session_states: State<'_, SessionStatesMap>,
     oob_pool: State<'_, super::OobPool>,
 ) -> Result<Option<TypeLayoutData>> {
     let base = super::parse_hex_u64(&module_base, "module base")?;
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    let result = super::with_oob_client(&session_arc, &session_id, &oob_pool, move |oob, pid| {
+    let result = super::with_live_query(&session_id, &session_states, &oob_pool, run_id, |oob, pid| {
         oob.get_type_by_index(pid, base, index)
     });
     match super::flatten_oob(result) {
@@ -226,7 +227,7 @@ pub fn resolve_custom_type(
         .iter()
         .find(|t| t.id == id)
         .ok_or_else(|| Error::InvalidParameter(format!("No custom type with id {}", id)))?;
-    resolve_custom_def(def, &customs, &session_id, &session_states, &oob_pool)
+    resolve_custom_def(def, &customs, &session_id, &session_states, &oob_pool, None)
 }
 
 // -------------------------------------------------------------------------
@@ -239,28 +240,30 @@ fn resolve_custom_def(
     session_id: &str,
     session_states: &SessionStatesMap,
     oob_pool: &super::OobPool,
+    run_id: Option<u64>,
 ) -> Result<TypeLayoutData> {
-    if let Ok(session) = super::get_session_arc(session_id, session_states) {
-        if let Ok(result) = super::with_oob_client(&session, session_id, oob_pool, |client, pid| {
-            Layouts::new(customs, false, &mut |name| {
-                let layout = client.get_type(pid, None, name).ok()??;
-                Some(ResolvedNamed {
-                    type_ref: TypeRefData {
-                        name: layout.name,
-                        size: layout.size,
-                        class: crate::commands::types::TypeClassData::Udt {
-                            index: layout.index,
-                        },
+    let result = super::with_live_query(session_id, session_states, oob_pool, run_id, |client, pid| {
+        Layouts::new(customs, false, &mut |name| {
+            let layout = client.get_type(pid, None, name).ok()??;
+            let index = layout.index;
+            Some(ResolvedNamed {
+                type_ref: TypeRefData {
+                    name: layout.name,
+                    size: layout.size,
+                    class: match layout.kind {
+                        UdtKind::Enum => TypeClassData::Enum { index },
+                        UdtKind::Struct | UdtKind::Class | UdtKind::Union => TypeClassData::Udt { index },
                     },
-                    module_base: Some(format!("0x{:X}", layout.module_base)),
-                })
+                },
+                module_base: Some(format!("0x{:X}", layout.module_base)),
             })
-            .layout(def)
-        }) {
-            return result.map_err(Error::InvalidParameter);
-        }
-    }
-    Layouts::new(customs, false, &mut |_| None)
+        })
         .layout(def)
-        .map_err(Error::InvalidParameter)
+    });
+    match result {
+        Ok(layout) => layout,
+        Err(e) if run_id.is_some() => return Err(e),
+        Err(_) => Layouts::new(customs, false, &mut |_| None).layout(def),
+    }
+    .map_err(Error::InvalidParameter)
 }

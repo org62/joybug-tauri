@@ -1,23 +1,15 @@
-import { useMemo } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
 import { AssemblyView } from '@/components/AssemblyView';
-import { contextToRegisters, isPausedSession } from '@/lib/sessionHelpers';
+import { isPausedSession } from '@/lib/sessionHelpers';
 import { appNavHistory } from '@/lib/navHistory';
 import { useQuickEmulation } from '@/hooks/useQuickEmulation';
-import { useSymbolResolver } from '@/hooks/useSymbolResolver';
+import { useLiveExpressionContext } from '@/hooks/useLiveExpressionContext';
 import { useBreakpointAddresses } from '@/hooks/useBreakpointAddresses';
 
 export const ContextAssemblyView = () => {
   const sessionData = useSessionContext();
-  const currentEvent = sessionData?.session?.current_event;
-
+  const expressionContext = useLiveExpressionContext();
   const pcAddress = sessionData.pauseLocation?.pc ?? null;
-
-  const registers = useMemo(() => {
-    return contextToRegisters(currentEvent?.context);
-  }, [currentEvent?.context]);
-
-  const resolveSymbol = useSymbolResolver();
 
   const session = sessionData.session;
   const sessionId = sessionData?.session?.id;
@@ -49,8 +41,8 @@ export const ContextAssemblyView = () => {
       canLoad={sessionData.graphScope !== null}
       pcAddress={pcAddress}
       stopAddress={sessionData.pauseLocation?.stop}
-      registers={registers}
-      resolveSymbol={resolveSymbol}
+      expressionContext={expressionContext}
+      navigation={sessionData.addressNavigation.disassembly}
       breakpointAddresses={breakpointAddresses}
       emulation={managed ? undefined : emulation}
       onToggleBreakpoint={managed ? undefined : toggleBreakpoint}

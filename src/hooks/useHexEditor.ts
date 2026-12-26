@@ -6,6 +6,8 @@ import { formatTauriError, isProcessAvailable, isTargetLive } from '@/lib/sessio
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
 import { useNavigationChannel } from './useNavigationChannel';
 import type { MemoryNavRequest, NavigationChannel } from '@/lib/navigationStore';
+import type { ExpressionContext } from '@/lib/addressExpression';
+import type { AddressSubmission } from '@/lib/addressSubmission';
 import {
   ViewMode,
   VIEW_MODE_CONFIGS,
@@ -14,9 +16,6 @@ import {
   BYTES_PER_ROW,
   DEFAULT_CHUNK_SIZE,
   parseAddress,
-  parseAddressExpression,
-  RegisterContext,
-  SymbolResolver,
   getNormalizedSelection,
   getSelectedBytes,
   formatBytesAsText,
@@ -206,8 +205,8 @@ export interface UseHexEditorOptions {
   sessionId: string | undefined;
   memoryViewId?: string;
   sessionStatus?: string;
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
+  submission: AddressSubmission;
   initialAddress?: bigint;
   scrollAnchor?: bigint | null;
   initialViewMode?: ViewMode;
@@ -219,13 +218,11 @@ export interface UseHexEditorOptions {
    *  `followKey` changes — e.g. RSP on each pause for a stack view. */
   followAddress?: bigint;
   followKey?: string;
-  /** Target pointer width in bytes (4 for a WOW64 process); sizes `pointer`
-   *  mode units and the dereference stride. Default 8. */
-  pointerSize?: number;
 }
 
 export function useHexEditor(options: UseHexEditorOptions): HexEditorState & HexEditorActions {
-  const { sessionId, memoryViewId = 'memory', sessionStatus, registers = {}, resolveSymbol, initialAddress, scrollAnchor, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey, pointerSize = 8 } = options;
+  const { sessionId, memoryViewId = 'memory', sessionStatus, expressionContext, submission, initialAddress, scrollAnchor, initialViewMode, dataSource, symbolsRefreshKey, followAddress, followKey } = options;
+  const { pointerSize = 8 } = expressionContext;
   const draft = dataSource?.draft;
   const writable = !options.readOnly && (!dataSource || !!draft);
 
@@ -606,30 +603,25 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
   // view scrolls to its row (viewTargetOffset). With `selectLength`, the range
   // starting at the target is selected (e.g. a PE header field's bytes).
   const goToAddress = useCallback(async (address: string | bigint, selectLength?: number) => {
-    let targetAddress: bigint;
+    const navigate = (targetAddress: bigint) => {
+      if (dataSource && !mounted.current) return;
+      const cursorOffset = revealOffset(targetAddress);
+      if (selectLength && selectLength > 0) {
+        setSelection(cursorOffset, cursorOffset + selectLength - 1);
+      } else if (cursorOffset > 0) {
+        setSelection(cursorOffset, cursorOffset);
+      } else {
+        clearSelection();
+      }
+      setEditingOffset(null);
+    };
 
     if (typeof address === 'string') {
-      const result = await parseAddressExpression(address, registers, resolveSymbol);
-      if (result.address === null) {
-        toastError(result.error || 'Invalid address expression', sessionId);
-        return;
-      }
-      targetAddress = result.address;
-    } else {
-      targetAddress = address;
+      return submission.submit(address, expressionContext, navigate, (message) => toastError(message, sessionId));
     }
-
-    if (dataSource && !mounted.current) return;
-    const cursorOffset = revealOffset(targetAddress);
-    if (selectLength && selectLength > 0) {
-      setSelection(cursorOffset, cursorOffset + selectLength - 1);
-    } else if (cursorOffset > 0) {
-      setSelection(cursorOffset, cursorOffset);
-    } else {
-      clearSelection();
-    }
-    setEditingOffset(null);
-  }, [dataSource, revealOffset, registers, resolveSymbol, sessionId, setSelection, clearSelection]);
+    submission.invalidate();
+    navigate(address);
+  }, [dataSource, revealOffset, submission, expressionContext, sessionId, setSelection, clearSelection]);
 
   // Set view mode
   const setViewMode = useCallback((mode: ViewMode) => {
@@ -1122,7 +1114,11 @@ export function useHexEditor(options: UseHexEditorOptions): HexEditorState & Hex
   // this tab can receive the read reply. Embedded stack views never claim it.
   useNavigationChannel(options.navigation, ({ address, selectLength }) => {
     options.flushFileEdit();
-    void goToAddress(parseAddress(address) ?? address, selectLength);
+    // Canonical numeric jumps are synchronous; leave oversized literals to
+    // the expression parser for its target-width diagnostic.
+    const digits = address.length - (/^0x/i.test(address) ? 2 : 0);
+    const literal = digits <= pointerSize * 2 ? parseAddress(address) : null;
+    void goToAddress(literal ?? address, selectLength);
   }, undefined, options.navScope !== 'private' && listenersReady);
 
   // Load memory on mount: persisted address > initialAddress

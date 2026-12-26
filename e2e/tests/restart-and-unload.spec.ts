@@ -1,5 +1,5 @@
 import { test, expect } from "../helpers/test-fixtures";
-import { createAndStartSession, cleanupSession, invoke } from "../helpers/session-helpers";
+import { createAndStartSession, cleanupSession, invoke, pcRegister, sessionRun } from "../helpers/session-helpers";
 import {
   waitForPaused,
   waitForStatus,
@@ -34,6 +34,7 @@ test.describe("Restart & symbol unload", () => {
       };
 
       const beforePid = await getPid();
+      const oldRun = await sessionRun(page, sessionId);
 
       await invoke(page, "restart_debug_session", { sessionId });
 
@@ -45,6 +46,33 @@ test.describe("Restart & symbol unload", () => {
       const afterPid = await getPid();
       expect(afterPid).toBeTruthy();
       expect(afterPid).not.toBe(beforePid);
+
+      // A typed input can finish resolving after the restart but before the
+      // webview learns of it. Neither the paused queue nor OOB may accept it.
+      const registerName = await pcRegister(page, sessionId);
+      const staleResults = await page.evaluate(async ({ oldRun, registerName }) => {
+        // Return Tauri's structured rejection before WebDriver stringifies it.
+        type TauriWindow = typeof window & { __TAURI_INTERNALS__: { invoke(command: string, args: unknown): Promise<unknown> } };
+        const { invoke } = (window as TauriWindow).__TAURI_INTERNALS__;
+        const address = "0x1000";
+        const attempts = [
+          ["request_set_register", { registerName, value: address }],
+          ["toggle_breakpoint", { address }],
+          ["set_breakpoints", { addresses: [address], singleShot: false }],
+          ["set_memory_protection", { ranges: [{ address, size: 1 }], protect: 4 }],
+        ] as const;
+        return Promise.all(attempts.map(async ([command, args]) => {
+          try {
+            await invoke(command, { ...oldRun, ...args });
+            return null;
+          } catch (error) {
+            return error;
+          }
+        }));
+      }, { oldRun, registerName });
+      for (const result of staleResults) {
+        expect(result).toEqual({ InvalidSessionState: "Process changed" });
+      }
 
       await cleanupSession(page, sessionId);
     } finally {

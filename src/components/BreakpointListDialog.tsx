@@ -8,7 +8,8 @@ import { ScrollArea } from "./ui/scroll-area";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from "./ui/dialog";
-import { parseAddressExpression, RegisterContext, SymbolResolver } from "@/lib/hexUtils";
+import { createExpressionPass, parseAddressExpression, type ExpressionContext } from "@/lib/addressExpression";
+import { useAddressSubmission } from "@/hooks/useAddressSubmission";
 import { numberedEntryLines, type ListEntry } from "@/lib/inputLists";
 import { plural } from "@/lib/utils";
 import { toast } from "sonner";
@@ -37,20 +38,21 @@ const RESOLVE_CONCURRENCY = 8;
  */
 async function resolveEntries(
   entries: ListEntry[],
-  registers: RegisterContext,
-  resolveSymbol?: SymbolResolver,
-): Promise<{ addresses: string[]; duplicates: number; rejected: RejectedLine[] }> {
+  context: ExpressionContext,
+  current: () => boolean,
+) {
+  const pass = createExpressionPass(context);
   // Each distinct text is resolved once: a pasted list often repeats a name,
   // and every symbol line is a backend search.
   const unique = [...new Set(entries.map((e) => e.text))];
   const results = new Map<string, { address: string } | { reason: string }>();
   let next = 0;
   const worker = async () => {
-    for (;;) {
+    while (current()) {
       const text = unique[next++];
       if (text === undefined) return;
       try {
-        const result = await parseAddressExpression(text, registers, resolveSymbol);
+        const result = await parseAddressExpression(text, pass);
         results.set(
           text,
           result.address === null
@@ -63,6 +65,7 @@ async function resolveEntries(
     }
   };
   await Promise.all(Array.from({ length: Math.min(RESOLVE_CONCURRENCY, unique.length) }, worker));
+  if (!current()) return null;
 
   // Walk the lines in input order. The same address twice is not an error, but
   // sending it twice would make the applied count a lie.
@@ -89,15 +92,13 @@ interface BreakpointListDialogProps {
   /** Group the list lands in unless the user names another: a name no existing
    *  group has, so a pasted list is one removable unit instead of loose rows. */
   defaultGroup: string;
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
 }
 
 /**
  * Set many breakpoints from a pasted list. Each line goes through the same
- * expression grammar as the toolbar's single-address box (hex, decimal,
- * registers, `module!symbol`, and math like `rax+0x10`), so a list can mix
- * addresses and symbol names.
+ * expression grammar as the toolbar's single-address box, so a list can
+ * mix hex addresses, symbols, register arithmetic and typed members.
  *
  * Lines that don't resolve are skipped and reported by line number; the ones
  * that do are applied. Owns its own draft so typing never re-renders the
@@ -108,9 +109,9 @@ export function BreakpointListDialog({
   onClose,
   onApply,
   defaultGroup,
-  registers,
-  resolveSymbol,
+  expressionContext,
 }: BreakpointListDialogProps) {
+  const submission = useAddressSubmission(expressionContext.scope, open);
   const [draft, setDraft] = useState("");
   const [group, setGroup] = useState("");
   const [singleShot, setSingleShot] = useState(false);
@@ -128,6 +129,7 @@ export function BreakpointListDialog({
       setDraft("");
       setGroup(defaultGroupRef.current);
       setSingleShot(false);
+      setBusy(false);
       setReport(null);
     }
   }, [open]);
@@ -136,18 +138,18 @@ export function BreakpointListDialog({
 
   const apply = useCallback(async () => {
     if (entries.length === 0) return;
+    const current = submission.begin();
     setBusy(true);
     setReport(null);
     try {
-      const { addresses, duplicates, rejected } = await resolveEntries(
-        entries,
-        registers ?? {},
-        resolveSymbol,
-      );
+      const result = await resolveEntries(entries, expressionContext, current);
+      if (!result || !current()) return;
+      const { addresses, duplicates, rejected } = result;
       if (addresses.length > 0) {
         // A cleared box still groups the list — loose rows can only be removed
         // one at a time.
-        await onApply(addresses, group.trim() || defaultGroupRef.current, singleShot);
+        const applied = await onApply(addresses, group.trim() || defaultGroupRef.current, singleShot);
+        if (!applied || !current()) return;
       }
       const summary = `Set ${plural(addresses.length, "breakpoint")}`;
       if (rejected.length === 0) {
@@ -160,9 +162,9 @@ export function BreakpointListDialog({
       setReport({ summary, duplicates, rejected });
       toast.warning(`${summary}, skipped ${plural(rejected.length, "line")}`);
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
-  }, [entries, registers, resolveSymbol, group, singleShot, onApply, onClose]);
+  }, [entries, submission, expressionContext, group, singleShot, onApply, onClose]);
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>

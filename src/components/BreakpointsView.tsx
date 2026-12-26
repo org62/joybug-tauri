@@ -9,7 +9,7 @@ import { Breakpoint } from "@/hooks/useBreakpoints";
 import type { ModuleBreakpointTarget } from "@/contexts/SessionContext";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import { useColumnWidths } from "@/hooks/useColumnWidths";
-import { RegisterContext, SymbolResolver } from "@/lib/hexUtils";
+import type { ExpressionContext } from "@/lib/addressExpression";
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
 import { BreakpointListDialog } from "@/components/BreakpointListDialog";
 import { ModuleBreakpointDialog } from "@/components/ModuleBreakpointDialog";
@@ -41,8 +41,7 @@ interface BreakpointsViewProps {
   onEnableBreakpointGroup: (group: string, enabled: boolean) => void;
   onUpdateBreakpoint: (id: string, name?: string, group?: string) => void;
   onNavigateToDisassembly?: (address: string) => void;
-  registers?: RegisterContext;
-  resolveSymbol?: SymbolResolver;
+  expressionContext: ExpressionContext;
   /** False when the session has no process (Stopped): adding by address needs
    * module resolution, so the add input is disabled and a hint is shown. The
    * persisted rows stay editable (remove / rename / group / enable flag). */
@@ -92,8 +91,7 @@ export function BreakpointsView({
   onEnableBreakpointGroup,
   onUpdateBreakpoint,
   onNavigateToDisassembly,
-  registers,
-  resolveSymbol,
+  expressionContext,
   canUseMemoryOps = true,
 }: BreakpointsViewProps) {
   const [addressInput, setAddressInput] = useState("");
@@ -107,7 +105,7 @@ export function BreakpointsView({
   // Inline edit state for the name column
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
-  const [listOpen, setListOpen] = useState(false);
+  const [listScope, setListScope] = useState<string>();
   const [moduleOpen, setModuleOpen] = useState(false);
   const [removeAllOpen, setRemoveAllOpen] = useState(false);
 
@@ -320,8 +318,7 @@ export function BreakpointsView({
               value={addressInput}
               onChange={setAddressInput}
               onResolve={handleAddBreakpoint}
-              registers={registers}
-              resolveSymbol={resolveSymbol}
+              expressionContext={expressionContext}
               className="flex-1"
               inputClassName="flex-1"
               buttonLabel={<Plus />}
@@ -336,7 +333,7 @@ export function BreakpointsView({
                 className="shrink-0"
                 title="Add breakpoints from a list"
                 disabled={!canUseMemoryOps}
-                onClick={() => setListOpen(true)}
+                onClick={() => setListScope(expressionContext.scope)}
                 data-testid="breakpoints-add-list"
               >
                 <ListPlus />
@@ -449,12 +446,11 @@ export function BreakpointsView({
 
       {onAddBreakpoints && (
         <BreakpointListDialog
-          open={listOpen}
-          onClose={() => setListOpen(false)}
+          open={!!listScope && listScope === expressionContext.scope}
+          onClose={() => setListScope(undefined)}
           onApply={onAddBreakpoints}
           defaultGroup={uniqueGroupName("Pasted list")}
-          registers={registers}
-          resolveSymbol={resolveSymbol}
+          expressionContext={expressionContext}
         />
       )}
 

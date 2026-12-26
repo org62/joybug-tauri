@@ -85,6 +85,7 @@ pub fn read_memory_batch(
 #[tauri::command]
 pub fn read_memory_sync(
     session_id: String,
+    run_id: Option<u64>,
     address: String,
     size: usize,
     session_states: State<'_, SessionStatesMap>,
@@ -92,23 +93,24 @@ pub fn read_memory_sync(
 ) -> Result<Option<Vec<u8>>> {
     let addr = super::parse_hex_u64(&address, "address")?;
     let size = size.clamp(1, 1024 * 1024);
-    let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    let result = super::with_oob_client(&session_arc, &session_id, &oob_pool, |client, pid| {
-        client.read_memory(pid, addr, size)
-    });
-    Ok(super::flatten_oob(result).ok())
+    super::with_live_query(&session_id, &session_states, &oob_pool, run_id, |client, pid| {
+        client.read_memory(pid, addr, size).ok()
+    })
 }
 
 #[tauri::command]
 pub fn request_set_register(
     session_id: String,
+    run_id: u64,
     register_name: String,
     value: String,
     session_states: State<'_, SessionStatesMap>,
 ) -> Result<()> {
     let value = super::parse_hex_u64(&value, "hex value")?;
 
-    super::send_paused_command(&session_id, &session_states, UICommand::SetRegister { register_name: register_name.clone(), value })?;
+    super::send_paused_for_run(&session_id, &session_states, Some(run_id), |_| {
+        UICommand::SetRegister { register_name: register_name.clone(), value }
+    })?;
     info!("Set register request sent for session {}: {} = 0x{:X}", session_id, register_name, value);
     Ok(())
 }
@@ -120,6 +122,7 @@ pub fn request_set_register(
 #[tauri::command]
 pub fn set_memory_protection(
     session_id: String,
+    run_id: u64,
     ranges: Vec<ProtectRange>,
     protect: u32,
     session_states: State<'_, SessionStatesMap>,
@@ -127,7 +130,7 @@ pub fn set_memory_protection(
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<ProtectResult>> {
     let session_arc = super::get_session_arc(&session_id, &session_states)?;
-    let results = super::with_oob_client(&session_arc, &session_id, &oob_pool, move |client, pid| {
+    let results = super::with_run_client(&session_arc, &session_id, &oob_pool, run_id, super::OobLane::Live, move |client, pid| {
         ranges
             .into_iter()
             .map(|range| {

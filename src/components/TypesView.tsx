@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { useTargetPlatform } from "@/contexts/SessionTarget";
 import { useTypes, type NtBlockKind, type UseTypes } from "@/hooks/useTypes";
 import { typesNavigation } from "@/lib/navigationStore";
 import { useLiveRefresh } from "@/hooks/useLiveRefresh";
+import { useCoalescedRefresh } from "@/hooks/useCoalescedRefresh";
 import { useDelayedFlag } from "@/hooks/useDelayedFlag";
 import {
   usePopoverDismiss,
@@ -11,23 +12,20 @@ import {
   type AnchoredDropdownRect,
 } from "@/hooks/usePopoverDismiss";
 import { usePanelFocus } from "@/hooks/usePanelFocus";
+import { useAddressSubmission } from "@/hooks/useAddressSubmission";
 import { formatTauriError, reportSessionError } from "@/lib/sessionHelpers";
 import { ImportHeaderDialog } from "@/components/ImportHeaderDialog";
-import { cn, CHANGED_VALUE_CLASS } from "@/lib/utils";
-import type { RegisterContext, SymbolResolver } from "@/lib/hexUtils";
+import { cn } from "@/lib/utils";
+import { createExpressionPass, type ExpressionContext } from "@/lib/addressExpression";
+import { EnumRows, TypedValueTree } from "@/components/TypedValueTree";
+import { loadTypedTree, type TypedTree } from "@/lib/typedTree";
 import { AddressExpressionInput } from "@/components/AddressExpressionInput";
 import {
-  addHex,
-  arrayLeaf,
-  isExpandable,
-  renderValue,
-  toHex,
+  parseHex,
   type CustomFieldDef,
   type CustomTypeDef,
-  type TypeEnumValue,
   type TypeLayout,
-  type TypeMember,
-  type TypeRef,
+  layoutRef,
   type TypeSummary,
 } from "@/lib/typeSystem";
 import { Button } from "@/components/ui/button";
@@ -39,8 +37,6 @@ import { DockPanel, PanelToolbar, PanelBody } from "@/components/ui/panel";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { EmptyState, LoadingState, ProcessUnavailableState, STATE_ICON_CLASS } from "@/components/ui/empty-state";
 import {
-  ChevronRight,
-  ChevronDown,
   Plus,
   Trash2,
   Boxes,
@@ -48,18 +44,17 @@ import {
 
 // Fixed x64 address of the shared user data page.
 const KUSER_SHARED_DATA_ADDR = "0x7FFE0000";
-const MAX_ARRAY_EXPAND = 64;
 
 type Mode = "inspect" | "custom";
 
 export interface TypesViewProps {
   sessionId: string | undefined;
+  runId?: number;
   /** Memory ops available (process open/attached/running). */
   isActive: boolean;
   /** Target runs live (Running or non-invasive Open) — drives overlay polling. */
   isLive: boolean;
-  registers: RegisterContext;
-  resolveSymbol: SymbolResolver;
+  expressionContext: ExpressionContext;
   onNavigateToMemory?: (address: string) => void;
   /** Dock tab id — "Go to" that tab focuses the type-name input. */
   focusTabId?: string;
@@ -67,14 +62,14 @@ export interface TypesViewProps {
 
 export const TypesView = ({
   sessionId,
+  runId,
   isActive,
   isLive,
-  registers,
-  resolveSymbol,
+  expressionContext,
   onNavigateToMemory,
   focusTabId,
 }: TypesViewProps) => {
-  const ts = useTypes(sessionId);
+  const ts = useTypes(sessionId, runId);
 
   const [mode, setMode] = useState<Mode>("inspect");
   const [customTypes, setCustomTypes] = useState<CustomTypeDef[]>([]);
@@ -124,8 +119,7 @@ export const TypesView = ({
           sessionId={sessionId}
           isActive={isActive}
           isLive={isLive}
-          registers={registers}
-          resolveSymbol={resolveSymbol}
+          expressionContext={expressionContext}
           onNavigateToMemory={onNavigateToMemory}
           focusTabId={focusTabId}
           navVersion={navVersion}
@@ -146,8 +140,7 @@ interface InspectProps {
   sessionId: string | undefined;
   isActive: boolean;
   isLive: boolean;
-  registers: RegisterContext;
-  resolveSymbol: SymbolResolver;
+  expressionContext: ExpressionContext;
   onNavigateToMemory?: (address: string) => void;
   focusTabId?: string;
   navVersion: number;
@@ -165,8 +158,7 @@ function InspectMode({
   sessionId,
   isActive,
   isLive,
-  registers,
-  resolveSymbol,
+  expressionContext,
   onNavigateToMemory,
   focusTabId,
   navVersion,
@@ -181,11 +173,12 @@ function InspectMode({
   // shared expression grammar (registers, symbols, rax+0x10 math) and resolves
   // to a concrete address on submit, like the memory/disassembly inputs.
   const [addressInput, setAddressInput] = useState("");
-  const [address, setAddress] = useState("");
+  const [address, setAddress] = useState<bigint | null>(null);
   const [loading, setLoading] = useState(false);
   const [emptyTitle, setEmptyTitle] = useState<string>();
   const showLoading = useDelayedFlag(loading, 150);
   const selectionRef = useRef(0);
+  const addressSubmission = useAddressSubmission(expressionContext.scope, isActive);
   const queryEditedRef = useRef(false);
   const debounceRef = useRef<number | undefined>(undefined);
   const cancelSearch = useCallback(() => {
@@ -211,21 +204,12 @@ function InspectMode({
   const closeResults = useCallback(() => setShowResults(false), []);
   usePopoverDismiss(showResults, closeResults, anchorRef, dropdownRef);
 
-  // One lifted refresh tick drives every mounted TypeNode's re-read, so all
-  // nodes read in the same pass (coherent snapshot) instead of per-node timers.
-  // (useLiveRefresh re-captures the callback each render, so the closure below
-  // always sees the current rootLayout/address.)
-  const [refreshTick, setRefreshTick] = useState(0);
-  useLiveRefresh(sessionId, isLive, () => {
-    if (rootLayout && address.trim()) setRefreshTick((t) => t + 1);
-  });
-
   useLayoutEffect(() => {
     setResults([]);
     setShowResults(false);
     setRootLayout(null);
     setQuery("");
-    setAddress("");
+    setAddress(null);
     setAddressInput("");
     setEmptyTitle(undefined);
     setLoading(false);
@@ -233,7 +217,7 @@ function InspectMode({
       ++selectionRef.current;
       cancelSearch();
     };
-  }, [sessionId, isActive, cancelSearch]);
+  }, [ts, isActive, cancelSearch]);
 
   const runSearch = useCallback(
     (q: string) => {
@@ -257,7 +241,7 @@ function InspectMode({
   );
 
   const loadSelection = useCallback(
-    async (action: string, request: () => Promise<TypeSelection>) => {
+    async (action: string, request: () => Promise<TypeSelection>, addressCurrent?: () => boolean) => {
       const token = ++selectionRef.current;
       queryEditedRef.current = false;
       cancelSearch();
@@ -271,8 +255,9 @@ function InspectMode({
         setRootLayout(selection.layout);
         setEmptyTitle(selection.emptyTitle);
         if (selection.query !== undefined && !queryEditedRef.current) setQuery(selection.query);
-        if (selection.address !== undefined) {
-          setAddress(selection.address);
+        // A newer Go supersedes the shortcut's address, but not its layout.
+        if (selection.address !== undefined && addressCurrent?.()) {
+          setAddress(selection.address ? parseHex(selection.address) : null);
           setAddressInput(selection.address);
         }
       } catch (e) {
@@ -290,16 +275,16 @@ function InspectMode({
       return loadSelection("load type", async () => ({
         layout: await ts.getType(name, moduleBase),
         address,
-      }));
+      }), address === undefined ? undefined : addressSubmission.begin());
     },
-    [ts, loadSelection],
+    [ts, loadSelection, addressSubmission],
   );
 
   const loadNtBlock = useCallback(
     (kind: NtBlockKind) => {
       const label = kind.toUpperCase();
       setQuery("");
-      setAddress("");
+      setAddress(null);
       setAddressInput("");
       return loadSelection(`load ${label} overlay`, async () => {
         const { address, layout } = await ts.getNtBlockOverlay(kind);
@@ -310,9 +295,9 @@ function InspectMode({
           emptyTitle: !address ? `${label} address unavailable`
             : !layout ? `No matching ${label} layout` : undefined,
         };
-      });
+      }, addressSubmission.begin());
     },
-    [ts, loadSelection],
+    [ts, loadSelection, addressSubmission],
   );
 
   useEffect(() => {
@@ -377,9 +362,9 @@ function InspectMode({
         <AddressExpressionInput
           value={addressInput}
           onChange={setAddressInput}
-          onResolve={(addr) => setAddress(toHex(addr))}
-          registers={registers}
-          resolveSymbol={resolveSymbol}
+          onResolve={setAddress}
+          expressionContext={expressionContext}
+          submission={addressSubmission}
           sessionId={sessionId}
           disabled={!isActive}
           inputClassName="flex-1"
@@ -428,12 +413,14 @@ function InspectMode({
                 </Badge>
               )}
             </div>
-            <TypeNode
+            <TypeOverlay
+              key={address?.toString()}
               ts={ts}
+              sessionId={sessionId}
+              isLive={isLive}
               layout={rootLayout}
-              address={address.trim() || null}
-              depth={0}
-              refreshTick={refreshTick}
+              pointerSize={expressionContext.pointerSize}
+              address={address}
               onNavigateToMemory={onNavigateToMemory}
             />
           </div>
@@ -443,257 +430,46 @@ function InspectMode({
   );
 }
 
-// -------------------------------------------------------------------------
-// Recursive struct/enum node: reads its own memory blob and renders members.
-// -------------------------------------------------------------------------
-
-interface TypeNodeProps {
+interface OverlayProps {
+  pointerSize?: number;
   ts: UseTypes;
+  sessionId: string | undefined;
+  isLive: boolean;
   layout: TypeLayout;
-  address: string | null;
-  depth: number;
-  refreshTick: number;
+  address: bigint | null;
   onNavigateToMemory?: (address: string) => void;
 }
 
-interface ChildInstance {
-  label: string;
-  layout: TypeLayout;
-  address: string | null;
-}
+function TypeOverlay({ ts, sessionId, isLive, layout, address, pointerSize, onNavigateToMemory }: OverlayProps) {
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [result, setResult] = useState<TypedTree | string>();
+  const load = useCallback(async () => {
+    const pass = createExpressionPass({ types: ts });
+    try {
+      return await loadTypedTree(pass.types!, layoutRef(layout), layout.module_base, address, expanded, layout, pointerSize);
+    } catch (error) {
+      return formatTauriError(error);
+    }
+  }, [ts, layout, address, expanded, pointerSize]);
+  const refresh = useCoalescedRefresh(load, setResult);
+  useLiveRefresh(sessionId, isLive && address !== null, () => {
+    if (address !== null) refresh();
+  });
 
-function EnumRows({ values, current, depth = 0 }: { values: TypeEnumValue[]; current?: bigint; depth?: number }) {
+  if (typeof result === "string") return <div className="text-destructive">{result}</div>;
+  if (!result) return null;
   return (
-    <div>
-      {values.map((ev) => (
-        <div key={ev.name} className="flex items-center gap-2 px-1 py-0.5 font-mono"
-          style={{ paddingLeft: depth * 12 + 4 }}>
-          <span className={current !== undefined && BigInt(ev.value) === current ? "text-primary font-semibold" : "text-muted-foreground"}>
-            {ev.value}
-          </span>
-          <span className="min-w-0 break-all">{ev.name}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function TypeNode({ ts, layout, address, depth, refreshTick, onNavigateToMemory }: TypeNodeProps) {
-  const [bytes, setBytes] = useState<Uint8Array | null>(null);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [children, setChildren] = useState<Map<string, ChildInstance[]>>(new Map());
-
-  // Previous read (change-detection baseline) and the last array identity seen
-  // by the baseline effect.
-  const prevBytesRef = useRef<{ data: Uint8Array; address: string } | null>(null);
-  const lastSeenBytesRef = useRef<Uint8Array | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (address) {
-      ts.readMemory(address, Math.max(layout.size, 1)).then((b) => {
-        if (!cancelled) setBytes(b);
-      });
-    } else {
-      setBytes(null);
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [ts, address, layout.size, layout.index, layout.name, refreshTick]);
-
-  // Members whose bytes differ from the previous read (red highlight). The
-  // diff only applies while the address is unchanged — an address edit yields
-  // no highlight, it's a fresh overlay. (Byte-window diff against a per-node
-  // blob, so the shared useChangedValues string-value hook doesn't fit here.)
-  const changedMemberKeys = useMemo(() => {
-    const set = new Set<string>();
-    const prev = prevBytesRef.current;
-    if (!prev || !bytes || !address || prev.address !== address) return set;
-    layout.members.forEach((m, idx) => {
-      const end = Math.min(m.offset + Math.max(m.type_ref.size, 1), bytes.length, prev.data.length);
-      for (let i = m.offset; i < end; i++) {
-        if (bytes[i] !== prev.data[i]) {
-          set.add(`${m.name}-${m.offset}-${idx}`);
-          break;
-        }
-      }
-    });
-    return set;
-  }, [bytes, address, layout]);
-
-  // Advance the baseline only on genuinely-new data (reference identity).
-  // Deliberately not reset on status changes, so it survives Running→Paused
-  // and a step highlights what changed — same semantics as the hex view.
-  useEffect(() => {
-    if (!bytes) {
-      prevBytesRef.current = null;
-      lastSeenBytesRef.current = null;
-      return;
-    }
-    if (bytes === lastSeenBytesRef.current) return;
-    lastSeenBytesRef.current = bytes;
-    prevBytesRef.current = { data: bytes, address: address ?? "" };
-  }, [bytes, address]);
-
-  // Enum layout: render its enumerators, marking the live value.
-  if (layout.kind === "enum") {
-    const current = bytes ? renderValue({ name: layout.name, size: layout.size || 4, class: { kind: "enum", index: layout.index } }, bytes, 0, null, null).numeric : undefined;
-    return <EnumRows values={layout.enum_values} current={current} depth={depth} />;
-  }
-
-  const toggle = async (m: TypeMember, key: string) => {
-    const next = new Set(expanded);
-    if (next.has(key)) {
-      next.delete(key);
-      setExpanded(next);
-      return;
-    }
-    next.add(key);
-    setExpanded(next);
-    if (children.has(key)) return;
-
-    const instances = await resolveChildren(ts, layout, m, address, bytes);
-    setChildren((prev) => new Map(prev).set(key, instances));
-  };
-
-  return (
-    <div>
-      {layout.members.map((m, idx) => {
-        const key = `${m.name}-${m.offset}-${idx}`;
-        const expandable = isExpandable(m.type_ref);
-        const isOpen = expanded.has(key);
-        const val = renderValue(m.type_ref, bytes, m.offset, m.bit_position, m.bit_length);
-        const bitNote =
-          m.bit_length != null ? `:${m.bit_length}` + (m.bit_position != null ? ` @${m.bit_position}` : "") : "";
-        return (
-          <div key={key}>
-            <div
-              className={`flex items-center gap-2 px-1 py-0.5 font-mono hover:bg-accent/50 ${expandable ? "cursor-pointer" : ""}`}
-              style={{ paddingLeft: depth * 12 + 4 }}
-              onClick={() => expandable && toggle(m, key)}
-            >
-              <span className="w-3 shrink-0 text-muted-foreground">
-                {expandable ? (isOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />) : null}
-              </span>
-              <span className="w-14 shrink-0 text-muted-foreground">+0x{m.offset.toString(16)}</span>
-              <span className="shrink-0">{m.name}</span>
-              <span className="shrink-0 text-syn-link">
-                {m.type_ref.name}
-                {bitNote}
-              </span>
-              {val.text && (
-                <span
-                  data-member-value
-                  data-changed={changedMemberKeys.has(key) || undefined}
-                  className={cn(
-                    "ml-auto truncate",
-                    changedMemberKeys.has(key)
-                      ? CHANGED_VALUE_CLASS
-                      : val.pointer
-                        ? "text-syn-link"
-                        : "text-foreground",
-                    val.pointer && "cursor-pointer hover:underline",
-                  )}
-                  onClick={(e) => {
-                    if (val.pointer && onNavigateToMemory) {
-                      e.stopPropagation();
-                      onNavigateToMemory(val.pointer);
-                    }
-                  }}
-                >
-                  {val.text}
-                </span>
-              )}
-            </div>
-            {isOpen &&
-              (children.get(key) ?? []).map((child, ci) => (
-                <div key={`${key}-c${ci}`}>
-                  {child.label && (
-                    <div
-                      className="px-1 py-0.5 font-mono text-muted-foreground"
-                      style={{ paddingLeft: (depth + 1) * 12 + 4 }}
-                    >
-                      {child.label} <span className="text-syn-link">{child.layout.name}</span>
-                    </div>
-                  )}
-                  <TypeNode
-                    ts={ts}
-                    layout={child.layout}
-                    address={child.address}
-                    depth={depth + 1}
-                    refreshTick={refreshTick}
-                    onNavigateToMemory={onNavigateToMemory}
-                  />
-                </div>
-              ))}
-          </div>
-        );
+    <TypedValueTree
+      tree={result}
+      expanded={expanded}
+      onToggle={(path) => setExpanded((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(path)) next.add(path);
+        return next;
       })}
-    </div>
+      onNavigateToMemory={onNavigateToMemory}
+    />
   );
-}
-
-/** Compute the nested instances to render when a member is expanded. */
-async function resolveChildren(
-  ts: UseTypes,
-  parent: TypeLayout,
-  m: TypeMember,
-  parentAddr: string | null,
-  parentBytes: Uint8Array | null,
-): Promise<ChildInstance[]> {
-  const base = m.module_base ?? parent.module_base;
-  const cls = m.type_ref.class;
-
-  const fetchByRef = async (ref: TypeRef): Promise<TypeLayout | null> => {
-    const rc = ref.class;
-    if ((rc.kind === "udt" || rc.kind === "enum") && rc.index > 0 && base !== "0x0") {
-      return ts.getTypeByIndex(base, rc.index);
-    }
-    return ts.getType(ref.name);
-  };
-
-  // Inline nested UDT/enum.
-  if (cls.kind === "udt" || cls.kind === "enum") {
-    const layout = await fetchByRef(m.type_ref);
-    if (!layout) return [];
-    const addr = parentAddr ? addHex(parentAddr, m.offset) : null;
-    return [{ label: "", layout, address: addr }];
-  }
-
-  // Pointer to UDT/enum: follow the pointer value read from the parent blob.
-  if (cls.kind === "pointer") {
-    const layout = await fetchByRef(cls.pointee);
-    if (!layout) return [];
-    const val = renderValue(m.type_ref, parentBytes, m.offset, null, null);
-    const target = val.pointer && val.pointer !== "0x0" ? val.pointer : null;
-    return [{ label: "*", layout, address: target }];
-  }
-
-  // Array of UDT/enum: one node per element (capped).
-  if (cls.kind === "array") {
-    const leaf = arrayLeaf(cls.element);
-    const layout = await fetchByRef(leaf);
-    if (!layout) return [];
-    const out: ChildInstance[] = [];
-    // One expansion limit across the whole row-major array, not per dimension.
-    const visit = (ref: TypeRef, offset: number, label: string) => {
-      if (ref.class.kind !== "array") {
-        out.push({ label, layout, address: parentAddr ? addHex(parentAddr, offset) : null });
-        return;
-      }
-      const { count, element } = ref.class;
-      if (count <= 0 || (element.class.kind === "array" && !element.size)) return;
-      const stride = element.size || layout.size || 1;
-      for (let i = 0; i < count && out.length < MAX_ARRAY_EXPAND; i++) {
-        visit(element, offset + i * stride, `${label}[${i}]`);
-      }
-    };
-    visit(m.type_ref, m.offset, "");
-    return out;
-  }
-
-  return [];
 }
 
 // -------------------------------------------------------------------------

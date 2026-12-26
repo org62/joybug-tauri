@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { toastError } from '@/lib/logger';
-import { RegisterContext, SymbolResolver } from '@/lib/hexUtils';
+import type { RegisterContext, SymbolResolver } from '@/lib/addressExpression';
 import { resolveSymbol as resolveSymbolByName, SearchSymbolsFn, ModuleRef, moduleBasename as basename } from '@/lib/symbolUtils';
 import { SerializableThreadContext, registerDefsFor } from '@/components/RegisterView';
 import type { SessionStatus } from '@/contexts/SessionContext';
@@ -107,7 +107,7 @@ export function isBenignSessionError(message: string): boolean {
   // direct invoke it arrives bare (formatTauriError unwraps the enum), so it
   // must be matched on its own, not only through the "Invalid session state:"
   // prefix the event path carries.
-  return /no active process|must be paused|session not|session is stopped|invalid ?session ?state/i.test(message);
+  return /no active process|must be paused|session not|session is stopped|^process changed$|invalid ?session ?state/i.test(message);
 }
 
 /**
@@ -203,8 +203,8 @@ export function contextToRegisters(context: SerializableThreadContext | undefine
  * Invoke the toggle_breakpoint Tauri command for the given session and address. When
  * `singleShot` is true, a newly added breakpoint is one-shot (auto-removed on first hit).
  */
-export async function invokeToggleBreakpoint(sessionId: string, address: string, singleShot?: boolean): Promise<void> {
-  await invoke('toggle_breakpoint', { sessionId, address, singleShot: singleShot ?? false });
+export async function invokeToggleBreakpoint(sessionId: string, address: string, singleShot?: boolean, runId?: number): Promise<void> {
+  await invoke('toggle_breakpoint', { sessionId, runId, address, singleShot: singleShot ?? false });
 }
 
 /**
@@ -212,8 +212,8 @@ export async function invokeToggleBreakpoint(sessionId: string, address: string,
  * address (skipping addresses that already have one), tagging every new breakpoint with
  * `group`. When `singleShot` is true the breakpoints are one-shot (auto-removed on first hit).
  */
-export async function invokeSetBreakpoints(sessionId: string, addresses: string[], group?: string, singleShot?: boolean): Promise<void> {
-  await invoke('set_breakpoints', { sessionId, addresses, group: group ?? null, singleShot: singleShot ?? false });
+export async function invokeSetBreakpoints(sessionId: string, runId: number, addresses: string[], group?: string, singleShot?: boolean): Promise<void> {
+  await invoke('set_breakpoints', { sessionId, runId, addresses, group: group ?? null, singleShot: singleShot ?? false });
 }
 
 /**

@@ -3,8 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useSessionContext, Symbol } from '@/contexts/SessionContext';
 import { HexView } from '@/components/HexView';
 import { ViewMode } from '@/lib/hexUtils';
-import { contextToRegisters, pointerSizeOf } from '@/lib/sessionHelpers';
-import { useSymbolResolver } from '@/hooks/useSymbolResolver';
+import { useLiveExpressionContext } from '@/hooks/useLiveExpressionContext';
 import { HexExtraLabel, HexSymbolSource } from '@/hooks/useHexSymbols';
 
 /** Stable "no bookmarks" identity, see `extraLabels` below. */
@@ -24,15 +23,8 @@ interface ContextHexViewProps {
 
 export const ContextHexView = ({ memoryViewId, initialAddress, initialViewMode, followAddress, followKey, navScope }: ContextHexViewProps) => {
   const sessionData = useSessionContext();
-  const context = sessionData?.session?.current_event?.context;
   const sessionId = sessionData?.session?.id;
-
-  // Extract registers from thread context
-  const registers = useMemo(() => contextToRegisters(context), [context]);
-  // 4 for a WOW64 target: pointer mode shows 32-bit slots, addresses 8 digits.
-  const pointerSize = pointerSizeOf(sessionData?.session);
-
-  const resolveSymbolFn = useSymbolResolver();
+  const expressionContext = useLiveExpressionContext();
 
   // Debounced status, like every other tab: Stopped/Paused apply immediately,
   // only the Paused→Running flip is delayed so quick steps don't flicker.
@@ -76,12 +68,11 @@ export const ContextHexView = ({ memoryViewId, initialAddress, initialViewMode, 
       readOnly={!!sessionData.session?.linux_guest}
       memoryViewId={memoryViewId}
       sessionStatus={statusString}
-      registers={registers}
-      resolveSymbol={resolveSymbolFn}
+      expressionContext={expressionContext}
+      navigation={sessionData.addressNavigation.memory}
       symbolsRefreshKey={sessionData.symbolsRefreshKey}
       initialAddress={initialAddress}
       initialViewMode={initialViewMode}
-      pointerSize={pointerSize}
       followAddress={followAddress}
       followKey={followKey}
       navScope={navScope}

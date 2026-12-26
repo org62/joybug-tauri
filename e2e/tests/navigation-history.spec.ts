@@ -18,6 +18,7 @@ import {
 } from "../helpers/wait-helpers";
 import { ASM_PANEL, ASM_ROW, PC_ROW, SELECTED_ROW } from "../helpers/selectors";
 import { IS_WINDOWS } from "../helpers/launch-commands";
+import { dockTab } from "../helpers/graph-viewport";
 
 // Unified back/forward navigation history: one app-wide chronological stack
 // covering page changes, dock tab switches and disassembly address
@@ -188,6 +189,32 @@ test.describe("Unified navigation history", () => {
 
       await cleanupSession(page, sessionId);
     } finally {
+      await restoreDefaultSettings(page);
+    }
+  });
+
+  test("a palette address opened before Stop cannot switch the current tab", async ({ tauriPage: page }) => {
+    await configureMinimalStopSettings(page);
+    let sessionId: string | undefined;
+    try {
+      sessionId = await createAndStartSession(page, "NavHist Retired Palette");
+      await waitForPaused(page, sessionId);
+      await waitForDisassemblyLoaded(page, ASM_PANEL);
+      await goToWindow(page, "Source");
+      await expect(dockTab(page, "Source")).toHaveClass(/dock-tab-active/);
+
+      await runPaletteCommand(page, "Go to Address (Disassembly)");
+      const input = page.getByPlaceholder("Enter address or symbol (e.g. 0x00007FF...)");
+      await input.fill("(Shape* 0x1000)->flags");
+      await invoke(page, "stop_debug_session", { sessionId });
+      await expect(page.locator('[data-session-status="Stopped"]')).toBeVisible();
+
+      await input.press("Enter");
+      await expect(input).toBeHidden();
+      await expect(dockTab(page, "Source")).toHaveClass(/dock-tab-active/);
+      await expect(page.locator(ASM_PANEL)).toBeHidden();
+    } finally {
+      if (sessionId) await cleanupSession(page, sessionId);
       await restoreDefaultSettings(page);
     }
   });

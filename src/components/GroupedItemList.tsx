@@ -24,7 +24,8 @@ import { CSS } from "@dnd-kit/utilities";
 export interface GroupableItem {
   id: string;
   group: string | null;
-  enabled: boolean;
+  /** Null for rows that cannot participate in enable/disable actions. */
+  enabled: boolean | null;
 }
 
 export interface GroupedItemListProps<T extends GroupableItem> {
@@ -311,8 +312,8 @@ export function GroupedItemList<T extends GroupableItem>({
         {/* Grouped items */}
         {Array.from(groups.entries()).map(([groupName, groupItems]) => {
           const isCollapsed = collapsedGroups.has(groupName);
-          const allEnabled = groupItems.every((i) => i.enabled);
           const noneEnabled = groupItems.every((i) => !i.enabled);
+          const allEnabled = !noneEnabled && groupItems.every((i) => i.enabled !== false);
           const isEditingHeader = editingGroup === groupName;
 
           return (
@@ -334,7 +335,7 @@ export function GroupedItemList<T extends GroupableItem>({
                 <Button
                   variant="ghost"
                   size="icon-xs"
-                  disabled={!allowEnable(!allEnabled)}
+                  disabled={!allowEnable(!allEnabled) || groupItems.every(i => i.enabled === null)}
                   className="w-4 h-4 p-0 shrink-0 hover:bg-transparent"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -439,12 +440,14 @@ export function GroupedItemList<T extends GroupableItem>({
       {/* Group context menu */}
       {contextMenu && (
         <ContextMenu x={contextMenu.x} y={contextMenu.y} onClose={closeContextMenu}>
-          <ContextMenuItem disabled={!allowEnable(true)} onClick={() => onEnableGroup(contextMenu.data.groupName, true)}>
-            Enable All
-          </ContextMenuItem>
-          <ContextMenuItem disabled={!allowEnable(false)} onClick={() => onEnableGroup(contextMenu.data.groupName, false)}>
-            Disable All
-          </ContextMenuItem>
+          {groups.get(contextMenu.data.groupName)?.some(i => i.enabled !== null) && <>
+            <ContextMenuItem disabled={!allowEnable(true)} onClick={() => onEnableGroup(contextMenu.data.groupName, true)}>
+              Enable All
+            </ContextMenuItem>
+            <ContextMenuItem disabled={!allowEnable(false)} onClick={() => onEnableGroup(contextMenu.data.groupName, false)}>
+              Disable All
+            </ContextMenuItem>
+          </>}
           <ContextMenuItem onClick={() => startGroupRename(contextMenu.data.groupName)}>
             Rename Group
           </ContextMenuItem>

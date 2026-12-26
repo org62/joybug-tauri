@@ -4,7 +4,7 @@ import { useParams, useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import { SessionStatusBadge } from "@/components/session/SessionStatusBadge";
-import { DisassemblyGraphTarget, disassemblyNavigation, memoryNavigation, memoryRegionsNavigation, sourceNavigation, panelFocus, peviewerModuleNavigation, typesNavigation } from "@/lib/navigationStore";
+import { DisassemblyGraphTarget, type DisassemblyNavRequest, type MemoryNavRequest, NavigationChannel, memoryRegionsNavigation, sourceNavigation, panelFocus, peviewerModuleNavigation, typesNavigation } from "@/lib/navigationStore";
 import {
   SESSION_TAB_DEFS, SESSION_TAB_CATEGORIES, SESSION_TAB_BY_ACTION, tabTitle, sessionTabDefFor, visibleSessionTabs,
   type SessionTabId,
@@ -209,16 +209,32 @@ export default function SessionDocked() {
     ));
   }, []);
 
+  // A pending expression can outlive the tab it was sent to, not its process.
+  const addressNavigation = useMemo(() => ({
+    disassembly: new NavigationChannel<DisassemblyNavRequest>(),
+    memory: new NavigationChannel<MemoryNavRequest>(),
+  }), [sessionId, processGeneration]);
+
+  // An open palette sub-input keeps the callback from when it opened. Reject
+  // that callback before changing the dock or history if its process retired.
+  const activeNavigation = useRef<typeof addressNavigation | null>(null);
+  useLayoutEffect(() => {
+    activeNavigation.current = addressNavigation;
+    return () => { activeNavigation.current = null; };
+  }, [addressNavigation]);
+
   // Navigate to disassembly at a specific address (from symbol click)
   const handleNavigateToDisassembly = React.useCallback((address: string) => {
-    appNavHistory.recordJumpToDisasm();
+    if (activeNavigation.current !== addressNavigation) return;
+    const departedAddress = appNavHistory.disasmDepartureAddress();
     dockingRef.current?.showTab('disassembly');
-    disassemblyNavigation.request(address);
-  }, []);
+    addressNavigation.disassembly.request({ address, departedAddress });
+  }, [addressNavigation]);
 
   // Navigate to memory view at a specific address, reusing an existing tab if open.
   // initialViewMode is used only when creating a new tab (no existing memory tab).
   const navigateToMemoryTab = React.useCallback((address: string, initialViewMode?: ViewMode) => {
+    if (activeNavigation.current !== addressNavigation) return;
     const dock = dockingRef.current;
     if (!dock) return;
     const existingMemoryTab = dock.getActiveTabs().find(id => id === 'memory' || id.startsWith('memory-'));
@@ -229,8 +245,8 @@ export default function SessionDocked() {
         <ContextHexView memoryViewId={tabId} initialViewMode={initialViewMode} />
       ));
     }
-    memoryNavigation.request({ address, selectLength: 1 });
-  }, []);
+    addressNavigation.memory.request({ address, selectLength: 1 });
+  }, [addressNavigation]);
 
   const handleNavigateToMemory = React.useCallback((address: string) => {
     navigateToMemoryTab(address);
@@ -632,10 +648,10 @@ export default function SessionDocked() {
     registerCommands,
   ]);
 
-  const breakpointState = useBreakpoints(session?.id, canUseMemoryOps, session?.breakpoints);
+  const breakpointState = useBreakpoints(session?.id, session?.run_id, canUseMemoryOps, session?.breakpoints);
   const mutationSession = platform.managed ? undefined : session?.id;
   const patchState = usePatches(mutationSession, canUseMemoryOps, session?.patches);
-  const bookmarkState = useBookmarks(mutationSession, canUseMemoryOps, session?.bookmarks, isTargetLive(displayStatus));
+  const bookmarkState = useBookmarks(mutationSession ? session : null, canUseMemoryOps, isTargetLive(displayStatus));
   const watchpointState = useWatchpointTrace(mutationSession, breakpointState.breakpoints, isTargetLive(displayStatus));
 
   // "Find what reads/writes this address": arm a watchpoint access trace and open
@@ -653,6 +669,7 @@ export default function SessionDocked() {
     processId,
     graphScope,
     graphTarget,
+    addressNavigation,
     pauseLocation,
     modules,
     threads,
@@ -679,7 +696,7 @@ export default function SessionDocked() {
     onNavigateToSource: handleNavigateToSource,
     onNavigateToType: handleNavigateToType,
     onFindAccesses: session?.linux_guest ? undefined : handleFindAccesses,
-  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, pauseLocation, modules, threads, symbolStatuses, symbolStates, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
+  }), [session, displayStatus, isPaused, canUseMemoryOps, processId, graphScope, graphTarget, addressNavigation, pauseLocation, modules, threads, symbolStatuses, symbolStates, symbolsRefreshKey, lineTablesReadyKey, loadModules, loadThreads, loadModulePdb, retryModuleSymbols, unloadModuleSymbols, searchSymbols, breakpointState, patchState, bookmarkState, watchpointState, handleNavigateToDisassembly, handleNavigateToMemory, handleNavigateToMemoryRegion, handleNavigateToSource, handleNavigateToType, handleFindAccesses]);
   
   // Static tab content - components will update via context.
   // Typed against the registry, so adding a tab to SESSION_TAB_DEFS without

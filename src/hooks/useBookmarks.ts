@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { ResolvedBookmark } from '@/contexts/SessionContext';
+import type { DebugSession, ResolvedBookmark } from '@/contexts/SessionContext';
 import { useLiveRefresh } from '@/hooks/useLiveRefresh';
 import { useChangedValues } from '@/hooks/useChangedValues';
 import { reportSessionError } from '@/lib/sessionHelpers';
@@ -21,19 +21,22 @@ export interface AddBookmarkParams {
 
 interface BookmarksUpdatedPayload {
   session_id: string;
+  run_id: number;
+  bookmark_revision: number;
   bookmarks: ResolvedBookmark[];
 }
 
-export function useBookmarks(sessionId?: string, canUseMemoryOps?: boolean, sessionBookmarks?: ResolvedBookmark[], isLive?: boolean) {
-  const [bookmarks, setBookmarks] = useState<ResolvedBookmark[]>([]);
+const EMPTY: ResolvedBookmark[] = [];
 
-  const sessionBookmarksRef = useRef(sessionBookmarks);
-  sessionBookmarksRef.current = sessionBookmarks;
-
-  // Live count, read inside the running poll so it can skip the backend
-  // round-trip when there's nothing to refresh (without re-arming the interval).
-  const bookmarkCountRef = useRef(0);
-  bookmarkCountRef.current = bookmarks.length;
+export function useBookmarks(session: DebugSession | null, canUseMemoryOps: boolean, isLive: boolean) {
+  const sessionId = session?.id;
+  const runId = session?.run_id;
+  const [latest, setLatest] = useState<BookmarksUpdatedPayload | null>(null);
+  // The session snapshot has definitions, but no live reads. Prefer the matching
+  // event on a tie; a newer snapshot (even an empty one) always supersedes it.
+  const bookmarks = session && latest?.session_id === session.id && latest.run_id === runId
+    && latest.bookmark_revision >= session.bookmark_revision ? latest.bookmarks : session?.bookmarks ?? EMPTY;
+  const needsReads = canUseMemoryOps && bookmarks.some(b => b.kind !== 'expression');
 
   const refresh = useCallback(async () => {
     if (!sessionId) return;
@@ -44,45 +47,37 @@ export function useBookmarks(sessionId?: string, canUseMemoryOps?: boolean, sess
     }
   }, [sessionId]);
 
-  // Seed from the session payload when the session appears and re-seed when a
-  // process appears/disappears; read live values only while a process exists.
-  // Persisted bookmarks stay visible (and metadata-editable) while Stopped —
-  // only the session going away clears them. (The live poll below skips its
-  // refresh while the list is empty, so seeding matters.)
-  useEffect(() => {
-    if (!sessionId) {
-      setBookmarks([]);
-      return;
-    }
-    if (sessionBookmarksRef.current && sessionBookmarksRef.current.length > 0) {
-      setBookmarks(sessionBookmarksRef.current);
-    }
-    if (canUseMemoryOps) refresh();
-  }, [sessionId, canUseMemoryOps, refresh]);
-
-  // Poll live values while the target runs (Running or non-invasive Open) and
-  // refresh once on pause transitions, on the shared cadence. The backend reads
-  // out-of-band when not paused, so values update without a pause.
-  useLiveRefresh(sessionId, !!isLive, () => {
-    if (bookmarkCountRef.current > 0) refresh();
-  });
-
-  // Values that changed since the previous bookmarks-updated event (red
-  // highlight); baseline cleared on session end.
-  const changedValueIds = useChangedValues(bookmarks, (b) => b.id, (b) => b.current_value, sessionId);
-
-  // Listen for bookmarks-updated events.
   useEffect(() => {
     if (!sessionId) return;
-    const unlisten = listen<BookmarksUpdatedPayload>('bookmarks-updated', (event) => {
-      if (event.payload.session_id === sessionId) {
-        setBookmarks(event.payload.bookmarks);
-      }
-    });
+    let active = true;
+    // Revisions are monotonic across runs. A new run's event can precede
+    // React's session snapshot, so retain it until their run IDs match.
+    const publish = (payload: BookmarksUpdatedPayload, snapshot = false) => {
+      if (!active || payload.session_id !== sessionId) return;
+      setLatest(prev => prev?.session_id === sessionId && (prev.bookmark_revision > payload.bookmark_revision ||
+        (snapshot && prev.bookmark_revision === payload.bookmark_revision)) ? prev : payload);
+    };
+    const unlisten = listen<BookmarksUpdatedPayload>('bookmarks-updated', ({ payload }) => publish(payload));
+    // Close the initial snapshot → listener gap, including stopped sessions
+    // and expression-only lists which have no backend poll to repair it.
+    void unlisten.then(async () => {
+      if (!active) return;
+      const current = await invoke<DebugSession | null>('get_debug_session', { sessionId });
+      if (current) publish({ session_id: sessionId, run_id: current.run_id,
+        bookmark_revision: current.bookmark_revision, bookmarks: current.bookmarks }, true);
+    }).catch(error => { if (active) reportSessionError('load bookmarks', error, sessionId); });
     return () => {
-      unlisten.then(f => f());
+      active = false;
+      void unlisten.then(f => f());
     };
   }, [sessionId]);
+
+  useEffect(() => {
+    if (needsReads) void refresh();
+  }, [needsReads, refresh, runId]);
+
+  useLiveRefresh(needsReads ? sessionId : undefined, isLive, refresh);
+  const changedValueIds = useChangedValues(bookmarks, b => b.id, b => b.current_value, `${sessionId}:${runId}`);
 
   const addBookmark = useCallback(async (params: AddBookmarkParams) => {
     if (!sessionId) return;
@@ -159,6 +154,7 @@ export function useBookmarks(sessionId?: string, canUseMemoryOps?: boolean, sess
   }, [sessionId]);
 
   return useMemo(() => ({
+    sessionId,
     bookmarks,
     changedValueIds,
     addBookmark,
@@ -168,7 +164,7 @@ export function useBookmarks(sessionId?: string, canUseMemoryOps?: boolean, sess
     setBookmarkValue,
     toggleLock,
     refresh,
-  }), [bookmarks, changedValueIds, addBookmark, removeBookmark, removeBookmarks, updateBookmark, setBookmarkValue, toggleLock, refresh]);
+  }), [sessionId, bookmarks, changedValueIds, addBookmark, removeBookmark, removeBookmarks, updateBookmark, setBookmarkValue, toggleLock, refresh]);
 }
 
 export type BookmarkState = ReturnType<typeof useBookmarks>;

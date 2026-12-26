@@ -14,6 +14,7 @@ use tracing::info;
 #[tauri::command]
 pub fn toggle_breakpoint(
     session_id: String,
+    run_id: Option<u64>,
     address: String,
     single_shot: Option<bool>,
     session_states: State<'_, SessionStatesMap>,
@@ -23,7 +24,7 @@ pub fn toggle_breakpoint(
     let address = super::parse_hex_u64(&address, "address")?;
     let single_shot = single_shot.unwrap_or(false);
 
-    super::paused_or_oob(&session_id, &session_states, &oob_pool,
+    super::paused_or_oob_for_run(&session_id, &session_states, &oob_pool, run_id,
         UICommand::ToggleBreakpoint { address, single_shot },
         |oob, pid| process_toggle_breakpoint(oob, &Some(app_handle), pid, address, single_shot))
 }
@@ -31,6 +32,7 @@ pub fn toggle_breakpoint(
 #[tauri::command]
 pub fn set_breakpoints(
     session_id: String,
+    run_id: u64,
     addresses: Vec<String>,
     group: Option<String>,
     single_shot: bool,
@@ -43,7 +45,7 @@ pub fn set_breakpoints(
         .map(|a| super::parse_hex_u64(a, "address"))
         .collect::<Result<Vec<u64>>>()?;
 
-    super::paused_or_oob(&session_id, &session_states, &oob_pool,
+    super::paused_or_oob_for_run(&session_id, &session_states, &oob_pool, Some(run_id),
         UICommand::SetBreakpoints { addresses: addresses.clone(), group: group.clone(), single_shot },
         |oob, pid| process_set_breakpoints(oob, &Some(app_handle), pid, &addresses, group, single_shot))
 }

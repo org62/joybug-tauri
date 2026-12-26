@@ -1,11 +1,12 @@
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
-import { RegisterView, SerializableThreadContext, XmmFormat, X64_REGISTERS, ARM64_REGISTERS, X86_REGISTERS, registerDefsFor } from '@/components/RegisterView';
+import { RegisterView, SerializableThreadContext, XmmFormat, X64_REGISTERS, ARM64_REGISTERS, X86_REGISTERS } from '@/components/RegisterView';
 import { RegisterEditDialog } from '@/components/RegisterEditDialog';
 import { useRegisterDereference } from '@/hooks/useRegisterDereference';
 import { useLocalStorageState } from '@/hooks/useLocalStorageState';
 import { useSymbolResolverWithName } from '@/hooks/useSymbolResolver';
-import { RegisterContext } from '@/lib/hexUtils';
+import { useLiveExpressionContext } from '@/hooks/useLiveExpressionContext';
+import { reportSessionError } from '@/lib/sessionHelpers';
 import { AlertCircle } from 'lucide-react';
 import { EmptyState, ProcessUnavailableState } from '@/components/ui/empty-state';
 import { invoke } from '@tauri-apps/api/core';
@@ -26,6 +27,7 @@ function computeChangedRegisters(
 }
 
 interface EditingRegister {
+  scope: string;
   name: string;
   field: string;
   value: string;
@@ -36,6 +38,7 @@ export const ContextRegisterView = () => {
   const sessionData = useSessionContext();
   const currentEvent = sessionData?.session?.current_event;
   const sessionId = sessionData?.session?.id;
+  const runId = sessionData.session?.run_id;
 
   // Use displayStatus (debounced) to prevent flicker during stepping
   const displayStatus = sessionData?.displayStatus;
@@ -78,14 +81,7 @@ export const ContextRegisterView = () => {
     }
   }, [sessionId, displayStatus]);
 
-  // Build RegisterContext from thread context, deriving fields from RegisterDef arrays
-  const registers: RegisterContext = useMemo(() => {
-    if (!context) return {};
-    const defs = registerDefsFor(context.arch);
-    const ctx = context as unknown as Record<string, string>;
-    return Object.fromEntries(defs.map(d => [d.field, ctx[d.field]]));
-  }, [context]);
-
+  const expressionContext = useLiveExpressionContext();
   const resolveSymbolWithName = useSymbolResolverWithName();
 
   // Open dialog on double-click
@@ -97,24 +93,24 @@ export const ContextRegisterView = () => {
     // The backend zero-pads every value to its register width (8 hex digits
     // for 32-bit registers — eflags, cpsr, the whole x86 file — else 16).
     const hexWidth = currentValue.replace(/^0x/i, '').length || 16;
-    setEditingRegister({ name, field, value: currentValue, hexWidth });
+    if (!expressionContext.scope) return;
+    setEditingRegister({ name, field, value: currentValue, hexWidth, scope: expressionContext.scope });
     setDialogOpen(true);
-  }, []);
+  }, [expressionContext.scope]);
 
   // Commit register value
   const handleCommit = useCallback((field: string, hexValue: string) => {
-    if (!sessionId) return;
+    if (!sessionId || runId === undefined) return;
     invoke('request_set_register', {
       sessionId,
+      runId,
       registerName: field,
       value: '0x' + hexValue,
-    }).catch((err) => {
-      console.error('Failed to set register:', err);
-    });
-  }, [sessionId]);
+    }).catch((err) => reportSessionError('set register', err, sessionId));
+  }, [sessionId, runId]);
 
   // Only allow editing when paused
-  const onRegisterEdit = displayStatus === "Paused" && !sessionData.session?.linux_guest ? handleRequestEdit : undefined;
+  const onRegisterEdit = sessionData.isPaused && !sessionData.session?.linux_guest ? handleRequestEdit : undefined;
 
   if (context) {
     return (
@@ -131,7 +127,7 @@ export const ContextRegisterView = () => {
           onToggleDr={() => setShowDr((v) => !v)}
           onXmmFormatChange={setXmmFormat}
         />
-        {editingRegister && (
+        {editingRegister && sessionData.isPaused && editingRegister.scope === expressionContext.scope && (
           <RegisterEditDialog
             open={dialogOpen}
             onOpenChange={setDialogOpen}
@@ -139,7 +135,7 @@ export const ContextRegisterView = () => {
             registerField={editingRegister.field}
             currentValue={editingRegister.value}
             onCommit={handleCommit}
-            registers={registers}
+            expressionContext={expressionContext}
             resolveSymbolWithName={resolveSymbolWithName}
             hexWidth={editingRegister.hexWidth}
           />

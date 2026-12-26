@@ -1,12 +1,11 @@
-import { useMemo } from 'react';
 import { useSessionContext } from '@/contexts/SessionContext';
 import { BreakpointsView } from '@/components/BreakpointsView';
-import { canEditManagedBreakpointBindings, contextToRegisters } from '@/lib/sessionHelpers';
-import { useSymbolResolver } from '@/hooks/useSymbolResolver';
+import { canEditManagedBreakpointBindings } from '@/lib/sessionHelpers';
+import { useLiveExpressionContext } from '@/hooks/useLiveExpressionContext';
 
 export function ContextBreakpointsView() {
   const sessionData = useSessionContext();
-  const currentEvent = sessionData?.session?.current_event;
+  const expressionContext = useLiveExpressionContext();
 
   const {
     breakpoints,
@@ -19,12 +18,6 @@ export function ContextBreakpointsView() {
     enableBreakpointGroup,
     updateBreakpoint,
   } = sessionData.breakpointState;
-
-  const registers = useMemo(() => {
-    return contextToRegisters(currentEvent?.context);
-  }, [currentEvent?.context]);
-
-  const resolveSymbol = useSymbolResolver();
 
   return (
     <BreakpointsView
@@ -41,8 +34,7 @@ export function ContextBreakpointsView() {
       onEnableBreakpointGroup={enableBreakpointGroup}
       onUpdateBreakpoint={updateBreakpoint}
       onNavigateToDisassembly={sessionData.onNavigateToDisassembly}
-      registers={registers}
-      resolveSymbol={resolveSymbol}
+      expressionContext={expressionContext}
       canUseMemoryOps={sessionData.canUseMemoryOps}
     />
   );

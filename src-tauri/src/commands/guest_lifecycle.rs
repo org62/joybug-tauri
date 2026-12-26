@@ -83,6 +83,7 @@ impl GuestLifecycle {
     }
     pub(super) fn busy(&self) -> bool { self.current.is_some() }
     pub(crate) fn deleted(&self) -> bool { self.deleted }
+    pub(super) fn mark_deleted(&mut self) { self.deleted = true; }
     pub(super) fn cancel_pending_start(&mut self) { self.pending = None; }
     pub(super) fn active(&self) -> bool { matches!(self.current, Some((_, Phase::Active))) }
     /// Called under the session lock only after a Detach ACK or ProcessDetached
@@ -313,7 +314,7 @@ fn revoke(session: &Session, action: Stop) -> Option<(Option<Retired>, Option<uu
 fn revoke_locked(state: &mut SessionStateUI, action: Stop) -> Option<(Option<Retired>, Option<uuid::Uuid>)> {
     state.linux_guest.as_ref()?;
     state.guest_lifecycle.cancel_pending_start();
-    state.guest_lifecycle.deleted |= action == Stop::Delete;
+    if action == Stop::Delete { state.guest_lifecycle.mark_deleted(); }
     let ticket = (action == Stop::Restart && !state.guest_lifecycle.deleted).then(|| state.guest_lifecycle.schedule());
     let pid = state.current_event.as_ref().map(|ev| ev.pid());
     let work = state.guest_lifecycle.current.as_mut().map(|(attempt, phase)| Retired {

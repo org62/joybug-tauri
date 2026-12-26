@@ -174,15 +174,32 @@ fn send_paused_command(
     send_paused_command_with(session_id, session_states, |_| command)
 }
 
-/// Bind any run-scoped data and the queue destination under the same lock.
 fn send_paused_command_with(
     session_id: &str,
     session_states: &SessionStatesMap,
     make_command: impl FnOnce(&SessionStateUI) -> UICommand,
 ) -> Result<()> {
+    send_paused_for_run(session_id, session_states, None, make_command)
+}
+
+fn check_run(state: &SessionStateUI, expected_run: Option<u64>) -> Result<()> {
+    if expected_run.is_some_and(|expected| expected != state.activity.id()) {
+        return Err(Error::InvalidSessionState("Process changed".into()));
+    }
+    Ok(())
+}
+
+/// Bind the caller's run, any run-scoped data and the queue under the same lock.
+fn send_paused_for_run(
+    session_id: &str,
+    session_states: &SessionStatesMap,
+    expected_run: Option<u64>,
+    make_command: impl FnOnce(&SessionStateUI) -> UICommand,
+) -> Result<()> {
     let session_state = get_session_arc(session_id, session_states)?;
     let (ui_sender, command) = {
         let state = session_state.lock().unwrap();
+        check_run(&state, expected_run)?;
         let command = make_command(&state);
         check_guest_command(&state, &command)?;
         if !matches!(state.status, SessionStatusUI::Paused) {
@@ -226,7 +243,13 @@ pub(crate) fn try_send_paused_command(
     session_state: &Arc<Mutex<SessionStateUI>>,
     command: UICommand,
 ) -> std::result::Result<(), RunningFallback> {
-    let state = session_state.lock().unwrap();
+    try_send_paused_locked(session_state.lock().unwrap(), command)
+}
+
+fn try_send_paused_locked(
+    state: std::sync::MutexGuard<'_, SessionStateUI>,
+    command: UICommand,
+) -> std::result::Result<(), RunningFallback> {
     if !matches!(state.status, SessionStatusUI::Paused) {
         return Err(RunningFallback);
     }
@@ -424,13 +447,26 @@ pub(crate) fn paused_or_oob(
     command: UICommand,
     fallback: impl FnOnce(&mut crate::session::types::DebugSession, u32),
 ) -> Result<()> {
+    paused_or_oob_for_run(session_id, session_states, pool, None, command, fallback)
+}
+
+fn paused_or_oob_for_run(
+    session_id: &str,
+    session_states: &SessionStatesMap,
+    pool: &OobPool,
+    expected_run: Option<u64>,
+    command: UICommand,
+    fallback: impl FnOnce(&mut crate::session::types::DebugSession, u32),
+) -> Result<()> {
     let session_arc = get_session_arc(session_id, session_states)?;
-    check_guest_command(&session_arc.lock().unwrap(), &command)?;
-    if try_send_paused_command(&session_arc, command).is_err() {
+    let state = session_arc.lock().unwrap();
+    check_run(&state, expected_run)?;
+    check_guest_command(&state, &command)?;
+    if try_send_paused_locked(state, command).is_err() {
         if guest_ipc::paused_ingress() {
             return Err(Error::InvalidSessionState("The guest is no longer paused".into()));
         }
-        with_oob_client(&session_arc, session_id, pool, fallback)?;
+        with_pooled_client(&session_arc, session_id, pool, OobLane::Live, expected_run, fallback)?;
     }
     Ok(())
 }
@@ -489,10 +525,8 @@ fn with_pooled_client<R>(
 
     let (pid, run_id, guest, desktop) = {
         let mut state = session_arc.lock().unwrap();
+        check_run(&state, expected_run)?;
         let run_id = state.activity.id();
-        if expected_run.is_some_and(|expected| expected != run_id) {
-            return Err(Error::InvalidSessionState("Process changed".into()));
-        }
         let pid = target_pid(&state)?;
         let guest = state.guest_lifecycle.acquire();
         let desktop = if guest.is_none() {
@@ -580,6 +614,22 @@ fn with_run_client<R>(
     f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
 ) -> Result<R> {
     with_pooled_client(session_arc, session_id, pool, lane, Some(run_id), f)
+}
+
+/// Type and overlay queries can also be made without a captured process.
+/// An explicit run is binding, even if admission to that run fails.
+fn with_live_query<R>(
+    session_id: &str,
+    session_states: &SessionStatesMap,
+    pool: &OobPool,
+    run_id: Option<u64>,
+    f: impl FnOnce(&mut crate::session::types::DebugSession, u32) -> R,
+) -> Result<R> {
+    let session = get_session_arc(session_id, session_states)?;
+    match run_id {
+        Some(id) => with_run_client(&session, session_id, pool, id, OobLane::Live, f),
+        None => with_oob_client(&session, session_id, pool, f),
+    }
 }
 
 /// Run `f` with the reused **snapshot** OOB client for `session_id` — the

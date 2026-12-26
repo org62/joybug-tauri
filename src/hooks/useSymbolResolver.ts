@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 import { useSessionContext } from "@/contexts/SessionContext";
 import { createSymbolResolver } from "@/lib/sessionHelpers";
 import { resolveSymbol } from "@/lib/symbolUtils";
-import type { SymbolResolver } from "@/lib/hexUtils";
+import type { SymbolResolver } from "@/lib/addressExpression";
 import type { SymbolResolverWithName } from "@/components/RegisterEditDialog";
 
 /**
