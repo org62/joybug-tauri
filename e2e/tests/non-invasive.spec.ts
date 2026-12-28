@@ -1,7 +1,7 @@
 import type { Page } from "../helpers/test-fixtures";
 import { ATTACH_TARGET_IMAGE, IS_WINDOWS } from "../helpers/launch-commands";
 import { test, expect, navigateTo } from "../helpers/test-fixtures";
-import { cleanupSession, invoke, goToWindow, rowAddress } from "../helpers/session-helpers";
+import { cleanupSession, invoke, goToWindow, rowAddress, sessionRun } from "../helpers/session-helpers";
 import { spawnTarget, isAlive, killQuietly } from "../helpers/process-helpers";
 import {
   installEventCapture,
@@ -218,7 +218,7 @@ test.describe("Non-invasive mode", () => {
       await expect(rescan).toBeEnabled({ timeout: 20_000 });
 
       await invoke(page, "request_memory_write", {
-        sessionId,
+        ...await sessionRun(page, sessionId),
         address: Number(address),
         data: [value ^ 0xff],
       });

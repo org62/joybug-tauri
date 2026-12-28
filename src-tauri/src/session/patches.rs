@@ -129,15 +129,22 @@ struct SuspendedTrap {
     mapping: Option<(u64, u64)>,
 }
 
+pub(super) fn software_traps(
+    state: &SessionStateUI,
+) -> impl Iterator<Item = (&crate::state::BreakpointInfo, std::ops::Range<u64>)> {
+    let width = state.target_arch().instruction_alignment() as u64;
+    state.breakpoints.iter()
+        .filter(|bp| bp.is_active && bp.bp_kind == "software" && bp.address != 0)
+        .map(move |bp| (bp, bp.address..bp.address.saturating_add(width)))
+}
+
 /// All callers hold the breakpoint mutation gate through suspend/write/restore.
 /// ARM64 traps can overlap a patch even if their first byte precedes it.
 fn overlapping_traps(state: &SessionStateUI, address: u64, size: usize) -> Vec<SuspendedTrap> {
     let end = address.saturating_add(size as u64);
-    let trap_width = if matches!(state.target_arch(), joybug_core::interfaces::Architecture::Arm64) { 4 } else { 1 };
-    state.breakpoints.iter()
-        .filter(|bp| bp.is_active && bp.bp_kind == "software" && bp.address != 0
-            && bp.address < end && address < bp.address.saturating_add(trap_width))
-        .map(|bp| SuspendedTrap {
+    software_traps(state)
+        .filter(|(_, trap)| trap.start < end && address < trap.end)
+        .map(|(bp, _)| SuspendedTrap {
             id: bp.id.clone(), address: bp.address, single_shot: bp.single_shot, mapping: bp.trap_mapping,
         })
         .collect()
@@ -587,11 +594,34 @@ pub(crate) fn reapply_patches_for_module(
 /// always maps to one restorable run.
 pub(crate) const MAX_RESTORE_BYTES: usize = 64;
 
+/// Don't expand a raw restore into bytes the scan couldn't compare. A trap
+/// placed on the selected byte since the scan makes that byte unknown too.
+fn unmasked_window(
+    address: u64, mut window: std::ops::Range<u64>, traps: impl Iterator<Item = std::ops::Range<u64>>,
+) -> Option<std::ops::Range<u64>> {
+    for trap in traps {
+        if trap.end <= address {
+            window.start = window.start.max(trap.end);
+        } else if trap.start > address {
+            window.end = window.end.min(trap.start);
+        } else {
+            return None;
+        }
+    }
+    Some(window)
+}
+
+#[test]
+fn image_patches_restore_cannot_touch_an_adjacent_or_newly_masked_edit() {
+    assert_eq!(unmasked_window(8, 0..20, [4..8, 12..16].into_iter()), Some(8..12));
+    assert_eq!(unmasked_window(9, 0..20, [8..12].into_iter()), None);
+}
+
 /// Restore the original on-disk image bytes for the modified run containing
 /// `address`. Used for in-memory modifications that aren't tracked UI patches
 /// (external hooks, self-modifying code). Determines the contiguous differing
 /// range around `address` (bounded, never crossing outside the read window),
-/// suspends overlapping breakpoints, writes the original bytes, and refreshes.
+/// stops at software traps, writes the original bytes, and refreshes.
 pub(crate) fn process_restore_image_bytes(
     session: &mut DebugSession,
     app_handle_clone: &Option<AppHandle>,
@@ -654,8 +684,8 @@ pub(crate) fn process_restore_image_bytes(
     // is clamped to the code range holding the address: the image serves bytes
     // from one section at a time, and ELF code sections (`.init`, `.plt`,
     // `.text`) are small enough that an unclamped window would straddle them.
-    let mut window_start = address.saturating_sub(MAX_RESTORE_BYTES as u64);
-    let mut window_end = address.saturating_add((MAX_RESTORE_BYTES + 16) as u64);
+    let mut window_start = address.saturating_sub((MAX_RESTORE_BYTES - 1) as u64);
+    let mut window_end = address.saturating_add(MAX_RESTORE_BYTES as u64);
     if let Some((lo, hi)) = image
         .comparable_code_ranges()
         .into_iter()
@@ -665,9 +695,14 @@ pub(crate) fn process_restore_image_bytes(
         window_start = window_start.max(lo);
         window_end = window_end.min(hi);
     }
-    let window_len = (window_end - window_start) as usize;
     let gate = module_breakpoints::gate(&session.state);
     let _guard = gate.lock().unwrap();
+    let Some(window) = unmasked_window(
+        address, window_start..window_end,
+        software_traps(&session.state.lock().unwrap()).map(|(_, range)| range),
+    ) else { return; };
+    let window_start = window.start;
+    let window_len = (window.end - window.start) as usize;
     let live = match session.read_memory(pid, window_start, window_len) {
         Ok(b) => b,
         Err(e) => {
@@ -689,31 +724,23 @@ pub(crate) fn process_restore_image_bytes(
         debug!("Restore image bytes: no diff at anchor 0x{:X}", address);
         return;
     }
-    let mut start = anchor;
-    while start > 0 && live[start - 1] != orig_window[start - 1] && anchor - (start - 1) < MAX_RESTORE_BYTES {
-        start -= 1;
-    }
     let mut end = anchor + 1;
-    while end < live.len() && live[end] != orig_window[end] && (end - anchor) < MAX_RESTORE_BYTES {
+    while end < live.len() && live[end] != orig_window[end] && end - anchor < MAX_RESTORE_BYTES {
         end += 1;
+    }
+    let mut start = anchor;
+    while start > 0 && live[start - 1] != orig_window[start - 1] && end - start < MAX_RESTORE_BYTES {
+        start -= 1;
     }
 
     let restore_addr = window_start + start as u64;
     let restore_bytes = orig_window[start..end].to_vec();
     let size = restore_bytes.len();
 
-    let suspended_bps = match suspend_overlapping_breakpoints(session, app_handle_clone, pid, restore_addr, size) {
-        Ok(traps) => traps,
-        Err(error) => {
-            emit_assemble_patch_error(session, app_handle_clone, error);
-            return;
-        }
-    };
     match session.write_memory(pid, restore_addr, restore_bytes) {
         Ok(()) => info!("Restored {} original image bytes at 0x{:X}", size, restore_addr),
         Err(e) => warn!("Failed to restore image bytes at 0x{:X}: {}", restore_addr, e),
     }
-    restore_suspended_breakpoints(session, app_handle_clone, pid, &suspended_bps);
 
     // The patch list is unchanged, but patches-updated is the event the assembly
     // view already listens to for a disassembly refresh — reuse it so the

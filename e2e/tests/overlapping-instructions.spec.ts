@@ -2,9 +2,12 @@ import { test, expect } from "../helpers/test-fixtures";
 import {
   createAndStartSession,
   cleanupSession,
+  closeWindow,
   fixtureExe,
+  goToWindow,
   invoke,
   rowAddress,
+  sessionRun,
 } from "../helpers/session-helpers";
 import {
   waitForPaused,
@@ -89,10 +92,11 @@ test.describe("Overlapping instructions", () => {
       // --- patch the immediate, in place -----------------------------------
       // 0F 31 (rdtsc) -> 0F A2 (cpuid): a raw write, so this exercises the
       // image-diff path (memory vs. the file on disk), not a tracked patch.
+      const changed = hiddenAddr + 1;
       await invoke(page, "request_memory_write", {
-        sessionId,
-        address: hiddenAddr,
-        data: [0x0f, 0xa2],
+        ...await sessionRun(page, sessionId),
+        address: changed,
+        data: [0xa2],
       });
 
       await expect(async () => {
@@ -128,8 +132,32 @@ test.describe("Overlapping instructions", () => {
       expect(outerAfter?.is_patched).toBe(true);
       expect(outerAfter?.bytes.toUpperCase()).toContain("48 B8 0F A2");
 
-      await cleanupSession(page, sessionId);
+      // The diff is one byte; its previews and jump cover the outer instruction.
+      await goToWindow(page, "Image Patches");
+      const rescan = page.getByTitle("Rescan all modules");
+      await expect(rescan).toBeEnabled({ timeout: 20_000 });
+      await rescan.click();
+      const patch = page.getByTestId("image-patch-row").filter({ hasText: rowAddress(changed) });
+      await expect(patch).toHaveCount(1, { timeout: 20_000 });
+      await expect(patch.locator("div + div > span[title]")).toHaveText([
+        "31", /^movabs rax, 0x9090909090c3310f$/i,
+        "A2", /^movabs rax, 0x9090909090c3a20f$/i,
+      ]);
+      const jump = patch.getByTitle("Go to disassembly");
+      await expect(jump).toHaveText(rowAddress(changed));
+      await jump.click();
+      await expect(landed).toHaveAttribute("data-address", outerHex, { timeout: 15_000 });
+
+      await goToWindow(page, "Image Patches");
+      await patch.hover();
+      await patch.getByRole("button", { name: "Restore original bytes" }).click();
+      await expect(patch).toHaveCount(0, { timeout: 15_000 });
+      await closeWindow(page, "Image Patches");
+      await goToWindow(page, "Disassembly");
+      await expect(outerRow.getByTitle(outer!.bytes, { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(outerRow).not.toHaveAttribute("data-patched");
     } finally {
+      await cleanupSession(page, sessionId);
       await restoreDefaultSettings(page);
     }
   });

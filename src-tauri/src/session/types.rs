@@ -323,7 +323,10 @@ pub struct SerializableInstruction {
 /// values survive the trip to JavaScript without precision loss.
 #[derive(serde::Serialize)]
 pub struct ImagePatchEntry {
+    /// First changed byte, used for restore.
     pub address: String,
+    /// First covering live instruction, only when the full run decoded.
+    pub instruction_address: Option<String>,
     /// Lowercased module short name (e.g. "ntdll.dll").
     pub module: String,
     pub rva: String,

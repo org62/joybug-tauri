@@ -7,7 +7,8 @@ import { formatTauriError } from '@/lib/sessionHelpers';
 
 /** One contiguous run of in-memory code differing from the on-disk image. */
 export interface ImagePatch {
-  address: string;            // hex string "0x..."
+  address: string;            // first changed byte (restore)
+  instruction_address: string | null; // first covering live instruction (navigation)
   module: string;             // module short name (e.g. "ntdll.dll")
   rva: string;                // hex string "0x..."
   symbol: string | null;      // "module!name+0xoff"

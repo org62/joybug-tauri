@@ -71,12 +71,21 @@ pub(crate) fn build_image_diff_context(
     }
 }
 
+pub(super) fn append_instruction(text: &mut String, inst: &joybug_core::interfaces::Instruction) {
+    if !text.is_empty() { text.push_str("; "); }
+    text.push_str(&inst.mnemonic);
+    if !inst.op_str.is_empty() {
+        text.push(' ');
+        text.push_str(&inst.op_str);
+    }
+}
+
 /// Disassemble `buf` at `address`, joining instruction texts with "; " until at
 /// least `min_len` bytes are covered — the buffer may extend past `min_len` so
 /// a trailing instruction decodes fully. Covers changed instruction boundaries
 /// (e.g. a 1-byte NOP written over a 5-byte call decodes several originals).
 /// `None` when nothing decodes.
-pub(crate) fn disasm_covering(
+fn disasm_covering(
     disasm: &CapstoneDisassembler,
     arch: Architecture,
     buf: &[u8],
@@ -84,17 +93,16 @@ pub(crate) fn disasm_covering(
     min_len: usize,
 ) -> Option<String> {
     let insts = disasm.disassemble(arch, buf, address, 16).ok()?;
-    let mut parts: Vec<String> = Vec::new();
+    let mut text = String::new();
     let mut covered = 0usize;
     for inst in &insts {
-        let text = format!("{} {}", inst.mnemonic, inst.op_str);
-        parts.push(text.trim().to_string());
+        append_instruction(&mut text, inst);
         covered += inst.bytes.len();
         if covered >= min_len {
             break;
         }
     }
-    if parts.is_empty() { None } else { Some(parts.join("; ")) }
+    (!text.is_empty()).then_some(text)
 }
 
 /// Disassemble the original image bytes covering `[address, address+row_len)`.

@@ -112,13 +112,17 @@ export function ImagePatchesView({
               data-testid="image-patch-row"
             >
               <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={cn("shrink-0", LINK_VALUE_CLASS)}
-                  onClick={() => onNavigateToDisassembly?.(p.address)}
-                  title="Go to disassembly"
-                >
-                  {p.address}
-                </span>
+                {p.instruction_address && onNavigateToDisassembly ? (
+                  <span
+                    className={cn("shrink-0", LINK_VALUE_CLASS)}
+                    onClick={() => onNavigateToDisassembly(p.instruction_address!)}
+                    title="Go to disassembly"
+                  >
+                    {p.address}
+                  </span>
+                ) : (
+                  <span className="shrink-0">{p.address}</span>
+                )}
                 <span className="text-muted-foreground truncate min-w-0" title={p.symbol ?? `${p.module}+${p.rva}`}>
                   {p.symbol ?? `${p.module}+${p.rva}`}
                 </span>

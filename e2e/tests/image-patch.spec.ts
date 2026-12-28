@@ -2,8 +2,10 @@ import { test, expect } from "../helpers/test-fixtures";
 import {
   createAndStartSession,
   cleanupSession,
+  closeWindow,
   invoke,
   goToWindow,
+  sessionRun,
 } from "../helpers/session-helpers";
 import {
   waitForPaused,
@@ -58,7 +60,7 @@ test.describe("Image patch detection", () => {
       // Raw memory write (no UI patch record) — exercises the image-diff path,
       // not the tracked-patch path.
       await invoke(page, "request_memory_write", {
-        sessionId,
+        ...await sessionRun(page, sessionId),
         address: targetAddrNum,
         data: [modifiedByte],
       });
@@ -142,14 +144,16 @@ test.describe("Image patch detection", () => {
       const targetAddrNum = parseInt(target.address, 16);
       const origFirstByte = parseInt(target.bytes.split(" ")[0], 16);
       await invoke(page, "request_memory_write", {
-        sessionId,
+        ...await sessionRun(page, sessionId),
         address: targetAddrNum,
         data: [origFirstByte ^ 0xff],
       });
 
-      // Open the Image Patches window — it auto-scans on mount while paused.
-      // The scan command is queued behind the memory write, so it sees the diff.
+      // A persisted dock layout may already have scanned before the write.
       await goToWindow(page, "Image Patches");
+      const rescan = page.getByTitle("Rescan all modules");
+      await expect(rescan).toBeEnabled({ timeout: 20_000 });
+      await rescan.click();
 
       const row = page.locator('[data-testid="image-patch-row"]', { hasText: target.address });
       await expect(row).toHaveCount(1, { timeout: 15_000 });
@@ -173,6 +177,7 @@ test.describe("Image patch detection", () => {
       await expect(
         page.locator('[data-testid="image-patch-row"]', { hasText: target.address }),
       ).toHaveCount(0, { timeout: 10_000 });
+      await closeWindow(page, "Image Patches");
 
       await cleanupSession(page, sessionId);
     } finally {
